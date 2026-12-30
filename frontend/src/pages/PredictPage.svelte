@@ -3,20 +3,30 @@
   import DualRatingChart, { type H2hChartMarker } from '../components/DualRatingChart.svelte';
   import InfoTip from '../components/InfoTip.svelte';
   import {
+    deltaClass,
     fmtDelta,
     fmtOrdinal,
     getPlayerDetail,
+    isAbortError,
     predictMatchup,
     searchPlayers,
     type CommonOpponent,
     type CommonOpponentMatch,
     type Discipline,
+    type MetaResponse,
     type PlayerSearchItem,
     type PredictPlayerBreakdown,
     type PredictResponse,
     type RatingSet,
   } from '../lib/api';
-  import { router } from '../lib/router.svelte';
+  import { handleLinkClick, router } from '../lib/router.svelte';
+
+  interface Props {
+    meta?: MetaResponse | null;
+  }
+
+  let { meta = null }: Props = $props();
+  let provMin = $derived(meta?.openskill.provisional_min_matches ?? 5);
 
   const initQs = router.queryParams();
   let ratingSet = $state<RatingSet>(initQs.get('set') === 'usab' ? 'usab' : 'club');
@@ -29,7 +39,9 @@
   let queriesB = $state<string[]>(['', '']);
   let resultsA = $state<PlayerSearchItem[][]>([[], []]);
   let resultsB = $state<PlayerSearchItem[][]>([[], []]);
+  let searchingSlot = $state<string | null>(null);
   let openSlot = $state<string | null>(null);
+  let pickerEl = $state<HTMLElement | null>(null);
 
   let prediction = $state<PredictResponse | null>(null);
   let predictError = $state<string | null>(null);
@@ -42,6 +54,7 @@
   let commonTimeframe = $state<'all' | '1y' | '6m'>('all');
   let showAllCommon = $state(false);
   let expandedOpponents = $state<Record<number, boolean>>({});
+  let reloadNonce = $state(0);
 
   let slotCount = $derived(discipline === 'singles' ? 1 : 2);
 
@@ -54,15 +67,28 @@
       .slice(0, 2);
   }
 
-  async function hydrateSlot(side: 'A' | 'B', idx: number, keyOrId: string) {
+  async function hydrateSlot(
+    side: 'A' | 'B',
+    idx: number,
+    keyOrId: string,
+    set: RatingSet,
+    disc: Discipline
+  ) {
     try {
       const detail = await getPlayerDetail(keyOrId);
-      const key = `${ratingSet}_${discipline}` as
+      const key = `${set}_${disc}` as
         | 'usab_singles'
         | 'usab_doubles'
         | 'club_singles'
         | 'club_doubles';
       const card = detail.ratings[key];
+      const os = meta?.openskill;
+      const defaultMu = os?.mu ?? 25;
+      const defaultSig = os?.sigma ?? 25 / 3;
+      const intlMu = os?.international_mu ?? 32;
+      const intlSig = os?.international_sigma ?? 6;
+      const defaultOrd = (os?.ordinal_target ?? 1500) + (os?.ordinal_alpha ?? 20) * (defaultMu - (os?.ordinal_z ?? 3) * defaultSig);
+      const intlOrd = (os?.ordinal_target ?? 1500) + (os?.ordinal_alpha ?? 20) * (intlMu - (os?.ordinal_z ?? 3) * intlSig);
       const item: PlayerSearchItem = {
         player_id: detail.player_id,
         player_key: detail.player_key,
@@ -73,9 +99,9 @@
         states: detail.states,
         country: detail.country,
         is_international: detail.is_international,
-        ordinal: card?.ordinal ?? (detail.is_international ? 1780 : 1500),
-        mu: card?.mu ?? (detail.is_international ? 32 : 25),
-        sigma: card?.sigma ?? (detail.is_international ? 6 : 25 / 3),
+        ordinal: card?.ordinal ?? (detail.is_international ? intlOrd : defaultOrd),
+        mu: card?.mu ?? (detail.is_international ? intlMu : defaultMu),
+        sigma: card?.sigma ?? (detail.is_international ? intlSig : defaultSig),
         matches_played: card?.matches_played ?? 0,
         is_provisional: card?.is_provisional ?? true,
       };
@@ -91,29 +117,110 @@
     }
   }
 
-  onMount(async () => {
-    const aInit = parseKeyList(initQs.get('a'));
-    const bInit = parseKeyList(initQs.get('b'));
-    await Promise.all([
-      ...aInit.map((k, idx) => hydrateSlot('A', idx, k)),
-      ...bInit.map((k, idx) => hydrateSlot('B', idx, k)),
-    ]);
-    hydratedFromUrl = true;
-  });
+  let hydrateSeq = 0;
 
-  async function runSearch(side: 'A' | 'B', idx: number, q: string) {
-    openSlot = `${side}${idx}`;
-    try {
-      const items = await searchPlayers(q, ratingSet, discipline, 10);
-      if (side === 'A') resultsA[idx] = items;
-      else resultsB[idx] = items;
-    } catch {
-      if (side === 'A') resultsA[idx] = [];
-      else resultsB[idx] = [];
+  async function hydrateFromCurrentUrl() {
+    const mySeq = ++hydrateSeq;
+    const qs = router.queryParams();
+    const nextSet: RatingSet = qs.get('set') === 'usab' ? 'usab' : 'club';
+    const nextDisc: Discipline = qs.get('discipline') === 'doubles' ? 'doubles' : 'singles';
+    ratingSet = nextSet;
+    discipline = nextDisc;
+    const aInit = parseKeyList(qs.get('a'));
+    const bInit = parseKeyList(qs.get('b'));
+
+    teamA = [null, null];
+    teamB = [null, null];
+    queriesA = ['', ''];
+    queriesB = ['', ''];
+    prediction = null;
+    openSlot = null;
+
+    await Promise.all([
+      ...aInit.map((k, idx) => hydrateSlot('A', idx, k, nextSet, nextDisc)),
+      ...bInit.map((k, idx) => hydrateSlot('B', idx, k, nextSet, nextDisc)),
+    ]);
+    if (mySeq === hydrateSeq) {
+      hydratedFromUrl = true;
     }
   }
 
+  onMount(() => {
+    hydrateFromCurrentUrl();
+    const onDocPointerDown = (e: PointerEvent) => {
+      if (openSlot && pickerEl && e.target instanceof Node && !pickerEl.contains(e.target)) {
+        openSlot = null;
+      }
+    };
+    window.addEventListener('pointerdown', onDocPointerDown);
+    return () => {
+      window.removeEventListener('pointerdown', onDocPointerDown);
+      if (searchTimer) window.clearTimeout(searchTimer);
+      searchAbort?.abort();
+    };
+  });
+
+  // Re-hydrate on explicit nav clicks (e.g., clicking "Matchup Predictor" to reset) or Back/Forward
+  let lastNavVersion = router.navVersion;
+  $effect(() => {
+    const nv = router.navVersion;
+    if (nv !== lastNavVersion) {
+      lastNavVersion = nv;
+      hydratedFromUrl = false;
+      hydrateFromCurrentUrl();
+    }
+  });
+
+  let searchTimer: number | null = null;
+  let searchSeq = 0;
+  let searchAbort: AbortController | null = null;
+
+  function scheduleSearch(side: 'A' | 'B', idx: number, q: string, immediate = false) {
+    const slotId = `${side}${idx}`;
+    openSlot = slotId;
+    if (searchTimer) {
+      window.clearTimeout(searchTimer);
+      searchTimer = null;
+    }
+
+    const execute = async () => {
+      searchAbort?.abort();
+      const controller = new AbortController();
+      searchAbort = controller;
+      const mySeq = ++searchSeq;
+      searchingSlot = slotId;
+      try {
+        const items = await searchPlayers(q, ratingSet, discipline, 12, controller.signal);
+        if (mySeq !== searchSeq || openSlot !== slotId) return;
+        if (side === 'A') resultsA[idx] = items;
+        else resultsB[idx] = items;
+      } catch (e) {
+        if (isAbortError(e)) return;
+        if (mySeq !== searchSeq) return;
+        if (side === 'A') resultsA[idx] = [];
+        else resultsB[idx] = [];
+      } finally {
+        if (mySeq === searchSeq) searchingSlot = null;
+      }
+    };
+
+    if (immediate) {
+      execute();
+    } else {
+      searchTimer = window.setTimeout(execute, 200);
+    }
+  }
+
+  function isAlreadySelectedElsewhere(playerId: number, side: 'A' | 'B', idx: number): boolean {
+    for (let i = 0; i < slotCount; i++) {
+      if (!(side === 'A' && i === idx) && teamA[i]?.player_id === playerId) return true;
+      if (!(side === 'B' && i === idx) && teamB[i]?.player_id === playerId) return true;
+    }
+    return false;
+  }
+
   function pickPlayer(side: 'A' | 'B', idx: number, p: PlayerSearchItem) {
+    if (isAlreadySelectedElsewhere(p.player_id, side, idx)) return;
     if (side === 'A') {
       teamA[idx] = p;
       queriesA[idx] = p.name;
@@ -123,6 +230,7 @@
       queriesB[idx] = p.name;
       resultsB[idx] = [];
     }
+    searchAbort?.abort();
     openSlot = null;
   }
 
@@ -130,11 +238,14 @@
     if (side === 'A') {
       teamA[idx] = null;
       queriesA[idx] = '';
+      resultsA[idx] = [];
     } else {
       teamB[idx] = null;
       queriesB[idx] = '';
+      resultsB[idx] = [];
     }
     prediction = null;
+    openSlot = null;
   }
 
   function swapSides() {
@@ -147,7 +258,10 @@
     openSlot = null;
   }
 
+  let predictSeq = 0;
+
   $effect(() => {
+    void reloadNonce;
     const aPicked = teamA.slice(0, slotCount).filter((p): p is PlayerSearchItem => p !== null);
     const bPicked = teamB.slice(0, slotCount).filter((p): p is PlayerSearchItem => p !== null);
     const aIds = aPicked.map((p) => p.player_id);
@@ -163,36 +277,47 @@
     }
 
     if (aIds.length !== slotCount || bIds.length !== slotCount) {
+      predictSeq += 1;
       prediction = null;
       predictError = null;
+      predicting = false;
       return;
     }
 
+    const controller = new AbortController();
+    const mySeq = ++predictSeq;
     predicting = true;
     predictError = null;
     expandedOpponents = {};
     showAllDirectMatches = false;
     showAllCommon = false;
 
-    predictMatchup({
-      set: ratingSet,
-      discipline,
-      team_a: aIds,
-      team_b: bIds,
-    })
+    predictMatchup(
+      {
+        set: ratingSet,
+        discipline,
+        team_a: aIds,
+        team_b: bIds,
+      },
+      controller.signal
+    )
       .then((res) => {
+        if (mySeq !== predictSeq) return;
         prediction = res;
-        // Default doubles H2H tab to exact if exact meetings exist, otherwise all meetings
         const hasExact = res.direct_matches.some((m) => m.is_exact_matchup);
         doublesH2hMode = hasExact ? 'exact' : 'all';
       })
       .catch((e) => {
+        if (isAbortError(e)) return;
+        if (mySeq !== predictSeq) return;
         prediction = null;
         predictError = e instanceof Error ? e.message : String(e);
       })
       .finally(() => {
-        predicting = false;
+        if (mySeq === predictSeq) predicting = false;
       });
+
+    return () => controller.abort();
   });
 
   function qualityLabel(draw: number, maxWin: number): string {
@@ -233,7 +358,11 @@
 
   function slotStats(side: 'A' | 'B', idx: number) {
     const live =
-      side === 'A' ? prediction?.team_a_players[idx] : prediction?.team_b_players[idx];
+      prediction && prediction.set === ratingSet && prediction.discipline === discipline
+        ? side === 'A'
+          ? prediction.team_a_players[idx]
+          : prediction.team_b_players[idx]
+        : null;
     const picked = side === 'A' ? teamA[idx] : teamB[idx];
     return live ?? picked;
   }
@@ -271,7 +400,20 @@
     };
   });
 
-  // Direct H2H matches filtered by doubles exact/all toggle
+  let doublesBreakdowns = $derived.by(() => {
+    if (!prediction || prediction.discipline !== 'doubles') return null;
+    return {
+      teamA: prediction.team_a_players.map((p) => ({
+        p,
+        conf: confidenceInfo(p.sigma, p.is_provisional),
+      })),
+      teamB: prediction.team_b_players.map((p) => ({
+        p,
+        conf: confidenceInfo(p.sigma, p.is_provisional),
+      })),
+    };
+  });
+
   let exactDirectMatches = $derived(
     prediction ? prediction.direct_matches.filter((m) => m.is_exact_matchup) : []
   );
@@ -299,7 +441,6 @@
       : []
   );
 
-  // Common opponents filtered client-side by selected timeframe (instantaneous!)
   interface FilteredCommonRow {
     opponent: CommonOpponent['opponent'];
     oppConf: { label: string; cls: string };
@@ -311,15 +452,22 @@
     bLosses: number;
   }
 
+  let commonTimeframeLabel = $derived(
+    commonTimeframe === '1y' ? 'past yr' : commonTimeframe === '6m' ? 'past 6m' : ''
+  );
+
   let commonCutoffIso = $derived.by(() => {
     if (commonTimeframe === 'all' || !prediction) return '';
-    // Anchor relative to the latest match date across both players or common opponents
     let latestMs = 0;
-    for (const pt of prediction.team_a_history) latestMs = Math.max(latestMs, Date.parse(`${pt.played_date}T00:00:00Z`));
-    for (const pt of prediction.team_b_history) latestMs = Math.max(latestMs, Date.parse(`${pt.played_date}T00:00:00Z`));
+    for (const pt of prediction.team_a_history)
+      latestMs = Math.max(latestMs, Date.parse(`${pt.played_date}T00:00:00Z`));
+    for (const pt of prediction.team_b_history)
+      latestMs = Math.max(latestMs, Date.parse(`${pt.played_date}T00:00:00Z`));
     for (const co of prediction.common_opponents) {
-      for (const m of co.a_matches) latestMs = Math.max(latestMs, Date.parse(`${m.played_date}T00:00:00Z`));
-      for (const m of co.b_matches) latestMs = Math.max(latestMs, Date.parse(`${m.played_date}T00:00:00Z`));
+      for (const m of co.a_matches)
+        latestMs = Math.max(latestMs, Date.parse(`${m.played_date}T00:00:00Z`));
+      for (const m of co.b_matches)
+        latestMs = Math.max(latestMs, Date.parse(`${m.played_date}T00:00:00Z`));
     }
     const base = new Date(latestMs || Date.now());
     if (commonTimeframe === '1y') base.setUTCFullYear(base.getUTCFullYear() - 1);
@@ -398,24 +546,24 @@
 
   <div class="toggles-group">
     <div class="segmented" role="group" aria-label="Rating set">
-      <button class={{ active: ratingSet === 'usab' }} onclick={() => (ratingSet = 'usab')}>USAB</button>
-      <button class={{ active: ratingSet === 'club' }} onclick={() => (ratingSet = 'club')}>
+      <button aria-pressed={ratingSet === 'usab'} class={{ active: ratingSet === 'usab' }} onclick={() => (ratingSet = 'usab')}>USAB</button>
+      <button aria-pressed={ratingSet === 'club'} class={{ active: ratingSet === 'club' }} onclick={() => (ratingSet = 'club')}>
         Club (Combined)
       </button>
     </div>
 
     <div class="segmented" role="group" aria-label="Discipline">
-      <button class={{ active: discipline === 'singles' }} onclick={() => (discipline = 'singles')}>
+      <button aria-pressed={discipline === 'singles'} class={{ active: discipline === 'singles' }} onclick={() => (discipline = 'singles')}>
         1v1 Singles
       </button>
-      <button class={{ active: discipline === 'doubles' }} onclick={() => (discipline = 'doubles')}>
+      <button aria-pressed={discipline === 'doubles'} class={{ active: discipline === 'doubles' }} onclick={() => (discipline = 'doubles')}>
         2v2 Doubles
       </button>
     </div>
   </div>
 </div>
 
-<div class="picker-grid" style="margin-bottom: 18px;">
+<div class="picker-grid" style="margin-bottom: 18px;" bind:this={pickerEl}>
   <div class="card">
     <h2 class="team-heading team-a-title">Team A</h2>
     {#each Array.from({ length: slotCount }, (_, i) => i) as idx}
@@ -428,29 +576,63 @@
             id="team-a-{idx}"
             class="input"
             style="width: 100%;"
+            role="combobox"
+            aria-autocomplete="list"
+            aria-expanded={openSlot === `A${idx}`}
+            aria-controls="dropdown-a-{idx}"
             placeholder="Type player name or USAB ID..."
             value={queriesA[idx]}
-            onfocus={() => runSearch('A', idx, queriesA[idx])}
+            onfocus={() => scheduleSearch('A', idx, queriesA[idx], true)}
             oninput={(e) => {
-              queriesA[idx] = (e.currentTarget as HTMLInputElement).value;
-              runSearch('A', idx, queriesA[idx]);
+              const val = (e.currentTarget as HTMLInputElement).value;
+              queriesA[idx] = val;
+              if (teamA[idx] && val !== teamA[idx]!.name) {
+                teamA[idx] = null;
+              }
+              scheduleSearch('A', idx, val, false);
+            }}
+            onkeydown={(e) => {
+              if (e.key === 'Escape') openSlot = null;
             }}
           />
-          {#if teamA[idx]}
-            <button class="btn" onclick={() => clearSlot('A', idx)} aria-label="Clear slot">✕</button>
+          {#if teamA[idx] || queriesA[idx]}
+            <button
+              type="button"
+              class="btn"
+              onclick={() => clearSlot('A', idx)}
+              aria-label="Clear {slotCount === 1 ? 'Player A' : `Player A${idx + 1}`}"
+            >
+              ✕
+            </button>
           {/if}
         </div>
-        {#if openSlot === `A${idx}` && resultsA[idx].length > 0}
-          <div class="dropdown">
-            {#each resultsA[idx] as item (item.player_id)}
-              <button class="drop-item" onclick={() => pickPlayer('A', idx, item)}>
-                <span>
-                  <strong>{item.name}</strong>
-                  {#if item.usab_id}<span class="mono sub"> · {item.usab_id}</span>{/if}
-                </span>
-                <span class="mono ord-pill">{fmtOrdinal(item.ordinal)}</span>
-              </button>
-            {/each}
+        {#if openSlot === `A${idx}`}
+          <div id="dropdown-a-{idx}" class="dropdown" role="listbox">
+            {#if resultsA[idx].length > 0}
+              {#each resultsA[idx] as item (item.player_id)}
+                <button
+                  type="button"
+                  role="option"
+                  aria-selected={teamA[idx]?.player_id === item.player_id}
+                  class="drop-item"
+                  disabled={isAlreadySelectedElsewhere(item.player_id, 'A', idx)}
+                  onclick={() => pickPlayer('A', idx, item)}
+                >
+                  <span>
+                    <strong>{item.name}</strong>
+                    {#if item.usab_id}<span class="mono sub"> · {item.usab_id}</span>{/if}
+                    {#if isAlreadySelectedElsewhere(item.player_id, 'A', idx)}
+                      <span class="sub"> (selected)</span>
+                    {/if}
+                  </span>
+                  <span class="mono ord-pill">{fmtOrdinal(item.ordinal)}</span>
+                </button>
+              {/each}
+            {:else if searchingSlot === `A${idx}`}
+              <div class="drop-empty">Searching…</div>
+            {:else}
+              <div class="drop-empty">No players found</div>
+            {/if}
           </div>
         {/if}
         {#if teamA[idx]}
@@ -486,29 +668,63 @@
             id="team-b-{idx}"
             class="input"
             style="width: 100%;"
+            role="combobox"
+            aria-autocomplete="list"
+            aria-expanded={openSlot === `B${idx}`}
+            aria-controls="dropdown-b-{idx}"
             placeholder="Type player name or USAB ID..."
             value={queriesB[idx]}
-            onfocus={() => runSearch('B', idx, queriesB[idx])}
+            onfocus={() => scheduleSearch('B', idx, queriesB[idx], true)}
             oninput={(e) => {
-              queriesB[idx] = (e.currentTarget as HTMLInputElement).value;
-              runSearch('B', idx, queriesB[idx]);
+              const val = (e.currentTarget as HTMLInputElement).value;
+              queriesB[idx] = val;
+              if (teamB[idx] && val !== teamB[idx]!.name) {
+                teamB[idx] = null;
+              }
+              scheduleSearch('B', idx, val, false);
+            }}
+            onkeydown={(e) => {
+              if (e.key === 'Escape') openSlot = null;
             }}
           />
-          {#if teamB[idx]}
-            <button class="btn" onclick={() => clearSlot('B', idx)} aria-label="Clear slot">✕</button>
+          {#if teamB[idx] || queriesB[idx]}
+            <button
+              type="button"
+              class="btn"
+              onclick={() => clearSlot('B', idx)}
+              aria-label="Clear {slotCount === 1 ? 'Player B' : `Player B${idx + 1}`}"
+            >
+              ✕
+            </button>
           {/if}
         </div>
-        {#if openSlot === `B${idx}` && resultsB[idx].length > 0}
-          <div class="dropdown">
-            {#each resultsB[idx] as item (item.player_id)}
-              <button class="drop-item" onclick={() => pickPlayer('B', idx, item)}>
-                <span>
-                  <strong>{item.name}</strong>
-                  {#if item.usab_id}<span class="mono sub"> · {item.usab_id}</span>{/if}
-                </span>
-                <span class="mono ord-pill">{fmtOrdinal(item.ordinal)}</span>
-              </button>
-            {/each}
+        {#if openSlot === `B${idx}`}
+          <div id="dropdown-b-{idx}" class="dropdown" role="listbox">
+            {#if resultsB[idx].length > 0}
+              {#each resultsB[idx] as item (item.player_id)}
+                <button
+                  type="button"
+                  role="option"
+                  aria-selected={teamB[idx]?.player_id === item.player_id}
+                  class="drop-item"
+                  disabled={isAlreadySelectedElsewhere(item.player_id, 'B', idx)}
+                  onclick={() => pickPlayer('B', idx, item)}
+                >
+                  <span>
+                    <strong>{item.name}</strong>
+                    {#if item.usab_id}<span class="mono sub"> · {item.usab_id}</span>{/if}
+                    {#if isAlreadySelectedElsewhere(item.player_id, 'B', idx)}
+                      <span class="sub"> (selected)</span>
+                    {/if}
+                  </span>
+                  <span class="mono ord-pill">{fmtOrdinal(item.ordinal)}</span>
+                </button>
+              {/each}
+            {:else if searchingSlot === `B${idx}`}
+              <div class="drop-empty">Searching…</div>
+            {:else}
+              <div class="drop-empty">No players found</div>
+            {/if}
           </div>
         {/if}
         {#if teamB[idx]}
@@ -522,14 +738,19 @@
 </div>
 
 {#if predictError}
-  <div class="alert-error">{predictError}</div>
+  <div class="alert-error error-row">
+    <span>{predictError}</span>
+    <button type="button" class="btn" onclick={() => (reloadNonce += 1)}>Retry</button>
+  </div>
 {/if}
 
-{#if prediction && predSummary}
+{#if predicting && !prediction}
+  <div class="card empty-pred">Calculating Head-to-Head analytics…</div>
+{:else if prediction && predSummary}
   <!-- 1. Win Probability, Stakes & Mirrored Head-to-Head Summary -->
-  <div class="card result-card" style="margin-bottom: 18px;">
+  <div class={['card', 'result-card', { refreshing: predicting }]} style="margin-bottom: 18px;">
     <div class="prob-header">
-      <div>
+      <div class="prob-side-a">
         <div class="prob-team team-a-title">{predSummary.labelA}</div>
         <div class="prob-pct num" style="color: #0f766e;">{predSummary.pA.toFixed(1)}%</div>
       </div>
@@ -556,7 +777,7 @@
         {/if}
       </div>
 
-      <div style="text-align: right;">
+      <div class="prob-side-b">
         <div class="prob-team team-b-title">{predSummary.labelB}</div>
         <div class="prob-pct num" style="color: #1d4ed8;">{predSummary.pB.toFixed(1)}%</div>
       </div>
@@ -603,12 +824,22 @@
                 {s.name}: <span class="delta-pos">{fmtDelta(s.close_win_delta)} to {fmtDelta(s.dominant_win_delta)}</span>
               </div>
             {/each}
+            {#each prediction.rating_stakes.team_b as s}
+              <div class="mono stake-line stake-loss-line">
+                {s.name}: <span class="delta-neg">{fmtDelta(s.close_loss_delta)} to {fmtDelta(s.dominant_loss_delta)}</span>
+              </div>
+            {/each}
           </div>
           <div class="stake-pill stake-b">
             <div class="stake-scenario">If <strong>Team B</strong> wins:</div>
             {#each prediction.rating_stakes.team_b as s}
               <div class="mono stake-line">
                 {s.name}: <span class="delta-pos">{fmtDelta(s.close_win_delta)} to {fmtDelta(s.dominant_win_delta)}</span>
+              </div>
+            {/each}
+            {#each prediction.rating_stakes.team_a as s}
+              <div class="mono stake-line stake-loss-line">
+                {s.name}: <span class="delta-neg">{fmtDelta(s.close_loss_delta)} to {fmtDelta(s.dominant_loss_delta)}</span>
               </div>
             {/each}
           </div>
@@ -625,10 +856,8 @@
               <th class="cmp-side cmp-a">
                 <a
                   href="{singlesContext.pA.player_url}?ladder={ratingSet}_{discipline}"
-                  onclick={(e) => {
-                    e.preventDefault();
-                    router.navigate(`${singlesContext!.pA.player_url}?ladder=${ratingSet}_${discipline}`);
-                  }}
+                  onclick={(e) =>
+                    handleLinkClick(e, `${singlesContext!.pA.player_url}?ladder=${ratingSet}_${discipline}`)}
                 >
                   {singlesContext.pA.name}
                 </a>
@@ -637,10 +866,8 @@
               <th class="cmp-side cmp-b">
                 <a
                   href="{singlesContext.pB.player_url}?ladder={ratingSet}_{discipline}"
-                  onclick={(e) => {
-                    e.preventDefault();
-                    router.navigate(`${singlesContext!.pB.player_url}?ladder=${ratingSet}_${discipline}`);
-                  }}
+                  onclick={(e) =>
+                    handleLinkClick(e, `${singlesContext!.pB.player_url}?ladder=${ratingSet}_${discipline}`)}
                 >
                   {singlesContext.pB.name}
                 </a>
@@ -668,7 +895,7 @@
                 <InfoTip
                   align="center"
                   label="About Rating Confidence"
-                  text="Based on uncertainty (σ) and matches played. High (σ ≤ 4.5), Medium (σ ≤ 6.2), or Provisional (< 5 rated matches)."
+                  text="Based on uncertainty (σ) and matches played — not skill level. High (σ ≤ 4.5), Medium (σ ≤ 6.2), Low (σ > 6.2), or Provisional (< {provMin} rated matches)."
                 />
               </td>
               <td class="cmp-val cmp-b">
@@ -737,7 +964,9 @@
                   {commonTotals.aWins}W–{commonTotals.aLosses}L
                   <span class="cmp-sub">({fmtWinPct(commonTotals.aWins, commonTotals.aLosses)})</span>
                 </td>
-                <td class="cmp-metric">vs Common Opponents ({filteredCommonOpponents.length})</td>
+                <td class="cmp-metric">
+                  vs Common Opponents ({filteredCommonOpponents.length}{#if commonTimeframeLabel}, {commonTimeframeLabel}{/if})
+                </td>
                 <td class="cmp-val cmp-b mono">
                   {commonTotals.bWins}W–{commonTotals.bLosses}L
                   <span class="cmp-sub">({fmtWinPct(commonTotals.bWins, commonTotals.bLosses)})</span>
@@ -747,7 +976,7 @@
           </tbody>
         </table>
       </div>
-    {:else}
+    {:else if doublesBreakdowns}
       <!-- 2v2 Doubles Breakdown -->
       <div class="grid-2" style="margin-top: 18px;">
         <div>
@@ -756,18 +985,15 @@
             <InfoTip
               align="left"
               label="About Rating Confidence"
-              text="Confidence reflects rating uncertainty (σ) and matches played — not skill level. High (σ ≤ 4.5), Medium (σ ≤ 6.2), Low (σ > 6.2), or Provisional (< 5 rated matches)."
+              text="Confidence reflects rating uncertainty (σ) and matches played — not skill level. High (σ ≤ 4.5), Medium (σ ≤ 6.2), Low (σ > 6.2), or Provisional (< {provMin} rated matches)."
             />
           </h3>
-          {#each prediction.team_a_players as p}
+          {#each doublesBreakdowns.teamA as { p, conf }}
             <div class="breakdown-row">
               <div>
                 <a
                   href="{p.player_url}?ladder={ratingSet}_{discipline}"
-                  onclick={(e) => {
-                    e.preventDefault();
-                    router.navigate(`${p.player_url}?ladder=${ratingSet}_${discipline}`);
-                  }}
+                  onclick={(e) => handleLinkClick(e, `${p.player_url}?ladder=${ratingSet}_${discipline}`)}
                 >
                   <strong>{p.name}</strong>
                 </a>
@@ -776,9 +1002,9 @@
               <div class="mono" style="text-align: right;">
                 <strong>{fmtOrdinal(p.ordinal)}</strong>
                 <div class="sub" title="Skill μ {p.mu.toFixed(2)} ± uncertainty σ {p.sigma.toFixed(2)}">
-                  <span class="conf-dot {confidenceInfo(p.sigma, p.is_provisional).cls}"></span>{confidenceInfo(p.sigma, p.is_provisional).label === 'Provisional'
+                  <span class="conf-dot {conf.cls}"></span>{conf.label === 'Provisional'
                     ? 'Provisional'
-                    : `${confidenceInfo(p.sigma, p.is_provisional).label} confidence`} · {p.rank_overall ? `Rank #${p.rank_overall.toLocaleString()}` : 'Unrated'}
+                    : `${conf.label} confidence`} · {p.rank_overall ? `Rank #${p.rank_overall.toLocaleString()}` : 'Unrated'}
                 </div>
               </div>
             </div>
@@ -791,18 +1017,15 @@
             <InfoTip
               align="right"
               label="About Rating Confidence"
-              text="Confidence reflects rating uncertainty (σ) and matches played — not skill level. High (σ ≤ 4.5), Medium (σ ≤ 6.2), Low (σ > 6.2), or Provisional (< 5 rated matches)."
+              text="Confidence reflects rating uncertainty (σ) and matches played — not skill level. High (σ ≤ 4.5), Medium (σ ≤ 6.2), Low (σ > 6.2), or Provisional (< {provMin} rated matches)."
             />
           </h3>
-          {#each prediction.team_b_players as p}
+          {#each doublesBreakdowns.teamB as { p, conf }}
             <div class="breakdown-row">
               <div>
                 <a
                   href="{p.player_url}?ladder={ratingSet}_{discipline}"
-                  onclick={(e) => {
-                    e.preventDefault();
-                    router.navigate(`${p.player_url}?ladder=${ratingSet}_{discipline}`);
-                  }}
+                  onclick={(e) => handleLinkClick(e, `${p.player_url}?ladder=${ratingSet}_${discipline}`)}
                 >
                   <strong>{p.name}</strong>
                 </a>
@@ -811,9 +1034,9 @@
               <div class="mono" style="text-align: right;">
                 <strong>{fmtOrdinal(p.ordinal)}</strong>
                 <div class="sub" title="Skill μ {p.mu.toFixed(2)} ± uncertainty σ {p.sigma.toFixed(2)}">
-                  <span class="conf-dot {confidenceInfo(p.sigma, p.is_provisional).cls}"></span>{confidenceInfo(p.sigma, p.is_provisional).label === 'Provisional'
+                  <span class="conf-dot {conf.cls}"></span>{conf.label === 'Provisional'
                     ? 'Provisional'
-                    : `${confidenceInfo(p.sigma, p.is_provisional).label} confidence`} · {p.rank_overall ? `Rank #${p.rank_overall.toLocaleString()}` : 'Unrated'}
+                    : `${conf.label} confidence`} · {p.rank_overall ? `Rank #${p.rank_overall.toLocaleString()}` : 'Unrated'}
                 </div>
               </div>
             </div>
@@ -824,11 +1047,11 @@
   </div>
 
   <!-- 2. Dual-Line Rating History Comparison (1v1 Singles) -->
-  {#if prediction.discipline === 'singles' && (prediction.team_a_history.length > 0 || prediction.team_b_history.length > 0)}
+  {#if singlesContext && (prediction.team_a_history.length > 0 || prediction.team_b_history.length > 0)}
     <div class="card" style="margin-bottom: 18px;">
       <DualRatingChart
-        nameA={prediction.team_a_players[0].name}
-        nameB={prediction.team_b_players[0].name}
+        nameA={singlesContext.pA.name}
+        nameB={singlesContext.pB.name}
         pointsA={prediction.team_a_history}
         pointsB={prediction.team_b_history}
         h2hMarkers={h2hChartMarkers}
@@ -844,9 +1067,9 @@
         <h2 class="section-title">
           Direct Match History ({filteredDirectMatches.length})
         </h2>
-        {#if prediction.discipline === 'singles' && prediction.h2h_exact_a_wins + prediction.h2h_exact_b_wins > 0}
+        {#if singlesContext && prediction.h2h_exact_a_wins + prediction.h2h_exact_b_wins > 0}
           <p class="section-sub">
-            {prediction.team_a_players[0].name}
+            {singlesContext.pA.name}
             {prediction.h2h_exact_a_wins > prediction.h2h_exact_b_wins
               ? 'leads'
               : prediction.h2h_exact_a_wins < prediction.h2h_exact_b_wins
@@ -860,6 +1083,7 @@
       {#if prediction.discipline === 'doubles' && prediction.direct_matches.length > 0}
         <div class="segmented" role="group" aria-label="Doubles H2H scope">
           <button
+            aria-pressed={doublesH2hMode === 'exact'}
             class={{ active: doublesH2hMode === 'exact' }}
             onclick={() => {
               doublesH2hMode = 'exact';
@@ -869,6 +1093,7 @@
             Exact Pairings ({exactDirectMatches.length})
           </button>
           <button
+            aria-pressed={doublesH2hMode === 'all'}
             class={{ active: doublesH2hMode === 'all' }}
             onclick={() => {
               doublesH2hMode = 'all';
@@ -933,17 +1158,14 @@
                         <a
                           href="{wp.player_url}?ladder={ratingSet}_{discipline}"
                           class={m.winner_team === 'A' ? 'winner-a' : 'winner-b'}
-                          onclick={(e) => {
-                            e.preventDefault();
-                            router.navigate(`${wp.player_url}?ladder=${ratingSet}_{discipline}`);
-                          }}
+                          onclick={(e) => handleLinkClick(e, `${wp.player_url}?ladder=${ratingSet}_${discipline}`)}
                         >
                           {wp.name}
                         </a>
                       {/each}
                     </span>
                     {#if m.status === 'retired'}
-                      <span class="badge badge-prov" style="margin-left: 4px;">Ret.</span>
+                      <span class="badge badge-prov" style="margin-left: 4px;">Retired</span>
                     {/if}
                   {/if}
                   {#if prediction.discipline === 'doubles' && !m.is_exact_matchup}
@@ -955,11 +1177,11 @@
                 <td class="mono" style="white-space: nowrap;">{m.raw_score ?? '—'}</td>
                 <td class="text-right num" style="white-space: nowrap;">
                   {#if m.team_a_delta !== null || m.team_b_delta !== null}
-                    <span class={(m.team_a_delta ?? 0) >= 0 ? 'delta-pos' : 'delta-neg'}>
+                    <span class={deltaClass(m.team_a_delta)}>
                       {m.team_a_delta !== null ? fmtDelta(m.team_a_delta) : '—'}
                     </span>
                     <span class="sub"> / </span>
-                    <span class={(m.team_b_delta ?? 0) >= 0 ? 'delta-pos' : 'delta-neg'}>
+                    <span class={deltaClass(m.team_b_delta)}>
                       {m.team_b_delta !== null ? fmtDelta(m.team_b_delta) : '—'}
                     </span>
                   {:else}
@@ -973,7 +1195,7 @@
       </div>
       {#if filteredDirectMatches.length > 10}
         <div class="show-more-row">
-          <button class="btn" onclick={() => (showAllDirectMatches = !showAllDirectMatches)}>
+          <button type="button" class="btn" onclick={() => (showAllDirectMatches = !showAllDirectMatches)}>
             {showAllDirectMatches
               ? 'Show fewer matches'
               : `Show all ${filteredDirectMatches.length} direct matches`}
@@ -997,12 +1219,13 @@
             />
           </h2>
           <p class="section-sub">
-            Click any opponent row to compare exact scores, dates, and events side-by-side.
+            Click or press Enter on any opponent row to compare exact scores, dates, and events side-by-side.
           </p>
         </div>
 
         <div class="segmented" role="group" aria-label="Common opponents timeframe">
           <button
+            aria-pressed={commonTimeframe === 'all'}
             class={{ active: commonTimeframe === 'all' }}
             onclick={() => {
               commonTimeframe = 'all';
@@ -1012,6 +1235,7 @@
             All time
           </button>
           <button
+            aria-pressed={commonTimeframe === '1y'}
             class={{ active: commonTimeframe === '1y' }}
             onclick={() => {
               commonTimeframe = '1y';
@@ -1021,6 +1245,7 @@
             Past year
           </button>
           <button
+            aria-pressed={commonTimeframe === '6m'}
             class={{ active: commonTimeframe === '6m' }}
             onclick={() => {
               commonTimeframe = '6m';
@@ -1056,18 +1281,27 @@
               {#each visibleCommonOpponents as row (row.opponent.player_id)}
                 <tr
                   class={['common-row', { expanded: !!expandedOpponents[row.opponent.player_id] }]}
+                  tabindex="0"
+                  aria-expanded={!!expandedOpponents[row.opponent.player_id]}
                   onclick={() => toggleCommonExpand(row.opponent.player_id)}
+                  onkeydown={(e) => {
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      e.preventDefault();
+                      toggleCommonExpand(row.opponent.player_id);
+                    }
+                  }}
                 >
                   <td>
                     <div class="common-opp-cell">
-                      <span class="expand-caret">{expandedOpponents[row.opponent.player_id] ? '▾' : '▸'}</span>
+                      <span class="expand-caret" aria-hidden="true">
+                        {expandedOpponents[row.opponent.player_id] ? '▾' : '▸'}
+                      </span>
                       <a
                         href="{row.opponent.player_url}?ladder={ratingSet}_{discipline}"
                         class="opp-link"
                         onclick={(e) => {
-                          e.preventDefault();
                           e.stopPropagation();
-                          router.navigate(`${row.opponent.player_url}?ladder=${ratingSet}_{discipline}`);
+                          handleLinkClick(e, `${row.opponent.player_url}?ladder=${ratingSet}_${discipline}`);
                         }}
                       >
                         {row.opponent.name}
@@ -1117,7 +1351,7 @@
                                 {m.event_name}{m.round_name ? ` · ${m.round_name}` : ''}
                               </span>
                               {#if m.delta_ordinal !== null}
-                                <span class="mono mini-delta {m.delta_ordinal >= 0 ? 'delta-pos' : 'delta-neg'}">
+                                <span class="mono mini-delta {deltaClass(m.delta_ordinal)}">
                                   {fmtDelta(m.delta_ordinal)}
                                 </span>
                               {/if}
@@ -1140,7 +1374,7 @@
                                 {m.event_name}{m.round_name ? ` · ${m.round_name}` : ''}
                               </span>
                               {#if m.delta_ordinal !== null}
-                                <span class="mono mini-delta {m.delta_ordinal >= 0 ? 'delta-pos' : 'delta-neg'}">
+                                <span class="mono mini-delta {deltaClass(m.delta_ordinal)}">
                                   {fmtDelta(m.delta_ordinal)}
                                 </span>
                               {/if}
@@ -1167,7 +1401,7 @@
 
         {#if filteredCommonOpponents.length > 12}
           <div class="show-more-row">
-            <button class="btn" onclick={() => (showAllCommon = !showAllCommon)}>
+            <button type="button" class="btn" onclick={() => (showAllCommon = !showAllCommon)}>
               {showAllCommon
                 ? 'Show fewer opponents'
                 : `Show all ${filteredCommonOpponents.length} common opponents`}
@@ -1177,7 +1411,7 @@
       {/if}
     </div>
   {/if}
-{:else if !predicting}
+{:else}
   <div class="card empty-pred">
     Select {slotCount === 1 ? 'a player for each side' : 'two players per side'} above to compare
     win probability, rating stakes, head-to-head history, and competitors in common.
@@ -1189,6 +1423,16 @@
     display: flex;
     gap: 10px;
     flex-wrap: wrap;
+  }
+  .error-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+  }
+  .refreshing {
+    opacity: 0.65;
+    transition: opacity 0.12s;
   }
   .picker-grid {
     display: grid;
@@ -1263,9 +1507,19 @@
     align-items: center;
     cursor: pointer;
     font-size: 0.88rem;
+    color: var(--text);
   }
-  .drop-item:hover {
+  .drop-item:hover:not(:disabled) {
     background: var(--surface-muted);
+  }
+  .drop-item:disabled {
+    opacity: 0.5;
+    cursor: not-allowed;
+  }
+  .drop-empty {
+    padding: 10px 12px;
+    font-size: 0.85rem;
+    color: var(--text-subtle);
   }
   .sub {
     color: var(--text-subtle);
@@ -1287,6 +1541,14 @@
     gap: 12px;
     flex-wrap: wrap;
     margin-bottom: 12px;
+  }
+  .prob-side-b {
+    text-align: right;
+  }
+  @media (max-width: 600px) {
+    .prob-side-b {
+      text-align: left;
+    }
   }
   .prob-team {
     font-size: 0.84rem;
@@ -1386,6 +1648,9 @@
     font-size: 0.8rem;
     color: var(--text-muted);
   }
+  .stake-loss-line {
+    opacity: 0.88;
+  }
   .h2h-compare-wrap {
     margin-top: 18px;
     overflow-x: auto;
@@ -1431,7 +1696,6 @@
     text-transform: uppercase;
     letter-spacing: 0.04em;
     padding: 9px 10px;
-    white-space: nowrap;
   }
   .cmp-val {
     padding: 9px 12px;
@@ -1466,13 +1730,13 @@
     vertical-align: middle;
   }
   .conf-high {
-    background: #059669;
+    background: #047857;
   }
   .conf-med {
-    background: #d97706;
+    background: #b45309;
   }
   .conf-low {
-    background: #94a3b8;
+    background: #64748b;
   }
   .breakdown-title {
     margin: 0 0 8px;
@@ -1581,7 +1845,7 @@
   }
   .common-detail-grid {
     display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(290px, 1fr));
+    grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
     gap: 14px;
   }
   .common-side-box {

@@ -1,32 +1,46 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import { getMeta, type MetaResponse } from './lib/api';
-  import { router } from './lib/router.svelte';
+  import { handleLinkClick, router } from './lib/router.svelte';
   import AboutPage from './pages/AboutPage.svelte';
   import LeaderboardPage from './pages/LeaderboardPage.svelte';
   import PlayerDetailPage from './pages/PlayerDetailPage.svelte';
   import PredictPage from './pages/PredictPage.svelte';
 
   let meta = $state<MetaResponse | null>(null);
+  let metaError = $state<string | null>(null);
 
-  onMount(async () => {
+  async function loadMeta() {
+    metaError = null;
     try {
       meta = await getMeta();
-    } catch {
-      // handled gracefully by pages
+    } catch (e) {
+      metaError = e instanceof Error ? e.message : String(e);
     }
+  }
+
+  onMount(() => {
+    loadMeta();
   });
 
-  function navClick(e: MouseEvent, path: string) {
-    e.preventDefault();
-    router.navigate(path);
-  }
+  $effect(() => {
+    const r = router.current;
+    if (r.name === 'leaderboard') {
+      document.title = 'Leaderboard — Badminton OpenSkill Ratings';
+    } else if (r.name === 'predict') {
+      document.title = 'Head-to-Head & Matchup Predictor — Badminton OpenSkill Ratings';
+    } else if (r.name === 'about') {
+      document.title = 'Methodology & Status — Badminton OpenSkill Ratings';
+    }
+  });
 </script>
+
+<a class="skip-link" href="#main-content">Skip to main content</a>
 
 <header class="topbar">
   <div class="container topbar-inner">
-    <a href="/" class="brand" onclick={(e) => navClick(e, '/')}>
-      <span class="brand-mark">OS</span>
+    <a href="/" class="brand" onclick={(e) => handleLinkClick(e, '/')}>
+      <span class="brand-mark" aria-hidden="true">OS</span>
       <span>Badminton OpenSkill</span>
     </a>
 
@@ -34,21 +48,24 @@
       <a
         href="/"
         class={['nav-link', { active: router.current.name === 'leaderboard' || router.current.name === 'player' }]}
-        onclick={(e) => navClick(e, '/')}
+        aria-current={router.current.name === 'leaderboard' ? 'page' : undefined}
+        onclick={(e) => handleLinkClick(e, '/')}
       >
         Leaderboard
       </a>
       <a
         href="/predict"
         class={['nav-link', { active: router.current.name === 'predict' }]}
-        onclick={(e) => navClick(e, '/predict')}
+        aria-current={router.current.name === 'predict' ? 'page' : undefined}
+        onclick={(e) => handleLinkClick(e, '/predict')}
       >
         Matchup Predictor
       </a>
       <a
         href="/about"
         class={['nav-link', { active: router.current.name === 'about' }]}
-        onclick={(e) => navClick(e, '/about')}
+        aria-current={router.current.name === 'about' ? 'page' : undefined}
+        onclick={(e) => handleLinkClick(e, '/about')}
       >
         Methodology &amp; Status
       </a>
@@ -56,16 +73,16 @@
   </div>
 </header>
 
-<main class="main">
+<main id="main-content" class="main">
   <div class="container">
     {#if router.current.name === 'leaderboard'}
       <LeaderboardPage {meta} />
     {:else if router.current.name === 'player'}
-      <PlayerDetailPage playerKey={router.current.playerKey} />
+      <PlayerDetailPage playerKey={router.current.playerKey} {meta} />
     {:else if router.current.name === 'predict'}
-      <PredictPage />
+      <PredictPage {meta} />
     {:else}
-      <AboutPage {meta} />
+      <AboutPage {meta} {metaError} onRetryMeta={loadMeta} />
     {/if}
   </div>
 </main>
@@ -79,8 +96,9 @@
       <a href="https://www.16feathers.org" target="_blank" rel="noopener noreferrer">16feathers.org</a>
     </span>
     <span class="mono">
-      v{meta?.app_version ?? '0.2.0'}
-      {#if meta?.git_sha} · {meta.git_sha}{/if}
+      {#if meta}
+        v{meta.app_version}{#if meta.git_sha} · {meta.git_sha}{/if}
+      {/if}
     </span>
   </div>
 </footer>

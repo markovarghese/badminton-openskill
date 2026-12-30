@@ -2,20 +2,25 @@
   import InfoTip from '../components/InfoTip.svelte';
   import RatingChart from '../components/RatingChart.svelte';
   import {
+    deltaClass,
     fmtDelta,
     fmtOrdinal,
     getPlayerDetail,
+    isAbortError,
     type HistoryPoint,
+    type MetaResponse,
     type PlayerDetailResponse,
     type RatingCard,
   } from '../lib/api';
-  import { router } from '../lib/router.svelte';
+  import { handleLinkClick, router } from '../lib/router.svelte';
 
   interface Props {
     playerKey: string;
+    meta?: MetaResponse | null;
   }
 
-  let { playerKey }: Props = $props();
+  let { playerKey, meta = null }: Props = $props();
+  let provMin = $derived(meta?.openskill.provisional_min_matches ?? 5);
 
   type LadderKey = 'usab_singles' | 'usab_doubles' | 'club_singles' | 'club_doubles';
   const validLadders: LadderKey[] = ['usab_singles', 'usab_doubles', 'club_singles', 'club_doubles'];
@@ -31,6 +36,8 @@
     parseLadderParam(router.queryParams().get('ladder')) ?? 'usab_singles'
   );
   let showAllMatches = $state(router.queryParams().get('matches') === 'all');
+  let showAllRows = $state(false);
+  let reloadNonce = $state(0);
 
   function syncUrl(canonicalPath?: string) {
     const path = canonicalPath ?? player?.player_url ?? window.location.pathname;
@@ -40,18 +47,42 @@
     });
   }
 
+  // Re-sync ladder/matches toggles on browser Back/Forward navigation on the same player
+  let lastNavVersion = router.navVersion;
   $effect(() => {
+    const nv = router.navVersion;
+    if (nv !== lastNavVersion) {
+      lastNavVersion = nv;
+      const qs = router.queryParams();
+      const urlLadder = parseLadderParam(qs.get('ladder'));
+      if (urlLadder) selectedChart = urlLadder;
+      showAllMatches = qs.get('matches') === 'all';
+      showAllRows = false;
+    }
+  });
+
+  let reqSeq = 0;
+
+  $effect(() => {
+    void reloadNonce;
     const key = playerKey;
-    const urlLadder = parseLadderParam(router.queryParams().get('ladder'));
-    const urlAll = router.queryParams().get('matches') === 'all';
+    const qs = router.queryParams();
+    const urlLadder = parseLadderParam(qs.get('ladder'));
+    const urlAll = qs.get('matches') === 'all';
     if (urlLadder) selectedChart = urlLadder;
     showAllMatches = urlAll;
+    showAllRows = false;
 
+    const controller = new AbortController();
+    const currentSeq = ++reqSeq;
     loading = true;
     error = null;
-    getPlayerDetail(key)
+
+    getPlayerDetail(key, controller.signal)
       .then((res) => {
+        if (currentSeq !== reqSeq) return;
         player = res;
+        document.title = `${res.name} — Badminton OpenSkill Ratings`;
         // Only auto-pick first populated ladder when URL didn't explicitly specify one
         if (!urlLadder) {
           if (res.history.usab_singles.length > 0) selectedChart = 'usab_singles';
@@ -62,15 +93,22 @@
         syncUrl(res.player_url);
       })
       .catch((e) => {
-        error = e instanceof Error ? e.message : String(e);
+        if (isAbortError(e)) return;
+        if (currentSeq === reqSeq) {
+          error = e instanceof Error ? e.message : String(e);
+        }
       })
       .finally(() => {
-        loading = false;
+        if (currentSeq === reqSeq) {
+          loading = false;
+        }
       });
+
+    return () => controller.abort();
   });
 
   const ladderDefs: {
-    key: 'usab_singles' | 'usab_doubles' | 'club_singles' | 'club_doubles';
+    key: LadderKey;
     label: string;
   }[] = [
     { key: 'usab_singles', label: 'USAB Singles' },
@@ -79,11 +117,11 @@
     { key: 'club_doubles', label: 'Club Doubles' },
   ];
 
-  function getCard(p: PlayerDetailResponse, key: (typeof ladderDefs)[number]['key']): RatingCard | null {
+  function getCard(p: PlayerDetailResponse, key: LadderKey): RatingCard | null {
     return p.ratings[key];
   }
 
-  function getHistory(p: PlayerDetailResponse, key: (typeof ladderDefs)[number]['key']): HistoryPoint[] {
+  function getHistory(p: PlayerDetailResponse, key: LadderKey): HistoryPoint[] {
     return p.history[key];
   }
 
@@ -94,6 +132,7 @@
     if (pct < 1) return 'Top 1%';
     return `Top ${Math.ceil(pct)}%`;
   }
+
   let ratingCards = $derived(
     player ? ladderDefs.map((ld) => ({ ld, card: getCard(player!, ld.key) })) : []
   );
@@ -115,7 +154,10 @@
     return `/predict?${qs.toString()}`;
   }
 
-  function h2hUrlForMatch(p: PlayerDetailResponse, m: PlayerDetailResponse['matches'][number]): string | null {
+  function h2hUrlForMatch(
+    p: PlayerDetailResponse,
+    m: PlayerDetailResponse['matches'][number]
+  ): string | null {
     const set = m.source === 'club' ? 'club' : selectedSet;
     if (m.discipline === 'singles' && m.opponents.length === 1) {
       const qs = new URLSearchParams({
@@ -149,9 +191,7 @@
     });
   });
 
-  let ladderRatedCount = $derived(
-    player ? getHistory(player, selectedChart).length : 0
-  );
+  let ladderRatedCount = $derived(player ? getHistory(player, selectedChart).length : 0);
 
   let ladderCountSummary = $derived(
     ladderMatches.length === ladderRatedCount
@@ -162,16 +202,26 @@
   let displayedMatches = $derived(
     player ? (showAllMatches ? player.matches : ladderMatches) : []
   );
+
+  let matchRows = $derived.by(() => {
+    if (!player) return [];
+    const slice = showAllRows ? displayedMatches : displayedMatches.slice(0, 50);
+    return slice.map((m) => ({
+      m,
+      h2hHref: h2hUrlForMatch(player!, m),
+    }));
+  });
+
+  function selectLadder(key: LadderKey) {
+    selectedChart = key;
+    showAllMatches = false;
+    showAllRows = false;
+    syncUrl();
+  }
 </script>
 
 <div class="back-row">
-  <a
-    href="/"
-    onclick={(e) => {
-      e.preventDefault();
-      router.navigate('/');
-    }}
-  >
+  <a href="/" onclick={(e) => handleLinkClick(e, '/')}>
     ← Back to Leaderboard
   </a>
 </div>
@@ -179,7 +229,10 @@
 {#if loading}
   <div class="card">Loading player rating profile...</div>
 {:else if error}
-  <div class="alert-error">{error}</div>
+  <div class="alert-error error-row">
+    <span>{error}</span>
+    <button type="button" class="btn" onclick={() => (reloadNonce += 1)}>Retry</button>
+  </div>
 {:else if player}
   <div class="page-header">
     <div>
@@ -202,10 +255,7 @@
       <a
         href={h2hUrlForPlayer(player.player_key)}
         class="btn"
-        onclick={(e) => {
-          e.preventDefault();
-          router.navigate(h2hUrlForPlayer(player!.player_key));
-        }}
+        onclick={(e) => handleLinkClick(e, h2hUrlForPlayer(player!.player_key))}
       >
         Compare Head-to-Head →
       </a>
@@ -224,42 +274,40 @@
 
   <div class="grid-4" style="margin-bottom: 18px;">
     {#each ratingCards as { ld, card }}
-      <div
-        role="button"
-        tabindex="0"
-        class={['card', 'rating-card', { selected: selectedChart === ld.key }]}
-        onclick={() => {
-          selectedChart = ld.key;
-          showAllMatches = false;
-          syncUrl();
-        }}
-        onkeydown={(e) => {
-          if (e.key === 'Enter' || e.key === ' ') {
-            e.preventDefault();
-            selectedChart = ld.key;
-            showAllMatches = false;
-            syncUrl();
-          }
-        }}
-      >
-        <div class="rc-top">
-          <span class="rc-label">{ld.label}</span>
-          {#if card?.is_provisional}
-            <span
-              class="badge badge-prov"
-              title="Provisional: fewer than 5 rated matches in this ladder; rating is still settling"
-            >
-              Prov
-            </span>
-          {/if}
-        </div>
-        {#if card}
-          <div class="rc-ord-row">
-            <span class="rc-ord num">{fmtOrdinal(card.ordinal)}</span>
-            <span class="rc-scale-cue" title="Higher rating is stronger (starts at 1500; typical range ~900–2850)">
-              Higher ↑
-            </span>
+      <div class={['card', 'rating-card', { selected: selectedChart === ld.key }]}>
+        <button
+          type="button"
+          class="rc-select-btn"
+          aria-pressed={selectedChart === ld.key}
+          onclick={() => selectLadder(ld.key)}
+        >
+          <div class="rc-top">
+            <span class="rc-label">{ld.label}</span>
+            {#if card?.is_provisional}
+              <span
+                class="badge badge-prov"
+                title="Provisional: fewer than {provMin} rated matches in this ladder; rating is still settling"
+              >
+                Prov
+              </span>
+            {/if}
           </div>
+          {#if card}
+            <div class="rc-ord-row">
+              <span class="rc-ord num">{fmtOrdinal(card.ordinal)}</span>
+              <span
+                class="rc-scale-cue"
+                title="Higher rating is stronger (starts at 1500; typical range ~900–2850)"
+              >
+                Higher ↑
+              </span>
+            </div>
+          {:else}
+            <div class="rc-unrated">Unrated</div>
+          {/if}
+        </button>
+
+        {#if card}
           <div class="rc-sub mono">
             Skill μ {card.mu.toFixed(2)} ± σ {card.sigma.toFixed(2)}
             <InfoTip
@@ -279,14 +327,12 @@
             </span>
             <span class="mono">{card.wins}W–{card.losses}L</span>
             <span
-              class="mono {card.last_delta_ordinal >= 0 ? 'delta-pos' : 'delta-neg'}"
+              class="mono {deltaClass(card.last_delta_ordinal)}"
               title="Rating change from most recent rated match"
             >
               {fmtDelta(card.last_delta_ordinal)}
             </span>
           </div>
-        {:else}
-          <div class="rc-unrated">Unrated</div>
         {/if}
       </div>
     {/each}
@@ -297,12 +343,9 @@
       <div class="segmented" role="group" aria-label="History ladder">
         {#each ladderDefs as ld}
           <button
+            aria-pressed={selectedChart === ld.key}
             class={{ active: selectedChart === ld.key }}
-            onclick={() => {
-              selectedChart = ld.key;
-              showAllMatches = false;
-              syncUrl();
-            }}
+            onclick={() => selectLadder(ld.key)}
           >
             {ld.label} ({getHistory(player, ld.key).length})
           </button>
@@ -328,18 +371,22 @@
       </h2>
       <div class="segmented" role="group" aria-label="Match history filter">
         <button
+          aria-pressed={!showAllMatches}
           class={{ active: !showAllMatches }}
           onclick={() => {
             showAllMatches = false;
+            showAllRows = false;
             syncUrl();
           }}
         >
           {selectedLadderLabel} ({ladderMatches.length})
         </button>
         <button
+          aria-pressed={showAllMatches}
           class={{ active: showAllMatches }}
           onclick={() => {
             showAllMatches = true;
+            showAllRows = false;
             syncUrl();
           }}
         >
@@ -382,10 +429,22 @@
             <tr>
               <td colspan={showAllMatches ? 8 : 7} style="text-align:center; padding: 28px; color: var(--text-subtle);">
                 No matches recorded for this filter yet.
+                {#if !showAllMatches && player.matches.length > 0}
+                  <button
+                    type="button"
+                    class="inline-action"
+                    onclick={() => {
+                      showAllMatches = true;
+                      syncUrl();
+                    }}
+                  >
+                    Show all {player.matches.length} matches
+                  </button>
+                {/if}
               </td>
             </tr>
           {:else}
-            {#each displayedMatches as m (m.match_id)}
+            {#each matchRows as { m, h2hHref } (m.match_id)}
               <tr>
                 <td class="mono" style="white-space: nowrap;">{m.played_date}</td>
                 <td>
@@ -419,10 +478,7 @@
                       w/
                       <a
                         href={m.partner.player_url}
-                        onclick={(e) => {
-                          e.preventDefault();
-                          router.navigate(m.partner!.player_url);
-                        }}
+                        onclick={(e) => handleLinkClick(e, m.partner!.player_url)}
                       >
                         {m.partner.name}
                       </a>
@@ -431,13 +487,10 @@
                   <div>
                     vs
                     {#each m.opponents as opp, idx}
-                      {#if idx > 0} / {/if}
+                      {#if idx > 0}{' / '}{/if}
                       <a
                         href={opp.player_url}
-                        onclick={(e) => {
-                          e.preventDefault();
-                          router.navigate(opp.player_url);
-                        }}
+                        onclick={(e) => handleLinkClick(e, opp.player_url)}
                       >
                         {opp.name}
                       </a>
@@ -445,16 +498,12 @@
                         <span class="badge badge-intl" style="margin-left: 3px;">{opp.country}</span>
                       {/if}
                     {/each}
-                    {#if h2hUrlForMatch(player, m)}
+                    {#if h2hHref}
                       <a
-                        href={h2hUrlForMatch(player, m) ?? '#'}
+                        href={h2hHref}
                         class="h2h-pill"
                         title="Open Head-to-Head comparison and common opponents"
-                        onclick={(e) => {
-                          e.preventDefault();
-                          const href = h2hUrlForMatch(player!, m);
-                          if (href) router.navigate(href);
-                        }}
+                        onclick={(e) => handleLinkClick(e, h2hHref)}
                       >
                         H2H
                       </a>
@@ -464,7 +513,7 @@
                 {#if showAllMatches || isUsabLadder}
                   <td class="text-right num">
                     {#if m.delta_ordinal_usab !== null}
-                      <span class={m.delta_ordinal_usab >= 0 ? 'delta-pos' : 'delta-neg'}>
+                      <span class={deltaClass(m.delta_ordinal_usab)}>
                         {fmtDelta(m.delta_ordinal_usab)}
                       </span>
                     {:else}
@@ -475,7 +524,7 @@
                 {#if showAllMatches || !isUsabLadder}
                   <td class="text-right num">
                     {#if m.delta_ordinal_club !== null}
-                      <span class={m.delta_ordinal_club >= 0 ? 'delta-pos' : 'delta-neg'}>
+                      <span class={deltaClass(m.delta_ordinal_club)}>
                         {fmtDelta(m.delta_ordinal_club)}
                       </span>
                     {:else}
@@ -489,6 +538,14 @@
         </tbody>
       </table>
     </div>
+
+    {#if displayedMatches.length > 50}
+      <div class="show-more-row">
+        <button type="button" class="btn" onclick={() => (showAllRows = !showAllRows)}>
+          {showAllRows ? 'Show first 50 matches' : `Show all ${displayedMatches.length} matches`}
+        </button>
+      </div>
+    {/if}
   </div>
 {/if}
 
@@ -496,6 +553,12 @@
   .back-row {
     margin-bottom: 12px;
     font-size: 0.9rem;
+  }
+  .error-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
   }
   .title-badges {
     display: flex;
@@ -533,9 +596,6 @@
     padding: 16px;
     text-align: left;
     width: 100%;
-    cursor: pointer;
-    font: inherit;
-    color: inherit;
     transition: border-color 0.15s, box-shadow 0.15s;
   }
   .rating-card:hover {
@@ -544,6 +604,17 @@
   .rating-card.selected {
     border-color: var(--accent);
     box-shadow: 0 0 0 1px var(--accent);
+  }
+  .rc-select-btn {
+    display: block;
+    width: 100%;
+    border: none;
+    background: transparent;
+    padding: 0;
+    text-align: left;
+    font: inherit;
+    color: inherit;
+    cursor: pointer;
   }
   .matches-header {
     display: flex;
@@ -627,5 +698,22 @@
   .sub-line {
     font-size: 0.79rem;
     color: var(--text-subtle);
+  }
+  .inline-action {
+    background: none;
+    border: none;
+    margin-left: 8px;
+    padding: 0;
+    font: inherit;
+    font-weight: 600;
+    color: var(--accent);
+    cursor: pointer;
+  }
+  .inline-action:hover {
+    text-decoration: underline;
+  }
+  .show-more-row {
+    margin-top: 14px;
+    text-align: center;
   }
 </style>

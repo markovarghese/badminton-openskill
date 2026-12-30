@@ -25,8 +25,8 @@
   let hoverDateMs = $state<number | null>(null);
 
   const width = 760;
-  const height = 265;
-  const pad = { top: 24, right: 24, bottom: 36, left: 56 };
+  const height = 270;
+  const pad = { top: 28, right: 24, bottom: 36, left: 56 };
   const innerW = width - pad.left - pad.right;
   const innerH = height - pad.top - pad.bottom;
 
@@ -60,14 +60,9 @@
     return d.getTime();
   });
 
-  let visA = $derived(
-    pointsA.filter((p) => parseDateMs(p.played_date) >= cutoffMs)
-  );
-  let visB = $derived(
-    pointsB.filter((p) => parseDateMs(p.played_date) >= cutoffMs)
-  );
+  let visA = $derived(pointsA.filter((p) => parseDateMs(p.played_date) >= cutoffMs));
+  let visB = $derived(pointsB.filter((p) => parseDateMs(p.played_date) >= cutoffMs));
 
-  // Deduplicate to final rating per calendar day so same-day multiple matches plot cleanly on a time axis
   function collapseByDay(pts: HistoryPoint[]): { ms: number; pt: HistoryPoint }[] {
     const out: { ms: number; pt: HistoryPoint }[] = [];
     for (const pt of pts) {
@@ -94,7 +89,7 @@
         maxY: 1600,
         coordsA: [] as { x: number; y: number; ms: number; pt: HistoryPoint }[],
         coordsB: [] as { x: number; y: number; ms: number; pt: HistoryPoint }[],
-        markers: [] as { x: number; marker: H2hChartMarker }[],
+        markers: [] as { x: number; y: number; ms: number; marker: H2hChartMarker }[],
         xTicks: [] as { x: number; label: string }[],
         yTicks: [] as { y: number; val: number }[],
       };
@@ -126,10 +121,16 @@
     const coordsA = dailyA.map((d) => ({ x: toX(d.ms), y: toY(d.pt.ordinal_after), ms: d.ms, pt: d.pt }));
     const coordsB = dailyB.map((d) => ({ x: toX(d.ms), y: toY(d.pt.ordinal_after), ms: d.ms, pt: d.pt }));
 
+    // Stagger same-day H2H marker dots slightly vertically so multiple meetings on one day stay distinct
+    const sameDayCount = new Map<string, number>();
     const markers = h2hMarkers
       .map((marker) => ({ ms: parseDateMs(marker.date), marker }))
       .filter((m) => m.ms >= minMs && m.ms <= maxMs)
-      .map((m) => ({ x: toX(m.ms), marker: m.marker }));
+      .map((m) => {
+        const idx = sameDayCount.get(m.marker.date) ?? 0;
+        sameDayCount.set(m.marker.date, idx + 1);
+        return { x: toX(m.ms), y: pad.top - 8 - Math.min(idx, 2) * 7, ms: m.ms, marker: m.marker };
+      });
 
     const xTickCount = 5;
     const xTicks = Array.from({ length: xTickCount }, (_, i) => {
@@ -149,13 +150,14 @@
   let polyA = $derived(chart.coordsA.map((c) => `${c.x.toFixed(1)},${c.y.toFixed(1)}`).join(' '));
   let polyB = $derived(chart.coordsB.map((c) => `${c.x.toFixed(1)},${c.y.toFixed(1)}`).join(' '));
 
+  /** Returns the latest point at or before targetMs, or null if targetMs precedes the player's first match. */
   function latestAtOrBefore(
     coords: { x: number; y: number; ms: number; pt: HistoryPoint }[],
     targetMs: number | null
   ) {
     if (coords.length === 0) return null;
     if (targetMs === null) return coords[coords.length - 1];
-    let best = coords[0];
+    let best: (typeof coords)[number] | null = null;
     for (const c of coords) {
       if (c.ms <= targetMs) best = c;
       else break;
@@ -172,13 +174,16 @@
     return pad.left + ((clamped - chart.minMs) / (chart.maxMs - chart.minMs)) * innerW;
   });
 
-  function onSvgMove(e: MouseEvent) {
-    const svg = e.currentTarget as SVGSVGElement;
+  function updateHoverFromClientX(svg: SVGSVGElement, clientX: number) {
     const rect = svg.getBoundingClientRect();
     if (rect.width <= 0) return;
-    const svgX = ((e.clientX - rect.left) / rect.width) * width;
+    const svgX = ((clientX - rect.left) / rect.width) * width;
     const frac = Math.max(0, Math.min(1, (svgX - pad.left) / innerW));
     hoverDateMs = chart.minMs + frac * (chart.maxMs - chart.minMs);
+  }
+
+  function onSvgPointer(e: PointerEvent) {
+    updateHoverFromClientX(e.currentTarget as SVGSVGElement, e.clientX);
   }
 </script>
 
@@ -189,10 +194,10 @@
       <span class="chart-dir-cue">Higher = stronger ↑</span>
     </div>
     <div class="segmented" role="group" aria-label="Chart timeframe">
-      <button class={{ active: timeframe === 'all' }} onclick={() => (timeframe = 'all')}>All time</button>
-      <button class={{ active: timeframe === '2y' }} onclick={() => (timeframe = '2y')}>2 yrs</button>
-      <button class={{ active: timeframe === '1y' }} onclick={() => (timeframe = '1y')}>1 yr</button>
-      <button class={{ active: timeframe === '6m' }} onclick={() => (timeframe = '6m')}>6 mos</button>
+      <button aria-pressed={timeframe === 'all'} class={{ active: timeframe === 'all' }} onclick={() => (timeframe = 'all')}>All time</button>
+      <button aria-pressed={timeframe === '2y'} class={{ active: timeframe === '2y' }} onclick={() => (timeframe = '2y')}>2 yrs</button>
+      <button aria-pressed={timeframe === '1y'} class={{ active: timeframe === '1y' }} onclick={() => (timeframe = '1y')}>1 yr</button>
+      <button aria-pressed={timeframe === '6m'} class={{ active: timeframe === '6m' }} onclick={() => (timeframe = '6m')}>6 mos</button>
     </div>
   </div>
 
@@ -200,26 +205,22 @@
     <span class="legend-item">
       <span class="swatch swatch-a"></span>
       <span>{nameA}</span>
-      {#if activeA}
-        <strong class="mono">{fmtOrdinal(activeA.pt.ordinal_after)}</strong>
-      {/if}
+      <strong class="mono">{activeA ? fmtOrdinal(activeA.pt.ordinal_after) : '—'}</strong>
     </span>
     <span class="legend-item">
       <span class="swatch swatch-b"></span>
       <span>{nameB}</span>
-      {#if activeB}
-        <strong class="mono">{fmtOrdinal(activeB.pt.ordinal_after)}</strong>
-      {/if}
+      <strong class="mono">{activeB ? fmtOrdinal(activeB.pt.ordinal_after) : '—'}</strong>
     </span>
     {#if chart.markers.length > 0}
       <span class="legend-item muted">
         <span class="swatch-h2h"></span>
-        <span>H2H meeting ({chart.markers.length})</span>
+        <span>H2H ({chart.markers.length})</span>
       </span>
     {/if}
-    {#if hoverDateMs !== null}
-      <span class="legend-date mono">as of {formatIsoDate(hoverDateMs)}</span>
-    {/if}
+    <span class="legend-date mono">
+      {hoverDateMs !== null ? `as of ${formatIsoDate(hoverDateMs)}` : 'Latest'}
+    </span>
   </div>
 
   {#if chart.coordsA.length === 0 && chart.coordsB.length === 0}
@@ -230,8 +231,9 @@
       class="chart-svg"
       role="img"
       aria-label="{nameA} vs {nameB} rating progression chart"
-      onmousemove={onSvgMove}
-      onmouseleave={() => (hoverDateMs = null)}
+      onpointermove={onSvgPointer}
+      onpointerdown={onSvgPointer}
+      onpointerleave={() => (hoverDateMs = null)}
     >
       {#each chart.yTicks as tick}
         <line
@@ -260,7 +262,7 @@
         />
         <circle
           cx={m.x}
-          cy={pad.top - 7}
+          cy={m.y}
           r="4"
           fill={m.marker.winner === 'A' ? '#0f766e' : '#1d4ed8'}
         >
@@ -392,7 +394,7 @@
     width: 8px;
     height: 8px;
     border-radius: 999px;
-    border: 1.5px dashed #64748b;
+    border: 1.5px dashed #475569;
     display: inline-block;
   }
   .chart-svg {
@@ -400,9 +402,10 @@
     height: auto;
     display: block;
     cursor: crosshair;
+    touch-action: pan-y;
   }
   .axis-label {
-    fill: #64748b;
+    fill: #475569;
     font-size: 11px;
     font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
   }

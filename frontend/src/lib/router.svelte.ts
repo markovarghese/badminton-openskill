@@ -4,6 +4,14 @@ export type Route =
   | { name: 'predict' }
   | { name: 'about' };
 
+function safeDecode(segment: string): string {
+  try {
+    return decodeURIComponent(segment);
+  } catch {
+    return segment;
+  }
+}
+
 export function parseRoute(pathname: string): Route {
   const clean = pathname.replace(/\/+$/, '') || '/';
   if (clean === '/predict') return { name: 'predict' };
@@ -11,17 +19,17 @@ export function parseRoute(pathname: string): Route {
 
   const usabMatch = clean.match(/^\/players\/usab\/([^/]+)$/);
   if (usabMatch) {
-    return { name: 'player', playerKey: `usab:${decodeURIComponent(usabMatch[1])}` };
+    return { name: 'player', playerKey: `usab:${safeDecode(usabMatch[1])}` };
   }
   const clubMatch = clean.match(/^\/players\/club\/([^/]+)$/);
   if (clubMatch) {
-    return { name: 'player', playerKey: `club:${decodeURIComponent(clubMatch[1])}` };
+    return { name: 'player', playerKey: `club:${safeDecode(clubMatch[1])}` };
   }
   const intlMatch = clean.match(/^\/players\/intl\/([^/]+)\/([^/]+)$/);
   if (intlMatch) {
     return {
       name: 'player',
-      playerKey: `intl:${decodeURIComponent(intlMatch[1])}:${decodeURIComponent(intlMatch[2])}`,
+      playerKey: `intl:${safeDecode(intlMatch[1])}:${safeDecode(intlMatch[2])}`,
     };
   }
   const numericMatch = clean.match(/^\/players\/(\d+)$/);
@@ -34,16 +42,19 @@ export function parseRoute(pathname: string): Route {
 class RouterState {
   current = $state<Route>(parseRoute(window.location.pathname));
   search = $state<string>(window.location.search);
+  /** Increments on explicit navigate() and browser popstate (NOT on replaceQuery) so pages resync URL state. */
+  navVersion = $state<number>(0);
 
   constructor() {
     window.addEventListener('popstate', () => {
       this.current = parseRoute(window.location.pathname);
       this.search = window.location.search;
+      this.navVersion += 1;
     });
   }
 
   queryParams(): URLSearchParams {
-    return new URLSearchParams(window.location.search);
+    return new URLSearchParams(this.search);
   }
 
   navigate(pathWithQuery: string) {
@@ -55,6 +66,7 @@ class RouterState {
     }
     this.current = parseRoute(url.pathname);
     this.search = url.search;
+    this.navVersion += 1;
     window.scrollTo({ top: 0, behavior: 'instant' });
   }
 
@@ -81,3 +93,12 @@ class RouterState {
 }
 
 export const router = new RouterState();
+
+/** Preserve native browser behavior for Ctrl/Cmd/Shift/Alt/middle-click (open in new tab/window). */
+export function handleLinkClick(e: MouseEvent, href: string) {
+  if (e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) {
+    return;
+  }
+  e.preventDefault();
+  router.navigate(href);
+}

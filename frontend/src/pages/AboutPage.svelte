@@ -3,9 +3,12 @@
 
   interface Props {
     meta: MetaResponse | null;
+    metaError?: string | null;
+    onRetryMeta?: () => void;
   }
 
-  let { meta }: Props = $props();
+  let { meta, metaError = null, onRetryMeta }: Props = $props();
+  let provMin = $derived(meta?.openskill.provisional_min_matches ?? 5);
 </script>
 
 <div class="page-header">
@@ -41,7 +44,7 @@
       <h3 class="qg-title">3. What μ ± σ &amp; "Prov" mean</h3>
       <p>
         <strong>μ</strong> (mu) is our estimate of a player's true skill, and <strong>σ</strong>
-        (sigma) is uncertainty. Players with fewer than 5 rated matches show a
+        (sigma) is uncertainty. Players with fewer than {provMin} rated matches show a
         <span class="badge badge-prov">Prov</span> badge and have higher uncertainty, so their
         rating moves faster early on and stabilizes as they play more matches.
       </p>
@@ -144,7 +147,9 @@
     {#if meta}
       <dl class="status-grid">
         <dt>App Version</dt>
-        <dd class="mono">v{meta.app_version} ({meta.git_sha})</dd>
+        <dd class="mono">
+          v{meta.app_version}{#if meta.git_sha} ({meta.git_sha}){/if}
+        </dd>
 
         <dt>In-Memory Cache</dt>
         <dd class="mono">{meta.players_count.toLocaleString()} players · {meta.matches_count.toLocaleString()} matches</dd>
@@ -163,6 +168,11 @@
         <dt>CSV Bundle SHA-256</dt>
         <dd class="mono">{meta.csv_bundle_hash ? meta.csv_bundle_hash.slice(0, 16) + '…' : '—'}</dd>
       </dl>
+    {:else if metaError}
+      <div class="alert-error" style="margin-bottom: 10px;">Failed to load system status: {metaError}</div>
+      {#if onRetryMeta}
+        <button type="button" class="btn" onclick={onRetryMeta}>Retry</button>
+      {/if}
     {:else}
       <p style="color: var(--text-subtle);">Loading system metadata...</p>
     {/if}
@@ -203,10 +213,19 @@
   }
   .status-grid {
     display: grid;
-    grid-template-columns: 160px 1fr;
+    grid-template-columns: minmax(120px, 160px) 1fr;
     gap: 8px 12px;
     margin: 0;
     font-size: 0.88rem;
+  }
+  @media (max-width: 460px) {
+    .status-grid {
+      grid-template-columns: 1fr;
+      gap: 2px;
+    }
+    dd {
+      margin-bottom: 8px;
+    }
   }
   dt {
     color: var(--text-subtle);

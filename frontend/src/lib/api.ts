@@ -277,6 +277,10 @@ export interface PredictResponse {
   team_b_history: HistoryPoint[];
 }
 
+export function isAbortError(err: unknown): boolean {
+  return err instanceof DOMException && err.name === 'AbortError';
+}
+
 async function fetchJson<T>(url: string, init?: RequestInit): Promise<T> {
   const resp = await fetch(url, init);
   if (!resp.ok) {
@@ -292,23 +296,26 @@ async function fetchJson<T>(url: string, init?: RequestInit): Promise<T> {
   return (await resp.json()) as T;
 }
 
-export function getMeta(): Promise<MetaResponse> {
-  return fetchJson<MetaResponse>('/api/meta');
+export function getMeta(signal?: AbortSignal): Promise<MetaResponse> {
+  return fetchJson<MetaResponse>('/api/meta', { signal });
 }
 
-export function getRankings(params: {
-  set: RatingSet;
-  discipline: Discipline;
-  gender?: string;
-  age_group?: string;
-  club?: string;
-  state?: string;
-  include_provisional: boolean;
-  include_international: boolean;
-  q?: string;
-  page: number;
-  page_size: number;
-}): Promise<RankingsResponse> {
+export function getRankings(
+  params: {
+    set: RatingSet;
+    discipline: Discipline;
+    gender?: string;
+    age_group?: string;
+    club?: string;
+    state?: string;
+    include_provisional: boolean;
+    include_international: boolean;
+    q?: string;
+    page: number;
+    page_size: number;
+  },
+  signal?: AbortSignal
+): Promise<RankingsResponse> {
   const qs = new URLSearchParams();
   qs.set('set', params.set);
   qs.set('discipline', params.discipline);
@@ -321,16 +328,25 @@ export function getRankings(params: {
   if (params.q && params.q.trim()) qs.set('q', params.q.trim());
   qs.set('page', String(params.page));
   qs.set('page_size', String(params.page_size));
-  return fetchJson<RankingsResponse>(`/api/rankings?${qs.toString()}`);
+  return fetchJson<RankingsResponse>(`/api/rankings?${qs.toString()}`, { signal });
 }
 
-export function getPlayerDetail(keyOrId: string | number): Promise<PlayerDetailResponse> {
+export function getPlayerDetail(
+  keyOrId: string | number,
+  signal?: AbortSignal
+): Promise<PlayerDetailResponse> {
   const raw = String(keyOrId);
   if (raw.startsWith('usab:')) {
-    return fetchJson<PlayerDetailResponse>(`/api/players/usab/${encodeURIComponent(raw.slice(5))}`);
+    return fetchJson<PlayerDetailResponse>(
+      `/api/players/usab/${encodeURIComponent(raw.slice(5))}`,
+      { signal }
+    );
   }
   if (raw.startsWith('club:')) {
-    return fetchJson<PlayerDetailResponse>(`/api/players/club/${encodeURIComponent(raw.slice(5))}`);
+    return fetchJson<PlayerDetailResponse>(
+      `/api/players/club/${encodeURIComponent(raw.slice(5))}`,
+      { signal }
+    );
   }
   if (raw.startsWith('intl:')) {
     const rest = raw.slice(5);
@@ -339,18 +355,20 @@ export function getPlayerDetail(keyOrId: string | number): Promise<PlayerDetailR
       const country = rest.slice(0, colon);
       const slug = rest.slice(colon + 1);
       return fetchJson<PlayerDetailResponse>(
-        `/api/players/intl/${encodeURIComponent(country)}/${encodeURIComponent(slug)}`
+        `/api/players/intl/${encodeURIComponent(country)}/${encodeURIComponent(slug)}`,
+        { signal }
       );
     }
   }
-  return fetchJson<PlayerDetailResponse>(`/api/players/${encodeURIComponent(raw)}`);
+  return fetchJson<PlayerDetailResponse>(`/api/players/${encodeURIComponent(raw)}`, { signal });
 }
 
 export function searchPlayers(
   q: string,
   set: RatingSet,
   discipline: Discipline,
-  limit = 12
+  limit = 12,
+  signal?: AbortSignal
 ): Promise<PlayerSearchItem[]> {
   const qs = new URLSearchParams({
     q,
@@ -358,19 +376,23 @@ export function searchPlayers(
     discipline,
     limit: String(limit),
   });
-  return fetchJson<PlayerSearchItem[]>(`/api/players/search?${qs.toString()}`);
+  return fetchJson<PlayerSearchItem[]>(`/api/players/search?${qs.toString()}`, { signal });
 }
 
-export function predictMatchup(body: {
-  set: RatingSet;
-  discipline: Discipline;
-  team_a: number[];
-  team_b: number[];
-}): Promise<PredictResponse> {
+export function predictMatchup(
+  body: {
+    set: RatingSet;
+    discipline: Discipline;
+    team_a: number[];
+    team_b: number[];
+  },
+  signal?: AbortSignal
+): Promise<PredictResponse> {
   return fetchJson<PredictResponse>('/api/predict', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
+    signal,
   });
 }
 
@@ -381,4 +403,9 @@ export function fmtOrdinal(n: number): string {
 export function fmtDelta(n: number): string {
   const sign = n > 0 ? '+' : '';
   return `${sign}${n.toFixed(1)}`;
+}
+
+export function deltaClass(n: number | null | undefined): string {
+  if (n === null || n === undefined || Math.abs(n) <= 0.05) return 'delta-zero';
+  return n > 0 ? 'delta-pos' : 'delta-neg';
 }

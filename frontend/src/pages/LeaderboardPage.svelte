@@ -1,15 +1,17 @@
 <script lang="ts">
   import InfoTip from '../components/InfoTip.svelte';
   import {
+    deltaClass,
     fmtDelta,
     fmtOrdinal,
     getRankings,
+    isAbortError,
     type Discipline,
     type MetaResponse,
     type RankingsResponse,
     type RatingSet,
   } from '../lib/api';
-  import { router } from '../lib/router.svelte';
+  import { handleLinkClick, router } from '../lib/router.svelte';
 
   interface Props {
     meta: MetaResponse | null;
@@ -17,28 +19,80 @@
 
   let { meta }: Props = $props();
 
-  const initQs = router.queryParams();
-  let ratingSet = $state<RatingSet>(initQs.get('set') === 'club' ? 'club' : 'usab');
-  let discipline = $state<Discipline>(initQs.get('discipline') === 'doubles' ? 'doubles' : 'singles');
-  let gender = $state(initQs.get('gender') === 'M' || initQs.get('gender') === 'F' ? initQs.get('gender')! : 'all');
-  let ageGroup = $state(initQs.get('age_group') || 'all');
-  let club = $state(initQs.get('club') || 'all');
-  let stateFilter = $state(initQs.get('state') || 'all');
-  let includeProvisional = $state(initQs.get('provisional') !== 'false');
-  let includeInternational = $state(initQs.get('international') !== 'false');
-  let searchText = $state(initQs.get('q') || '');
-  const initPage = Number(initQs.get('page'));
-  let page = $state(Number.isInteger(initPage) && initPage >= 1 ? initPage : 1);
+  let provMin = $derived(meta?.openskill.provisional_min_matches ?? 5);
+
+  function readStateFromUrl() {
+    const qs = router.queryParams();
+    const p = Number(qs.get('page'));
+    return {
+      ratingSet: (qs.get('set') === 'club' ? 'club' : 'usab') as RatingSet,
+      discipline: (qs.get('discipline') === 'doubles' ? 'doubles' : 'singles') as Discipline,
+      gender: qs.get('gender') === 'M' || qs.get('gender') === 'F' ? qs.get('gender')! : 'all',
+      ageGroup: qs.get('age_group') || 'all',
+      club: qs.get('club') || 'all',
+      stateFilter: qs.get('state') || 'all',
+      includeProvisional: qs.get('provisional') !== 'false',
+      includeInternational: qs.get('international') !== 'false',
+      searchText: qs.get('q') || '',
+      page: Number.isInteger(p) && p >= 1 ? p : 1,
+    };
+  }
+
+  const init = readStateFromUrl();
+  let ratingSet = $state<RatingSet>(init.ratingSet);
+  let discipline = $state<Discipline>(init.discipline);
+  let gender = $state<string>(init.gender);
+  let ageGroup = $state<string>(init.ageGroup);
+  let club = $state<string>(init.club);
+  let stateFilter = $state<string>(init.stateFilter);
+  let includeProvisional = $state<boolean>(init.includeProvisional);
+  let includeInternational = $state<boolean>(init.includeInternational);
+  let searchText = $state<string>(init.searchText);
+  let debouncedSearch = $state<string>(init.searchText);
+  let page = $state<number>(init.page);
   const pageSize = 50;
 
   let loading = $state(false);
   let error = $state<string | null>(null);
   let data = $state<RankingsResponse | null>(null);
   let showGuide = $state(false);
+  let reloadNonce = $state(0);
+
+  let lastNavVersion = router.navVersion;
+  $effect(() => {
+    const nv = router.navVersion;
+    if (nv !== lastNavVersion) {
+      lastNavVersion = nv;
+      const next = readStateFromUrl();
+      ratingSet = next.ratingSet;
+      discipline = next.discipline;
+      gender = next.gender;
+      ageGroup = next.ageGroup;
+      club = next.club;
+      stateFilter = next.stateFilter;
+      includeProvisional = next.includeProvisional;
+      includeInternational = next.includeInternational;
+      searchText = next.searchText;
+      debouncedSearch = next.searchText;
+      page = next.page;
+    }
+  });
+
+  // Debounce free-text search by 250ms so typing doesn't fire an API request on every keystroke
+  $effect(() => {
+    const val = searchText;
+    if (val === debouncedSearch) return;
+    const handle = window.setTimeout(() => {
+      debouncedSearch = val;
+    }, 250);
+    return () => window.clearTimeout(handle);
+  });
 
   let reqSeq = 0;
 
   $effect(() => {
+    void reloadNonce;
+    const qVal = debouncedSearch.trim();
     router.replaceQuery({
       set: ratingSet !== 'usab' ? ratingSet : null,
       discipline: discipline !== 'singles' ? discipline : null,
@@ -48,7 +102,7 @@
       state: stateFilter !== 'all' ? stateFilter : null,
       provisional: !includeProvisional ? 'false' : null,
       international: !includeInternational ? 'false' : null,
-      q: searchText.trim() ? searchText.trim() : null,
+      q: qVal ? qVal : null,
       page: page > 1 ? String(page) : null,
     });
 
@@ -61,22 +115,24 @@
       state: stateFilter,
       include_provisional: includeProvisional,
       include_international: includeInternational,
-      q: searchText,
+      q: qVal,
       page,
       page_size: pageSize,
     };
 
+    const controller = new AbortController();
     const currentSeq = ++reqSeq;
     loading = true;
     error = null;
 
-    getRankings(params)
+    getRankings(params, controller.signal)
       .then((res) => {
         if (currentSeq === reqSeq) {
           data = res;
         }
       })
       .catch((e) => {
+        if (isAbortError(e)) return;
         if (currentSeq === reqSeq) {
           error = e instanceof Error ? e.message : String(e);
         }
@@ -86,11 +142,35 @@
           loading = false;
         }
       });
+
+    return () => controller.abort();
   });
 
   function resetPage() {
     page = 1;
   }
+
+  function resetFilters() {
+    gender = 'all';
+    ageGroup = 'all';
+    club = 'all';
+    stateFilter = 'all';
+    includeProvisional = true;
+    includeInternational = true;
+    searchText = '';
+    debouncedSearch = '';
+    page = 1;
+  }
+
+  let hasActiveFilters = $derived(
+    gender !== 'all' ||
+      ageGroup !== 'all' ||
+      club !== 'all' ||
+      stateFilter !== 'all' ||
+      !includeProvisional ||
+      !includeInternational ||
+      searchText.trim().length > 0
+  );
 
   let totalPages = $derived(data ? Math.max(1, Math.ceil(data.total / data.page_size)) : 1);
 </script>
@@ -115,6 +195,7 @@
   <div class="toggles-group">
     <div class="segmented" role="group" aria-label="Rating set">
       <button
+        aria-pressed={ratingSet === 'usab'}
         class={{ active: ratingSet === 'usab' }}
         onclick={() => {
           ratingSet = 'usab';
@@ -124,6 +205,7 @@
         USAB
       </button>
       <button
+        aria-pressed={ratingSet === 'club'}
         class={{ active: ratingSet === 'club' }}
         onclick={() => {
           ratingSet = 'club';
@@ -136,6 +218,7 @@
 
     <div class="segmented" role="group" aria-label="Discipline">
       <button
+        aria-pressed={discipline === 'singles'}
         class={{ active: discipline === 'singles' }}
         onclick={() => {
           discipline = 'singles';
@@ -145,6 +228,7 @@
         Singles
       </button>
       <button
+        aria-pressed={discipline === 'doubles'}
         class={{ active: discipline === 'doubles' }}
         onclick={() => {
           discipline = 'doubles';
@@ -184,14 +268,8 @@
       <div>
         <div class="guide-heading">Provisional (Prov)</div>
         <p class="guide-text">
-          Fewer than 5 rated matches in this ladder. Ratings settle as more results are recorded.
-          <a
-            href="/about"
-            onclick={(e) => {
-              e.preventDefault();
-              router.navigate('/about');
-            }}
-          >
+          Fewer than {provMin} rated matches in this ladder. Ratings settle as more results are recorded.
+          <a href="/about" onclick={(e) => handleLinkClick(e, '/about')}>
             Full methodology →
           </a>
         </p>
@@ -242,15 +320,20 @@
   <div class="controls-row secondary-controls">
     <label class="checkbox-label">
       <input type="checkbox" bind:checked={includeProvisional} onchange={resetPage} />
-      Include Provisional (&lt;5 matches)
+      Include Provisional (&lt;{provMin} matches)
     </label>
     <label class="checkbox-label">
       <input type="checkbox" bind:checked={includeInternational} onchange={resetPage} />
       Include International (PanAm)
     </label>
+    {#if hasActiveFilters}
+      <button type="button" class="reset-link" onclick={resetFilters}>Reset filters</button>
+    {/if}
     <span class="result-count">
-      {#if data}
-        Showing <strong>{data.items.length}</strong> of <strong>{data.total}</strong> rated players
+      {#if loading && data}
+        Updating…
+      {:else if data}
+        Showing <strong>{data.items.length}</strong> of <strong>{data.total.toLocaleString()}</strong> rated players
       {:else if loading}
         Loading ratings...
       {/if}
@@ -258,10 +341,13 @@
   </div>
 
   {#if error}
-    <div class="alert-error">{error}</div>
+    <div class="alert-error error-row">
+      <span>{error}</span>
+      <button type="button" class="btn" onclick={() => (reloadNonce += 1)}>Retry</button>
+    </div>
   {/if}
 
-  <div class="table-wrap">
+  <div class={['table-wrap', { refreshing: loading && !!data }]}>
     <table>
       <thead>
         <tr>
@@ -296,7 +382,16 @@
         {#if !data || data.items.length === 0}
           <tr>
             <td colspan="7" class="empty-cell">
-              {loading ? 'Loading leaderboard...' : 'No players match the selected filters.'}
+              {#if loading}
+                Loading leaderboard...
+              {:else}
+                No players match the selected filters.
+                {#if hasActiveFilters}
+                  <button type="button" class="reset-link" style="margin-left: 8px;" onclick={resetFilters}>
+                    Reset filters
+                  </button>
+                {/if}
+              {/if}
             </td>
           </tr>
         {:else}
@@ -313,10 +408,7 @@
                   <a
                     href="{row.player_url}?ladder={ratingSet}_{discipline}"
                     class="player-name"
-                    onclick={(e) => {
-                      e.preventDefault();
-                      router.navigate(`${row.player_url}?ladder=${ratingSet}_${discipline}`);
-                    }}
+                    onclick={(e) => handleLinkClick(e, `${row.player_url}?ladder=${ratingSet}_${discipline}`)}
                   >
                     {row.name}
                   </a>
@@ -334,7 +426,7 @@
                   {#if row.is_provisional}
                     <span
                       class="badge badge-prov"
-                      title="Provisional: fewer than 5 rated matches in this ladder; rating is still settling"
+                      title="Provisional: fewer than {provMin} rated matches in this ladder; rating is still settling"
                     >
                       Prov
                     </span>
@@ -363,13 +455,7 @@
                 {row.wins}–{row.losses}
               </td>
               <td class="text-right num">
-                <span
-                  class={row.last_delta_ordinal > 0.05
-                    ? 'delta-pos'
-                    : row.last_delta_ordinal < -0.05
-                      ? 'delta-neg'
-                      : 'delta-zero'}
-                >
+                <span class={deltaClass(row.last_delta_ordinal)}>
                   {fmtDelta(row.last_delta_ordinal)}
                 </span>
               </td>
@@ -438,6 +524,29 @@
     justify-content: space-between;
     padding-bottom: 12px;
     border-bottom: 1px solid var(--border);
+  }
+  .reset-link {
+    background: none;
+    border: none;
+    padding: 0;
+    font: inherit;
+    font-size: 0.85rem;
+    font-weight: 600;
+    color: var(--accent);
+    cursor: pointer;
+  }
+  .reset-link:hover {
+    text-decoration: underline;
+  }
+  .error-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+  }
+  .refreshing {
+    opacity: 0.6;
+    transition: opacity 0.12s;
   }
   .result-count {
     font-size: 0.86rem;
