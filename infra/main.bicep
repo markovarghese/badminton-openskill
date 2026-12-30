@@ -26,6 +26,9 @@ param sqlAdminPassword string
 @minValue(60)
 param sqlAutoPauseDelayMinutes int = 60
 
+@description('Enable HTTP health probes on /api/health:8080 (set false only during initial placeholder bootstrap before the app image is pushed to GHCR)')
+param enableHealthProbes bool = true
+
 var logAnalyticsName = 'law-${appName}'
 var containerEnvName = 'cae-${appName}'
 var connectionString = 'Server=tcp:${sqlServer.properties.fullyQualifiedDomainName},1433;Initial Catalog=${sqlDatabaseName};User ID=${sqlAdminLogin};Password=${sqlAdminPassword};Encrypt=True;TrustServerCertificate=False;'
@@ -159,7 +162,7 @@ resource containerApp 'Microsoft.App/containerApps@2024-03-01' = {
               value: 'info,mssql_tds=warn'
             }
           ]
-          probes: [
+          probes: enableHealthProbes ? [
             {
               type: 'Startup'
               httpGet: {
@@ -186,7 +189,7 @@ resource containerApp 'Microsoft.App/containerApps@2024-03-01' = {
               }
               periodSeconds: 30
             }
-          ]
+          ] : []
         }
       ]
       scale: {
