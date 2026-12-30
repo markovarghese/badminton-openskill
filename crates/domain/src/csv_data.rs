@@ -579,14 +579,14 @@ pub fn load_and_validate_csv_dir(dir: &Path) -> Result<CsvBundle, Vec<CsvValidat
         };
 
         let new_scores = non_empty(raw.new_scores);
-        if let Some(ref sc) = new_scores {
-            if let Err(e) = parse_score(sc) {
-                errors.push(CsvValidationError::new(
-                    "match_overrides.csv",
-                    line,
-                    format!("malformed new_scores '{sc}': {e}"),
-                ));
-            }
+        if let Some(ref sc) = new_scores
+            && let Err(e) = parse_score(sc)
+        {
+            errors.push(CsvValidationError::new(
+                "match_overrides.csv",
+                line,
+                format!("malformed new_scores '{sc}': {e}"),
+            ));
         }
 
         if action == OverrideAction::OverrideScore && new_winner.is_none() && new_scores.is_none() {
@@ -620,19 +620,15 @@ pub fn load_and_validate_csv_dir(dir: &Path) -> Result<CsvBundle, Vec<CsvValidat
 }
 
 fn non_empty(s: String) -> Option<String> {
-    if s.trim().is_empty() {
-        None
-    } else {
-        Some(s)
-    }
+    if s.trim().is_empty() { None } else { Some(s) }
 }
 
 fn parse_and_check_ref(raw: &str, known_club_keys: &HashSet<String>) -> Result<PlayerRef, String> {
     let pref = PlayerRef::parse(raw)?;
-    if let PlayerRef::Club(ref key) = pref {
-        if !known_club_keys.contains(key) {
-            return Err(format!("unknown club player key '{key}'"));
-        }
+    if let PlayerRef::Club(ref key) = pref
+        && !known_club_keys.contains(key)
+    {
+        return Err(format!("unknown club player key '{key}'"));
     }
     Ok(pref)
 }

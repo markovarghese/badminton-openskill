@@ -1,14 +1,14 @@
-use anyhow::{anyhow, Result};
+use anyhow::{Result, anyhow};
 use chrono::NaiveDate;
 use clap::{Parser, Subcommand};
-use db::{load_replay_inputs, run_migrations, DbConfig, DbConn};
-use domain::{load_and_validate_csv_dir, OpenSkillConfig, RatingSet};
-use ratings::{evaluate_walk_forward, EvaluateOptions, EvaluationReport};
-use server::{run_server, ServerConfig};
+use db::{DbConfig, DbConn, load_replay_inputs, run_migrations};
+use domain::{OpenSkillConfig, RatingSet, load_and_validate_csv_dir};
+use ratings::{EvaluateOptions, EvaluationReport, evaluate_walk_forward};
+use server::{ServerConfig, run_server};
 use std::path::PathBuf;
 use std::str::FromStr;
 use sync::{
-    recompute_ratings_in_db, reconcile_csv_dir, run_feathers_sync, FeathersClient, SyncOptions,
+    FeathersClient, SyncOptions, recompute_ratings_in_db, reconcile_csv_dir, run_feathers_sync,
 };
 use tracing_subscriber::EnvFilter;
 
@@ -125,12 +125,12 @@ async fn main() -> Result<()> {
         Commands::ValidateCsv { data_dir } => match load_and_validate_csv_dir(&data_dir) {
             Ok(bundle) => {
                 println!(
-                        "CSV validation passed: {} club players, {} club matches, {} overrides (sha256={})",
-                        bundle.club_players.len(),
-                        bundle.club_matches.len(),
-                        bundle.match_overrides.len(),
-                        bundle.bundle_sha256
-                    );
+                    "CSV validation passed: {} club players, {} club matches, {} overrides (sha256={})",
+                    bundle.club_players.len(),
+                    bundle.club_matches.len(),
+                    bundle.match_overrides.len(),
+                    bundle.bundle_sha256
+                );
             }
             Err(errs) => {
                 for err in &errs {

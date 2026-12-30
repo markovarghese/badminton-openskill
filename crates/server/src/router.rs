@@ -1,21 +1,21 @@
 use crate::api::{
-    health_handler, meta_handler, player_detail_by_club_handler, player_detail_by_intl_handler,
-    player_detail_by_usab_handler, player_detail_handler, player_search_handler, predict_handler,
-    rankings_handler, AppState,
+    AppState, health_handler, meta_handler, player_detail_by_club_handler,
+    player_detail_by_intl_handler, player_detail_by_usab_handler, player_detail_handler,
+    player_search_handler, predict_handler, rankings_handler,
 };
 use crate::cache::RankingsCache;
 use anyhow::{Context, Result};
 use axum::extract::DefaultBodyLimit;
-use axum::http::{header, HeaderValue, Method, StatusCode};
+use axum::http::{HeaderValue, Method, StatusCode, header};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use db::{load_snapshot, run_migrations, DbConfig, DbConn};
+use db::{DbConfig, DbConn, load_snapshot, run_migrations};
 use domain::OpenSkillConfig;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
-use sync::{reconcile_csv_dir, run_feathers_sync, FeathersClient, SyncOptions};
+use sync::{FeathersClient, SyncOptions, reconcile_csv_dir, run_feathers_sync};
 use tokio::sync::RwLock;
 use tower_http::compression::CompressionLayer;
 use tower_http::cors::{Any, CorsLayer};

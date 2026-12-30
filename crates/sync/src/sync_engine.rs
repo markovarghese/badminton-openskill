@@ -3,15 +3,15 @@ use crate::recompute::recompute_ratings_in_db;
 use anyhow::Result;
 use chrono::{NaiveDate, Utc};
 use db::{
-    ensure_usab_player_stub, load_all_matches, load_all_players, load_all_tournaments,
-    load_sync_state, nullify_match, update_sync_state, upsert_international_player, upsert_match,
-    upsert_tournament, upsert_usab_player, DbConfig, DbConn, UpsertMatchInput,
-    UpsertUsabPlayerInput,
+    DbConfig, DbConn, UpsertMatchInput, UpsertUsabPlayerInput, ensure_usab_player_stub,
+    load_all_matches, load_all_players, load_all_tournaments, load_sync_state, nullify_match,
+    update_sync_state, upsert_international_player, upsert_match, upsert_tournament,
+    upsert_usab_player,
 };
 use domain::{
-    canonicalize_teams, compute_match_fingerprint, flip_score_string, make_international_key,
-    parse_score, round_to_order, strip_seeding_suffix, Discipline, MatchSource, MatchStatus,
-    OpenSkillConfig, Tournament,
+    Discipline, MatchSource, MatchStatus, OpenSkillConfig, Tournament, canonicalize_teams,
+    compute_match_fingerprint, flip_score_string, make_international_key, parse_score,
+    round_to_order, strip_seeding_suffix,
 };
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -168,10 +168,11 @@ pub async fn run_feathers_sync(
     for summary in &summaries {
         // When smoke-testing with `--limit-players`, stop scanning tournaments once we have
         // enough candidate players to avoid unnecessary requests.
-        if let Some(limit_p) = opts.limit_players {
-            if affected_usab_ids.len() >= limit_p && tournaments_checked >= 1 {
-                break;
-            }
+        if let Some(limit_p) = opts.limit_players
+            && affected_usab_ids.len() >= limit_p
+            && tournaments_checked >= 1
+        {
+            break;
         }
 
         let detail = match client.fetch_tournament(summary.id).await {

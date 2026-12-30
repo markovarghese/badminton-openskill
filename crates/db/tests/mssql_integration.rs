@@ -1,13 +1,13 @@
 use chrono::NaiveDate;
 use db::{
-    load_all_matches, load_all_players, load_audit_log_count, load_snapshot, nullify_match,
-    replace_overrides, replace_ratings_and_history, run_migrations, upsert_club_player,
-    upsert_international_player, upsert_match, upsert_tournament, upsert_usab_player, DbConfig,
-    DbConn, UpsertMatchInput, UpsertUsabPlayerInput,
+    DbConfig, DbConn, UpsertMatchInput, UpsertUsabPlayerInput, load_all_matches, load_all_players,
+    load_audit_log_count, load_snapshot, nullify_match, replace_overrides,
+    replace_ratings_and_history, run_migrations, upsert_club_player, upsert_international_player,
+    upsert_match, upsert_tournament, upsert_usab_player,
 };
 use domain::{
-    compute_match_fingerprint, ClubPlayerCsvRow, Discipline, MatchOverrideCsvRow, MatchSource,
-    MatchStatus, OpenSkillConfig, OverrideAction, Tournament, WinnerSide,
+    ClubPlayerCsvRow, Discipline, MatchOverrideCsvRow, MatchSource, MatchStatus, OpenSkillConfig,
+    OverrideAction, Tournament, WinnerSide, compute_match_fingerprint,
 };
 use ratings::replay_all;
 use std::time::Duration;
@@ -36,7 +36,9 @@ async fn reset_test_db(cfg: &DbConfig) {
 #[tokio::test]
 async fn mssql_end_to_end_migrations_dedup_merge_and_hydration() {
     let Some(cfg) = test_db_config() else {
-        eprintln!("Skipping MSSQL integration test (MSSQL_TEST_CONNECTION_STRING / MSSQL_CONNECTION_STRING not set)");
+        eprintln!(
+            "Skipping MSSQL integration test (MSSQL_TEST_CONNECTION_STRING / MSSQL_CONNECTION_STRING not set)"
+        );
         return;
     };
 

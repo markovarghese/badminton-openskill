@@ -1,12 +1,13 @@
 use crate::recompute::recompute_ratings_in_db;
-use anyhow::{anyhow, Result};
+use anyhow::{Result, anyhow};
 use db::{
-    ensure_usab_player_stub, load_sync_state, nullify_removed_club_matches, replace_overrides,
-    update_sync_state, upsert_club_player, upsert_match, DbConn, UpsertMatchInput,
+    DbConn, UpsertMatchInput, ensure_usab_player_stub, load_sync_state,
+    nullify_removed_club_matches, replace_overrides, update_sync_state, upsert_club_player,
+    upsert_match,
 };
 use domain::{
-    compute_club_match_fingerprint, load_and_validate_csv_dir, MatchSource, OpenSkillConfig,
-    PlayerRef,
+    MatchSource, OpenSkillConfig, PlayerRef, compute_club_match_fingerprint,
+    load_and_validate_csv_dir,
 };
 use std::collections::{HashMap, HashSet};
 use std::path::Path;

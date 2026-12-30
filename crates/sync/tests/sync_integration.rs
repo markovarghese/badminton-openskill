@@ -1,10 +1,10 @@
 use db::{
-    load_all_matches, load_all_players, load_audit_log_count, run_migrations, DbConfig, DbConn,
+    DbConfig, DbConn, load_all_matches, load_all_players, load_audit_log_count, run_migrations,
 };
 use domain::{Discipline, MatchStatus, OpenSkillConfig};
 use serde_json::json;
 use std::time::Duration;
-use sync::{run_feathers_sync, FeathersClient, SyncOptions};
+use sync::{FeathersClient, SyncOptions, run_feathers_sync};
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 

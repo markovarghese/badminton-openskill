@@ -1,5 +1,5 @@
 # Stage 1: Build Svelte 5 + TypeScript SPA
-FROM node:22-slim AS frontend-builder
+FROM node:26-slim AS frontend-builder
 WORKDIR /src/frontend
 COPY frontend/package.json frontend/package-lock.json ./
 RUN npm ci

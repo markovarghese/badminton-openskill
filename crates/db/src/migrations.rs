@@ -1,6 +1,6 @@
-use crate::client::{col_i32, col_str, p_i32, p_str, DbConn};
+use crate::client::{DbConn, col_i32, col_str, p_i32, p_str};
 use crate::config::DbConfig;
-use anyhow::{anyhow, Context, Result};
+use anyhow::{Context, Result, anyhow};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use tracing::info;

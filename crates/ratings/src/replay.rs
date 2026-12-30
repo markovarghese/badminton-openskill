@@ -1,9 +1,9 @@
-use crate::openskill::{ordinal, rate_plackett_luce, Rating};
+use crate::openskill::{Rating, ordinal, rate_plackett_luce};
 use chrono::NaiveDate;
 use domain::{
-    compute_avg_margin, parse_score, Discipline, MatchOverride, MatchRecord, MatchSource,
-    MatchStatus, OpenSkillConfig, OverrideAction, Player, PlayerRating, RatingHistoryPoint,
-    RatingSet, WinnerSide,
+    Discipline, MatchOverride, MatchRecord, MatchSource, MatchStatus, OpenSkillConfig,
+    OverrideAction, Player, PlayerRating, RatingHistoryPoint, RatingSet, WinnerSide,
+    compute_avg_margin, parse_score,
 };
 use std::collections::HashMap;
 

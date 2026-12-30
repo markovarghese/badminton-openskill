@@ -1,4 +1,4 @@
-use crate::openskill::{predict_win, rate_plackett_luce, Rating};
+use crate::openskill::{Rating, predict_win, rate_plackett_luce};
 use crate::replay::{
     apply_overrides, has_duplicate_participants, match_openskill_scores,
     sort_matches_deterministically,

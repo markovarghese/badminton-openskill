@@ -1,4 +1,4 @@
-use axum::body::{to_bytes, Body};
+use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode};
 use chrono::{NaiveDate, Utc};
 use db::DatabaseSnapshot;
@@ -7,8 +7,8 @@ use domain::{
     Tournament, WinnerSide,
 };
 use ratings::replay_all;
-use serde_json::{json, Value};
-use server::{build_router, AppState, RankingsCache};
+use serde_json::{Value, json};
+use server::{AppState, RankingsCache, build_router};
 use std::path::Path;
 use std::sync::Arc;
 use tokio::sync::RwLock;

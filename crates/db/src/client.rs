@@ -1,5 +1,5 @@
 use crate::config::DbConfig;
-use anyhow::{anyhow, Context, Result};
+use anyhow::{Context, Result, anyhow};
 use chrono::{DateTime, Duration, NaiveDate, NaiveDateTime, Utc};
 use mssql_tds::connection::tds_client::{ResultSet, TdsClient};
 use mssql_tds::datatypes::column_values::ColumnValues;

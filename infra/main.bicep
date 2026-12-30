@@ -32,7 +32,7 @@ param enableHealthProbes bool = true
 var logAnalyticsName = 'law-${appName}'
 var containerEnvName = 'cae-${appName}'
 
-resource logAnalytics 'Microsoft.OperationalInsights/workspaces@2023-09-01' = {
+resource logAnalytics 'Microsoft.OperationalInsights/workspaces@2026-03-01' = {
   name: logAnalyticsName
   location: location
   properties: {
@@ -84,7 +84,7 @@ resource sqlDatabase 'Microsoft.Sql/servers/databases@2023-08-01-preview' = {
   }
 }
 
-resource containerAppsEnv 'Microsoft.App/managedEnvironments@2024-03-01' = {
+resource containerAppsEnv 'Microsoft.App/managedEnvironments@2026-07-01' = {
   name: containerEnvName
   location: location
   properties: {
@@ -98,7 +98,7 @@ resource containerAppsEnv 'Microsoft.App/managedEnvironments@2024-03-01' = {
   }
 }
 
-resource containerApp 'Microsoft.App/containerApps@2024-03-01' = {
+resource containerApp 'Microsoft.App/containerApps@2026-07-01' = {
   name: appName
   location: location
   properties: {

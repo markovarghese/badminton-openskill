@@ -304,16 +304,16 @@ pub fn rate_plackett_luce(
     }
 
     // Step 5: Post-model margin amplification (openskill.js v5.2.0 default when !pairwiseMargin)
-    if !config.pairwise_margin {
-        if let (Some(sc), Some(margin)) = (scores, config.margin) {
-            if margin > 0.0 && sc.len() == n {
-                for (i, team) in result.iter_mut().enumerate() {
-                    let factor = margin_factor(sc, i, margin);
-                    for (k, p) in team.iter_mut().enumerate() {
-                        let prior_mu = processed[i][k].mu;
-                        p.mu = prior_mu + factor * (p.mu - prior_mu);
-                    }
-                }
+    if !config.pairwise_margin
+        && let (Some(sc), Some(margin)) = (scores, config.margin)
+        && margin > 0.0
+        && sc.len() == n
+    {
+        for (i, team) in result.iter_mut().enumerate() {
+            let factor = margin_factor(sc, i, margin);
+            for (k, p) in team.iter_mut().enumerate() {
+                let prior_mu = processed[i][k].mu;
+                p.mu = prior_mu + factor * (p.mu - prior_mu);
             }
         }
     }

@@ -15,7 +15,7 @@
 
 ## Local Development Quickstart
 
-Run everything in Docker (SQL Server 2022 + web app on `http://localhost:8080`):
+Run everything in Docker (SQL Server 2025 + web app on `http://localhost:8080`):
 
 ```bash
 docker compose --profile app up -d --build
@@ -24,7 +24,7 @@ docker compose --profile app up -d --build
 Or run the Rust backend and Svelte SPA locally against the Docker MSSQL container:
 
 ```bash
-# 1. Start local SQL Server 2022 Developer container
+# 1. Start local SQL Server 2025 Developer container
 docker compose up -d mssql
 
 # 2. Copy env template

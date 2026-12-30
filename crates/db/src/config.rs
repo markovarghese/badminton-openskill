@@ -1,4 +1,4 @@
-use anyhow::{anyhow, Context, Result};
+use anyhow::{Context, Result, anyhow};
 use mssql_tds::connection::client_context::ClientContext;
 use mssql_tds::connection::tds_client::TdsClient;
 use mssql_tds::connection_provider::tds_connection_provider::TdsConnectionProvider;
@@ -20,10 +20,10 @@ pub struct DbConfig {
 impl DbConfig {
     /// Load DB configuration from `MSSQL_CONNECTION_STRING` or fallback `MSSQL_*` env vars.
     pub fn from_env() -> Result<Self> {
-        if let Ok(conn_str) = std::env::var("MSSQL_CONNECTION_STRING") {
-            if !conn_str.trim().is_empty() {
-                return Self::parse_connection_string(&conn_str);
-            }
+        if let Ok(conn_str) = std::env::var("MSSQL_CONNECTION_STRING")
+            && !conn_str.trim().is_empty()
+        {
+            return Self::parse_connection_string(&conn_str);
         }
 
         let host = std::env::var("MSSQL_HOST").unwrap_or_else(|_| "127.0.0.1".to_string());

@@ -195,10 +195,10 @@ impl RankingsCache {
         if let Some(&pid) = self.key_to_player_id.get(&trimmed.to_ascii_lowercase()) {
             return Some(pid);
         }
-        if let Ok(num) = trimmed.parse::<i64>() {
-            if self.players.contains_key(&num) {
-                return Some(num);
-            }
+        if let Ok(num) = trimmed.parse::<i64>()
+            && self.players.contains_key(&num)
+        {
+            return Some(num);
         }
         None
     }

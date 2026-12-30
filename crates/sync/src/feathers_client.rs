@@ -1,5 +1,5 @@
-use anyhow::{anyhow, Context, Result};
-use rand::Rng;
+use anyhow::{Context, Result, anyhow};
+use rand::RngExt;
 use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;

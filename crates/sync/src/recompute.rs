@@ -1,6 +1,6 @@
 use anyhow::{Context, Result};
 use db::{
-    load_replay_inputs, load_sync_state, replace_ratings_and_history, update_sync_state, DbConn,
+    DbConn, load_replay_inputs, load_sync_state, replace_ratings_and_history, update_sync_state,
 };
 use domain::OpenSkillConfig;
 use ratings::replay_all;

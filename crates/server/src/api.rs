@@ -1,11 +1,11 @@
 use crate::cache::RankingsCache;
+use axum::Json;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use axum::Json;
 use chrono::{DateTime, Datelike, NaiveDate, Utc};
 use domain::{Discipline, MatchSource, MatchStatus, OpenSkillConfig, RatingSet, WinnerSide};
-use ratings::{ordinal, predict_draw, predict_win, rate_plackett_luce, Rating};
+use ratings::{Rating, ordinal, predict_draw, predict_win, rate_plackett_luce};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::str::FromStr;
@@ -246,30 +246,29 @@ pub async fn rankings_handler(
         if !include_international && player.is_international {
             continue;
         }
-        if let Some(gf) = gender_filter {
-            if !player
+        if let Some(gf) = gender_filter
+            && !player
                 .gender
                 .as_deref()
                 .is_some_and(|g| g.eq_ignore_ascii_case(gf))
-            {
-                continue;
-            }
+        {
+            continue;
         }
         let age_group = player.derived_age_group(reference_year);
-        if let Some(af) = age_filter {
-            if !age_group.eq_ignore_ascii_case(af) {
-                continue;
-            }
+        if let Some(af) = age_filter
+            && !age_group.eq_ignore_ascii_case(af)
+        {
+            continue;
         }
-        if let Some(cf) = club_filter {
-            if !player.clubs.iter().any(|c| c.eq_ignore_ascii_case(cf)) {
-                continue;
-            }
+        if let Some(cf) = club_filter
+            && !player.clubs.iter().any(|c| c.eq_ignore_ascii_case(cf))
+        {
+            continue;
         }
-        if let Some(sf) = state_filter {
-            if !player.states.iter().any(|s| s.eq_ignore_ascii_case(sf)) {
-                continue;
-            }
+        if let Some(sf) = state_filter
+            && !player.states.iter().any(|s| s.eq_ignore_ascii_case(sf))
+        {
+            continue;
         }
         if let Some(ref sq) = search_q {
             let name_match = player.name.to_ascii_lowercase().contains(sq);
