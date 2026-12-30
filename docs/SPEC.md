@@ -38,22 +38,23 @@ badminton-openskill/
 ├── Cargo.toml                  # Cargo workspace ([workspace.package].version = "0.1.0")
 ├── Cargo.lock
 ├── Dockerfile                  # Multi-stage: Node (Svelte build) + Rust (release) -> minimal runtime
-├── docker-compose.yml          # Local MSSQL 2022 Developer container + optional app service
+├── docker-compose.yml          # Local MSSQL 2025 Developer container + optional app service
 ├── .env.example                # Local env template (MSSQL_CONNECTION_STRING, etc.)
 ├── crates/
 │   ├── domain/                 # Canonical types, score parser, match fingerprinting, CSV schemas & validator
-│   ├── ratings/                # Pure-Rust, zero-IO OpenSkill v5.2.0 engine + deterministic replay
+│   ├── ratings/                # Pure-Rust, zero-IO OpenSkill v5.2.0 engine, deterministic replay, tuning & calibration
 │   ├── db/                     # mssql-tds client, Azure SQL wake-up retry, embedded T-SQL migrations, repos
 │   ├── sync/                   # 16feathers.org polite HTTP client, W/L diff sync, rolling sweep, CSV reconciler
 │   ├── server/                 # Axum router, in-memory RankingsCache, JSON API, SPA static serving, daily sync task
-│   └── cli/                    # Unified binary entrypoint: serve | migrate | validate-csv | import-csv | sync | recompute | evaluate
+│   └── cli/                    # Unified binary entrypoint: serve | migrate | validate-csv | import-csv | sync | recompute | evaluate | tune | calibrate
 ├── frontend/                   # Svelte 5 + Vite + TypeScript SPA
-├── data/                       # Repo-managed CSVs (checked by CI)
+├── data/                       # Repo-managed CSVs (checked by CI; see docs/CLUB_DATA.md)
 │   ├── club_players.csv
 │   ├── club_matches.csv
 │   └── match_overrides.csv
 ├── migrations/                 # Versioned T-SQL scripts embedded via include_str!
-│   └── 0001_initial_schema.sql
+│   ├── 0001_initial_schema.sql
+│   └── 0002_openskill_config_hash.sql
 ├── infra/
 │   ├── main.bicep              # Azure SQL Free Serverless + Container Apps Env + Container App
 │   └── AZURE_SETUP.md          # OIDC federated credential, subscription & secret setup guide
@@ -87,8 +88,8 @@ Two rating sets, each with two discipline ladders (**4 ladders total**):
 - Optional unique `club_player_key` (`NVARCHAR(64)`, nullable) identifies players in `data/club_players.csv`.
   - If a club-only player later receives a USAB ID, adding `usab_id` to their row in `data/club_players.csv` links/merges their identity to the USAB player record so all club + USAB history stays unified.
 - **International / PanAm Opponents** (non-USAB players from `16feathers.org` PanAm events with `opponent_countries` non-empty):
-  - Stored with `usab_id = NULL`, `country = <ISO3>`, `is_international = 1`, deterministically keyed by `(normalized_name, country)` (treated as non-USAB/club-style players with no `16feathers.org` USAB profile link).
-  - Initialized with an **experienced-player prior** (configurable, default `mu = 32.0, sigma = 6.0` — instead of newcomer `mu = 25.0, sigma = 8.333`) so USAB juniors get fair rating credit when competing against PanAm international rosters.
+  - Stored with `usab_id = NULL`, `country = <ISO3>`, `is_international = 1`, deterministically keyed by `international_key` (`<country>:<normalized_name>`) (treated as non-USAB/club-style players with no `16feathers.org` USAB profile link).
+  - Initialized with the standard newcomer prior (`mu = 25.0, sigma = 8.333`, configurable; updated in `v1.0.0` from the earlier `(32.0, 6.0)` prior after Milestone 2 validation in [`docs/TUNING_REPORT.md`](TUNING_REPORT.md) showed the elevated prior overrated international rosters).
 
 ### 3.3 Exact OpenSkill v5.2.0 Parameters & Score Margin Formula
 - **Model**: **Plackett-Luce** (`openskill.js` v5.2.0 default).
@@ -116,7 +117,7 @@ Two rating sets, each with two discipline ladders (**4 ladders total**):
        - Dominant wins (`diff > 2.5`, e.g., `21–10` or `21–5`) amplify $\mu$ deltas by OpenSkill's `1 + ln(1 + diff - margin)` while keeping $\sigma$ unaffected.
 - **Display Ordinal**:
   $$\text{ordinal} = \text{target} + \alpha \times (\mu - z \times \sigma) = 1500.0 + 20.0 \times (\mu - 3.0 \times \sigma)$$
-  - Newcomer starts at `1500.0`; settled `mu = 25` sits near `2000`. Raw `mu` and `sigma` are displayed in player detail views and API responses.
+  - Newcomer starts at `1500.0`; across USAB juniors under the tuned `v1.0.0` parameters (`beta = 9.0, tau = 0.50`), typical ratings span `~800–3200`. Raw `mu` and `sigma` are displayed in player detail views and API responses.
 - **Predictions**: Implement OpenSkill v5.2.0 `predict_win(teams)` (normalized win probabilities) and `predict_draw(teams)` (match competitiveness/quality score) for 1v1 and 2v2 matchups.
 - **Deterministic Replay Ordering**: Full chronological recomputation across all active matches sorted by `(played_date ASC, source_rank ASC, tournament_id ASC, round_order ASC, category ASC, age_group ASC, match_fingerprint ASC)` — 100% independent of SQL `IDENTITY` IDs so ratings are bit-for-bit identical across DB wipes, rebuilds, or incremental sync histories. Expected runtime: **< 1 second** in Rust for ~77k matches across both rating sets, recording current ratings + per-match rating history snapshots `(mu_after, sigma_after, ordinal_after, delta_ordinal)`.
 - **Walk-Forward Accuracy Evaluator (`crates/ratings` + `cli evaluate`)**: Prequential (zero-leakage) chronological evaluator that calls `predict_win` *before* `rate` on every rated match after a configurable warm-up window (default: both sides have `>= 5` prior rated matches, plus optional `--eval-from` / `--eval-to` chronological split dates to prevent overfitting). Computes **Log-Loss**, **Brier Score**, **Pick Accuracy**, and **Calibration / ECE** across probability decile buckets (`50–60%`, ..., `90–100%`), broken down by overall, `singles` vs. `doubles`, and `international` (PanAm) matches. Supports CLI flags to compare parameter variants (pure W/L vs. `margin` values, `tau`, `beta`, `limit_sigma`, and international prior `mu`/`sigma`).
@@ -143,7 +144,7 @@ Live inspection of `https://www.16feathers.org` confirmed a JSON-backed SPA (~12
    - Step 6: Run `< 1s` deterministic full recompute, persist updated ratings & history snapshots, update `sync_state`, and atomically swap `Arc<RankingsCache>`.
 
 ### 4.2 Repo-Managed CSVs (`data/*.csv`)
-All non-`16feathers.org` data lives in `data/` in Git:
+All non-`16feathers.org` data lives in `data/` in Git (see **[docs/CLUB_DATA.md](CLUB_DATA.md)** for complete schemas, linking rules, and examples):
 1. **`data/club_players.csv`**:
    - Columns: `club_player_key,name,gender,club,state,est_birth_year,usab_id`
    - Links club-only players to a `usab_id` when known (or later when added).
@@ -168,33 +169,33 @@ All non-`16feathers.org` data lives in `data/` in Git:
 - **Connection Lifecycle**: Short-lived, on-demand connections (no persistent idle pool keeping Azure SQL awake). Built-in exponential retry/backoff for Azure SQL serverless cold-resume errors (e.g., error `40613`, transient login timeout up to ~90s).
 - **Migrations**: Embedded T-SQL scripts (`migrations/0001_initial_schema.sql`, ...) applied transactionally by a lightweight runner tracked in `dbo._schema_migrations (version, name, checksum_sha256, applied_at)`.
 
-### Core Tables (`0001_initial_schema.sql`)
-- `players` (`player_id`, `usab_id`, `club_player_key`, `name`, `gender`, `clubs_json`, `states_json`, `est_birth_year`, `country`, `is_international`, `is_inactive`, `is_alumni`, `last_synced_at`)
+### Core Tables (`0001_initial_schema.sql`, `0002_openskill_config_hash.sql`)
+- `players` (`player_id`, `usab_id`, `club_player_key`, `international_key`, `name`, `gender`, `clubs_json`, `states_json`, `est_birth_year`, `country`, `is_international`, `is_inactive`, `is_alumni`, `last_synced_at`)
 - `tournaments` (`tournament_id`, `source`, `name`, `tournament_type`, `start_date`, `end_date`, `region`, `city`, `state`, `wl_checksum_sha256`, `last_synced_at`)
 - `matches` (`match_id`, `source` [`usab`|`club`], `match_fingerprint`, `external_key`, `tournament_id`, `club_event`, `played_date`, `discipline` [`singles`|`doubles`], `category`, `age_group`, `round_name`, `round_order`, `team_a_p1`, `team_a_p2`, `team_b_p1`, `team_b_p2`, `winner_side` [`A`|`B`], `raw_score`, `status` [`completed`|`retired`|`walkover`|`nullified`], `duration_minutes`, `updated_at`)
 - `match_overrides` (`override_id`, `target_source`, `target_key`, `action`, `new_winner`, `new_scores`, `reason`)
 - `match_audit_log` (`audit_id`, `match_id`, `changed_at`, `change_type`, `old_payload_json`, `new_payload_json`)
 - `player_ratings` (`rating_set` [`usab`|`club`], `discipline` [`singles`|`doubles`], `player_id`, `mu`, `sigma`, `ordinal`, `matches_played`, `wins`, `losses`, `last_match_date`, `last_delta_ordinal`, `is_provisional`, `rank_overall`)
 - `rating_history` (`rating_set`, `discipline`, `player_id`, `match_id`, `played_date`, `mu_after`, `sigma_after`, `ordinal_after`, `delta_ordinal`)
-- `sync_state` (`id`, `feathers_db_mtime`, `csv_bundle_hash`, `last_sync_started_at`, `last_sync_completed_at`, `last_recompute_duration_ms`, `rolling_cursor_player_id`)
+- `sync_state` (`id`, `feathers_db_mtime`, `csv_bundle_hash`, `openskill_config_hash`, `last_sync_started_at`, `last_sync_completed_at`, `last_recompute_duration_ms`, `rolling_cursor_player_id`)
 
 ---
 
 ## 6. Web Server (`Axum`) & Frontend (`Svelte / TypeScript`)
 
 ### 6.1 Read-Only JSON API (Served 100% From `Arc<RankingsCache>`)
-- `GET /api/health` — `{ status, app_version, git_sha, cache_loaded, players_count, matches_count, last_sync_at }`
-- `GET /api/meta` — OpenSkill parameters, available filter facets (clubs, states, age groups), `16feathers.org` `db_mtime`, CSV hash, SemVer version.
+- `GET /api/health` — `{ status, app_version, git_sha, cache_loaded, players_count, matches_count, last_sync_at }` (`Cache-Control: no-store`)
+- `GET /api/meta` — OpenSkill parameters, `model_validation` summary metrics, available filter facets (clubs, states, age groups), `16feathers.org` `db_mtime`, CSV hash, SemVer version.
 - `GET /api/rankings` — Query params: `set` (`usab`|`club`), `discipline` (`singles`|`doubles`), `gender` (`all`|`M`|`F`), `age_group` (`all`|`U11`..`U19`|`open`), `club`, `state`, `include_provisional` (`bool`), `include_international` (`bool`), `q` (name or USAB ID search), `page`, `page_size`.
 - `GET /api/players/usab/:usab_id`, `GET /api/players/club/:club_key`, `GET /api/players/intl/:country/:slug` (plus backward-compatible `GET /api/players/:id`) — Player summary, stable `player_key`/`player_url`, `16feathers_url` (when `usab_id` present), USAB & Club Singles/Doubles ratings (`ordinal`, `mu`, `sigma`, `rank_overall`, `ladder_total`, `wins`, `losses`, `provisional`), full rating history series, and match history with per-match `delta_ordinal` and status badges.
 - `GET /api/players/search?q=...&set=...&discipline=...` — Fast typeahead search for the Matchup Predictor.
-- `POST /api/predict` — Body: `{ set, discipline, team_a: [player_id, ...], team_b: [player_id, ...] }` $\rightarrow$ returns `{ team_a_win_prob, team_b_win_prob, draw_quality, team_a_players, team_b_players, rating_stakes, h2h_exact_a_wins, h2h_exact_b_wins, direct_matches, common_opponents, team_a_history, team_b_history }`.
+- `POST /api/predict` — Body: `{ set, discipline, team_a: [player_id, ...], team_b: [player_id, ...] }` $\rightarrow$ returns `{ team_a_win_prob, team_b_win_prob, draw_quality, expected_score, team_a_players, team_b_players, rating_stakes, h2h_exact_a_wins, h2h_exact_b_wins, direct_matches, common_opponents, team_a_history, team_b_history }`.
 
 ### 6.2 Svelte 5 + TypeScript SPA (4 Pages)
-1. **Leaderboard (`/`)**: Plain-English scale cue (**higher is stronger**, starts at 1500, typical range ~900–2850) with collapsible **"How to read these ratings"** guide, `USAB` vs `Club (Combined)` and `Singles` vs `Doubles` toggles, full filter bar (gender, age group, club, state, provisional, international), live search, paginated table showing Rank, Player (internal link carrying the active `?ladder=` param + external `16feathers.org ↗` icon when `usab_id` exists), `Rating ↑`, `Skill (μ ± σ)`, `W–L`, and `Last Δ` (with accessible `?` tooltips on rating headers and `Prov` badges). All non-default filters/toggles/search/page sync to URL query parameters via `history.replaceState` for shareable links without polluting browser Back history.
+1. **Leaderboard (`/`)**: Plain-English scale cue (**higher is stronger**, starts at 1500, typical range ~800–3200) with collapsible **"How to read these ratings"** guide, `USAB` vs `Club (Combined)` and `Singles` vs `Doubles` toggles, full filter bar (gender, age group, club, state, provisional, international), live search, paginated table showing Rank, Player (internal link carrying the active `?ladder=` param + external `16feathers.org ↗` icon when `usab_id` exists), `Rating ↑`, `Skill (μ ± σ)`, `W–L`, and `Last Δ` (with accessible `?` tooltips on rating headers and `Prov` badges). All non-default filters/toggles/search/page sync to URL query parameters via `history.replaceState` for shareable links without polluting browser Back history.
 2. **Player Rating Detail (`/players/usab/:usab_id`, `/players/club/:club_key`, `/players/intl/:country/:slug`)**: Permanent, wipe-proof natural-key URLs (with automatic canonicalization from legacy numeric `/players/:id`), side-by-side clickable USAB & Club Singles/Doubles cards showing Rating (`Higher ↑` cue), `Skill μ ± σ` with `?` tooltip, and `Rank #X / Total` (plus `Top X%` when in the top half), **"Compare Head-to-Head →"** button (pre-filling `/predict`) and prominent **"View full USAB profile on 16feathers.org ↗"** link (no duplicated USAB bio/medals), interactive **Rating History Chart** (SVG timeline with `Higher = stronger ↑` cue), and **Match History & Rating Delta Table** (`USAB Δ` / `Club Δ` with `?` tooltips, scores, partner/opponents with one-click `H2H` links, `Walkover`/`Nullified`/`Retired` badges) scoped by default to the currently selected ladder (calling out total vs. rated counts when unrated `Walkover`/`Nullified` matches are present), with an **All Matches** toggle to view all disciplines and sources together. Active `?ladder=` and `?matches=all` selections sync to URL query parameters via `history.replaceState`.
-3. **Head-to-Head & Matchup Predictor (`/predict`)**: Interactive 1v1 (Singles) and 2v2 (Doubles) builder with typeahead player selection and side-swap, displaying live win probability bar, Match Competitiveness indicator (with `?` tooltip), **Projected Rating Stakes** (close vs. dominant win/loss ranges), WTN-inspired **Mirrored Stat Comparison** (rating, confidence derived from `σ`, ladder rank, overall record, direct H2H tally, common-opponents record), **Dual-Line Rating History Comparison** (1v1 shared calendar-date SVG chart with timeframe filter and vertical `H2H` meeting markers), **Direct Head-to-Head Match History** (exact pair-vs-pair + any-partner toggle in Doubles), and **Competitors in Common** (grouped W–L / Win % table with `All time / Past year / Past 6 mos` filter, `TOTAL` summary row, and expandable rows showing exact side-by-side match scores, dates, and rating deltas). Active `?set=`, `?discipline=`, `?a=`, and `?b=` stable natural player keys (e.g. `usab:539259`) sync to URL query parameters via `history.replaceState` and hydrate directly on shared link load.
-4. **Methodology & Status (`/about`)**: Opens with a jargon-free **"Quick Guide for Players & Parents"** (higher is stronger vs. USTA WTN, 1500 baseline & ~900–2850 range, `μ ± σ` & `Prov`, cross-age & margin rules), followed by OpenSkill v5.2.0 Plackett-Luce math, normalized score-margin weighting, `limitSigma`, international experienced prior, full **OpenSkill** attribution (`openskill.philihp.com`, `philihp/openskill.js`, Weng & Lin JMLR 2011) and `16feathers.org` attribution, sync freshness, and app SemVer + commit SHA.
+3. **Head-to-Head & Matchup Predictor (`/predict`)**: Interactive 1v1 (Singles) and 2v2 (Doubles) builder with typeahead player selection and side-swap, displaying live win probability bar, calibrated **Expected Match Projection** (`15-pt` default / `21-pt` toggle synced to `?format=21`, 4-bar set breakdown locked to headline win %, and IQR typical game score band), Match Competitiveness indicator (with `?` tooltip), **Projected Rating Stakes** (close vs. dominant win/loss ranges), WTN-inspired **Mirrored Stat Comparison** (rating, confidence derived from `σ`, ladder rank, overall record, direct H2H tally, common-opponents record), **Dual-Line Rating History Comparison** (1v1 shared calendar-date SVG chart with timeframe filter and vertical `H2H` meeting markers), **Direct Head-to-Head Match History** (exact pair-vs-pair + any-partner toggle in Doubles), and **Competitors in Common** (grouped W–L / Win % table with `All time / Past year / Past 6 mos` filter, `TOTAL` summary row, and expandable rows showing exact side-by-side match scores, dates, and rating deltas). Active `?set=`, `?discipline=`, `?format=`, `?a=`, and `?b=` stable natural player keys (e.g. `usab:539259`) sync to URL query parameters via `history.replaceState` and hydrate directly on shared link load.
+4. **Methodology & Status (`/about`)**: Opens with a jargon-free **"Quick Guide for Players & Parents"** (higher is stronger vs. USTA WTN, 1500 baseline & ~800–3200 range, `μ ± σ` & `Prov`, cross-age & margin rules), followed by **Model Validation & Accuracy** (held-out `2025–2026` Log-Loss, Pick Accuracy, ECE, Elo comparison, and Best-of-3 score calibration summary), OpenSkill v5.2.0 Plackett-Luce math, normalized score-margin weighting, `limitSigma`, international prior, full **OpenSkill** attribution (`openskill.philihp.com`, `philihp/openskill.js`, Weng & Lin JMLR 2011) and `16feathers.org` attribution, sync freshness, and app SemVer + commit SHA.
 
 ---
 

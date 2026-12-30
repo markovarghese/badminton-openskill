@@ -4,6 +4,7 @@
 
 - **Live App**: [https://badminton-openskill.wonderfulpond-0f89c2b8.centralus.azurecontainerapps.io](https://badminton-openskill.wonderfulpond-0f89c2b8.centralus.azurecontainerapps.io)
 - **Specification**: [docs/SPEC.md](docs/SPEC.md)
+- **Club Players, Matches & Overrides Guide**: [docs/CLUB_DATA.md](docs/CLUB_DATA.md)
 - **Model Tuning & Calibration Report**: [docs/TUNING_REPORT.md](docs/TUNING_REPORT.md)
 - **Azure Deployment Guide**: [infra/AZURE_SETUP.md](infra/AZURE_SETUP.md)
 
@@ -31,7 +32,7 @@ docker compose up -d mssql
 # 2. Copy env template
 cp .env.example .env
 
-# 3. Run migrations, import sample club CSVs, and polite smoke sync (10 players)
+# 3. Run migrations, import club CSVs (if populated), and polite smoke sync (10 players)
 cargo run --bin badminton-openskill -- migrate
 cargo run --bin badminton-openskill -- import-csv --data-dir ./data
 cargo run --bin badminton-openskill -- sync --limit-players 10
@@ -42,6 +43,20 @@ cd frontend && npm ci && npm run check && npm run build && cd ..
 # 5. Start web server on http://localhost:8080
 cargo run --bin badminton-openskill -- serve
 ```
+
+## Managing Club Players, Matches & Overrides
+
+All club players (`data/club_players.csv`), club matches (`data/club_matches.csv`), and score overrides/nullifications (`data/match_overrides.csv`) are managed in Git:
+
+1. Add club-only players in `data/club_players.csv` (or reference existing USAB players directly via `usab:<id>` in `data/club_matches.csv`).
+2. Add singles/doubles club matches in `data/club_matches.csv` and any USAB/club score fixes in `data/match_overrides.csv`.
+3. Validate locally before pushing:
+   ```bash
+   cargo run --bin badminton-openskill -- validate-csv --data-dir ./data
+   ```
+4. On merge/deploy, CI validates the CSV bundle and the server automatically reconciles any hash changes on startup and recomputes ratings.
+
+See **[docs/CLUB_DATA.md](docs/CLUB_DATA.md)** for full column schemas, player linking/merging, score normalization rules, and examples.
 
 ## CLI Subcommands
 
@@ -66,5 +81,5 @@ cargo run --bin badminton-openskill -- serve
   3. Merging the Release PR creates tag `vX.Y.Z` + a GitHub Release, then automatically invokes `deploy.yml` via `workflow_call` to build/push `ghcr.io/markovarghese/badminton-openskill:X.Y.Z` and update the Azure Container App via passwordless Entra ID OIDC.
 - **Manual Redeploy / Rollback**: Trigger `deploy.yml` directly via `workflow_dispatch` from the GitHub Actions UI or CLI:
   ```bash
-  gh workflow run deploy.yml --ref main -f version=0.2.0
+  gh workflow run deploy.yml --ref main -f version=1.0.0
   ```
