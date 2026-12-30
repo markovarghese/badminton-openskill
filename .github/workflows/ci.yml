@@ -55,11 +55,20 @@ jobs:
       - run: npm run check
       - run: npm run build
 
+  infra:
+    name: Azure Bicep lint & build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - name: Validate infra/main.bicep
+        run: az bicep build --file infra/main.bicep --outfile /tmp/main.json
+
   docker:
     name: Docker build check
     runs-on: ubuntu-latest
     timeout-minutes: 25
-    needs: [rust, frontend]
+    needs: [rust, frontend, infra]
     # Skip redundant Docker build on release-please merge commits (deploy.yml builds & pushes immediately)
     if: "${{ !(github.event_name == 'push' && startsWith(github.event.head_commit.message, 'chore(main): release ')) }}"
     steps:

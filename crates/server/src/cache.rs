@@ -4,20 +4,22 @@ use domain::{
     Discipline, MatchRecord, OpenSkillConfig, Player, PlayerRating, RatingHistoryPoint, RatingSet,
     SyncState, Tournament,
 };
-use ratings::apply_overrides;
+use ratings::apply_overrides_in_place;
 use std::collections::{BTreeSet, HashMap};
+use tracing::warn;
 
 #[derive(Debug)]
 pub struct RankingsCache {
     pub players: HashMap<i64, Player>,
+    pub player_names_lower: HashMap<i64, String>,
     pub key_to_player_id: HashMap<String, i64>,
     pub tournaments: HashMap<i64, Tournament>,
     pub matches_by_id: HashMap<i64, MatchRecord>,
     pub player_matches: HashMap<i64, Vec<i64>>,
-    pub ladders: HashMap<(RatingSet, Discipline), Vec<PlayerRating>>,
+    /// Sorted `player_id`s per `(RatingSet, Discipline)` (avoids duplicating `PlayerRating` structs).
+    pub ladders: HashMap<(RatingSet, Discipline), Vec<i64>>,
     pub player_ratings: HashMap<(i64, RatingSet, Discipline), PlayerRating>,
     pub player_history: HashMap<(i64, RatingSet, Discipline), Vec<RatingHistoryPoint>>,
-    pub match_deltas: HashMap<(RatingSet, Discipline, i64, i64), f64>,
     pub facet_clubs: Vec<String>,
     pub facet_states: Vec<String>,
     pub facet_age_groups: Vec<String>,
@@ -28,17 +30,17 @@ pub struct RankingsCache {
 }
 
 impl RankingsCache {
-    pub fn from_snapshot(snap: DatabaseSnapshot, openskill_config: OpenSkillConfig) -> Self {
+    pub fn from_snapshot(mut snap: DatabaseSnapshot, openskill_config: OpenSkillConfig) -> Self {
         let now = Utc::now();
         let reference_year = now.year();
 
-        let effective_matches = if snap.overrides.is_empty() {
-            snap.matches
-        } else {
-            apply_overrides(&snap.matches, &snap.overrides)
-        };
+        // Apply overrides in place to avoid cloning ~77k MatchRecord structs during hydration
+        if !snap.overrides.is_empty() {
+            apply_overrides_in_place(&mut snap.matches, &snap.overrides);
+        }
 
         let mut players = HashMap::with_capacity(snap.players.len());
+        let mut player_names_lower = HashMap::with_capacity(snap.players.len());
         let mut key_to_player_id = HashMap::with_capacity(snap.players.len() * 2);
         let mut clubs_set = BTreeSet::new();
         let mut states_set = BTreeSet::new();
@@ -57,21 +59,47 @@ impl RankingsCache {
             }
             age_groups_set.insert(p.derived_age_group(reference_year).to_string());
 
+            let register_key = |map: &mut HashMap<String, i64>, k: String, pid: i64| {
+                if let Some(prev) = map.insert(k.clone(), pid)
+                    && prev != pid
+                {
+                    warn!(
+                        key = %k,
+                        prev_player_id = prev,
+                        new_player_id = pid,
+                        "duplicate player natural key collision in RankingsCache"
+                    );
+                }
+            };
+
             // Register all stable natural keys (including both usab:<id> and club:<key> when merged)
-            key_to_player_id.insert(p.stable_key().to_ascii_lowercase(), p.player_id);
+            register_key(
+                &mut key_to_player_id,
+                p.stable_key().to_ascii_lowercase(),
+                p.player_id,
+            );
             if let Some(ref uid) = p.usab_id {
                 let u = uid.trim();
                 if !u.is_empty() {
-                    key_to_player_id.insert(format!("usab:{u}").to_ascii_lowercase(), p.player_id);
+                    register_key(
+                        &mut key_to_player_id,
+                        format!("usab:{u}").to_ascii_lowercase(),
+                        p.player_id,
+                    );
                 }
             }
             if let Some(ref ckey) = p.club_player_key {
                 let ck = ckey.trim();
                 if !ck.is_empty() {
-                    key_to_player_id.insert(format!("club:{ck}").to_ascii_lowercase(), p.player_id);
+                    register_key(
+                        &mut key_to_player_id,
+                        format!("club:{ck}").to_ascii_lowercase(),
+                        p.player_id,
+                    );
                 }
             }
 
+            player_names_lower.insert(p.player_id, p.name.to_ascii_lowercase());
             players.insert(p.player_id, p);
         }
 
@@ -81,9 +109,9 @@ impl RankingsCache {
             .map(|t| (t.tournament_id, t))
             .collect();
 
-        let mut matches_by_id = HashMap::with_capacity(effective_matches.len());
-        let mut player_matches: HashMap<i64, Vec<i64>> = HashMap::new();
-        for m in effective_matches {
+        let mut matches_by_id = HashMap::with_capacity(snap.matches.len());
+        let mut player_matches: HashMap<i64, Vec<i64>> = HashMap::with_capacity(players.len());
+        for m in snap.matches {
             let mut seen_pids = [0i64; 4];
             let mut seen_len = 0usize;
             for pid in m.all_player_ids() {
@@ -102,30 +130,31 @@ impl RankingsCache {
                 Self::replay_order_key(&matches_by_id[b])
                     .cmp(&Self::replay_order_key(&matches_by_id[a]))
             });
+            list.shrink_to_fit();
         }
 
-        let mut ladders: HashMap<(RatingSet, Discipline), Vec<PlayerRating>> = HashMap::new();
-        let mut player_ratings: HashMap<(i64, RatingSet, Discipline), PlayerRating> =
+        let mut ladders_with_rank: HashMap<(RatingSet, Discipline), Vec<(i32, i64)>> =
             HashMap::new();
+        let mut player_ratings: HashMap<(i64, RatingSet, Discipline), PlayerRating> =
+            HashMap::with_capacity(snap.ratings.len());
         for r in snap.ratings {
-            player_ratings.insert((r.player_id, r.rating_set, r.discipline), r.clone());
-            ladders
+            ladders_with_rank
                 .entry((r.rating_set, r.discipline))
                 .or_default()
-                .push(r);
+                .push((r.rank_overall, r.player_id));
+            player_ratings.insert((r.player_id, r.rating_set, r.discipline), r);
         }
-        for list in ladders.values_mut() {
-            list.sort_by_key(|r| r.rank_overall);
+        let mut ladders: HashMap<(RatingSet, Discipline), Vec<i64>> = HashMap::new();
+        for (k, mut entries) in ladders_with_rank {
+            entries.sort_by_key(|&(rank, pid)| (rank, pid));
+            let mut ids: Vec<i64> = entries.into_iter().map(|(_, pid)| pid).collect();
+            ids.shrink_to_fit();
+            ladders.insert(k, ids);
         }
 
         let mut player_history: HashMap<(i64, RatingSet, Discipline), Vec<RatingHistoryPoint>> =
             HashMap::new();
-        let mut match_deltas: HashMap<(RatingSet, Discipline, i64, i64), f64> = HashMap::new();
         for h in snap.history {
-            match_deltas.insert(
-                (h.rating_set, h.discipline, h.player_id, h.match_id),
-                h.delta_ordinal,
-            );
             player_history
                 .entry((h.player_id, h.rating_set, h.discipline))
                 .or_default()
@@ -147,6 +176,7 @@ impl RankingsCache {
                         .then_with(|| a.match_id.cmp(&b.match_id)),
                 }
             });
+            list.shrink_to_fit();
         }
 
         let canonical_ages = ["U11", "U13", "U15", "U17", "U19", "open"];
@@ -158,6 +188,7 @@ impl RankingsCache {
 
         Self {
             players,
+            player_names_lower,
             key_to_player_id,
             tournaments,
             matches_by_id,
@@ -165,7 +196,6 @@ impl RankingsCache {
             ladders,
             player_ratings,
             player_history,
-            match_deltas,
             facet_clubs: clubs_set.into_iter().collect(),
             facet_states: states_set.into_iter().collect(),
             facet_age_groups,
@@ -174,6 +204,22 @@ impl RankingsCache {
             loaded_at: now,
             reference_year,
         }
+    }
+
+    /// Look up a single player's rating delta for a specific match directly from `player_history`
+    /// without storing a duplicate 427k-entry `match_deltas` HashMap in RAM.
+    pub fn match_delta(
+        &self,
+        set: RatingSet,
+        discipline: Discipline,
+        player_id: i64,
+        match_id: i64,
+    ) -> Option<f64> {
+        self.player_history
+            .get(&(player_id, set, discipline))?
+            .iter()
+            .find(|h| h.match_id == match_id)
+            .map(|h| h.delta_ordinal)
     }
 
     pub fn replay_order_key(

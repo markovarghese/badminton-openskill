@@ -664,4 +664,114 @@ async fn api_error_responses_and_self_match_cache_dedup() {
         cfg,
     );
     assert_eq!(cache.player_matches.get(&1).unwrap(), &vec![42]);
+
+    // 5. Invalid query param & malformed JSON return structured JSON errors (not text/plain)
+    let (st, err) = get_json(&app, "/api/rankings?page=not-a-number").await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert!(err["error"].is_string());
+
+    let bad_json_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/predict")
+                .header("content-type", "application/json")
+                .body(Body::from("{bad json"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_json_resp.status(), StatusCode::BAD_REQUEST);
+    let bad_bytes = to_bytes(bad_json_resp.into_body(), 1024 * 64)
+        .await
+        .unwrap();
+    let bad_val: Value = serde_json::from_slice(&bad_bytes).unwrap();
+    assert!(bad_val["error"].is_string());
+}
+
+#[tokio::test]
+async fn spa_routes_return_200_with_security_headers_and_missing_assets_return_404() {
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::write(
+        tmp.path().join("index.html"),
+        "<!doctype html><html><body>SPA</body></html>",
+    )
+    .unwrap();
+    std::fs::create_dir_all(tmp.path().join("assets")).unwrap();
+    std::fs::write(
+        tmp.path().join("assets").join("app.js"),
+        "console.log('ok');",
+    )
+    .unwrap();
+
+    let app = build_router(sample_app_state(), tmp.path());
+
+    // 1. Deep-linked SPA routes must return HTTP 200 OK with security headers and no-cache
+    for route in ["/", "/predict", "/about", "/players/usab/535119"] {
+        let resp = app
+            .clone()
+            .oneshot(Request::builder().uri(route).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "route {route} should be 200");
+        assert_eq!(resp.headers().get("x-frame-options").unwrap(), "DENY");
+        assert_eq!(
+            resp.headers().get("x-content-type-options").unwrap(),
+            "nosniff"
+        );
+        assert!(resp.headers().contains_key("content-security-policy"));
+        assert!(resp.headers().contains_key("strict-transport-security"));
+        assert_eq!(resp.headers().get("cache-control").unwrap(), "no-cache");
+    }
+
+    // 2. Valid hashed asset returns 200 OK with immutable cache header + security headers
+    let asset_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/assets/app.js")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(asset_resp.status(), StatusCode::OK);
+    assert_eq!(
+        asset_resp.headers().get("cache-control").unwrap(),
+        "public, max-age=31536000, immutable"
+    );
+    assert_eq!(
+        asset_resp.headers().get("x-content-type-options").unwrap(),
+        "nosniff"
+    );
+
+    // 3. Missing hashed asset returns real HTTP 404 (not index.html)
+    let missing_asset = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/assets/does-not-exist.js")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(missing_asset.status(), StatusCode::NOT_FOUND);
+
+    // 4. /api/health returns Cache-Control: no-store
+    let health_resp = app
+        .oneshot(
+            Request::builder()
+                .uri("/api/health")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(health_resp.status(), StatusCode::OK);
+    assert_eq!(
+        health_resp.headers().get("cache-control").unwrap(),
+        "no-store"
+    );
 }

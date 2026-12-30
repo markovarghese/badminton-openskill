@@ -42,12 +42,14 @@ az deployment group create \
     sqlServerName="$SQL_SERVER" \
     sqlAdminLogin="sqladmin" \
     sqlAdminPassword="<STRONG_SQL_PASSWORD>" \
-    containerImage="ghcr.io/markovarghese/badminton-openskill:0.1.0" \
+    containerImage="ghcr.io/markovarghese/badminton-openskill:1.0.0" \
     enableHealthProbes=true
 ```
 
 > [!NOTE]
 > Make sure the GHCR package `ghcr.io/markovarghese/badminton-openskill` is set to **Public** (in GitHub → Packages → Package settings) so Azure Container Apps can pull images without registry credentials.
+>
+> **Network & SQL Auth Note:** Because the Container Apps Consumption environment does not use a dedicated VNet/Private Endpoint, `infra/main.bicep` enables `AllowAllWindowsAzureIps` (`0.0.0.0–0.0.0.0`) with `MSSQL_ENCRYPT=strict` and `minimalTlsVersion: '1.2'`. For production hardening beyond the free Consumption tier, consider creating a least-privilege database user (or Entra ID Managed Identity) instead of `sqladmin`.
 
 ---
 
@@ -113,7 +115,7 @@ az sql server firewall-rule create \
   --start-ip-address "$MY_IP" \
   --end-ip-address "$MY_IP"
 
-export MSSQL_CONNECTION_STRING="Server=tcp:${SQL_SERVER}.database.windows.net,1433;Initial Catalog=badminton_openskill;User ID=sqladmin;Password=<STRONG_SQL_PASSWORD>;Encrypt=True;TrustServerCertificate=False;"
+export MSSQL_CONNECTION_STRING="Server=tcp:${SQL_SERVER}.database.windows.net,1433;Initial Catalog=badminton_openskill;User ID=sqladmin;Password=<STRONG_SQL_PASSWORD>;Encrypt=Strict;TrustServerCertificate=False;"
 
 # 1. Apply T-SQL schema migrations
 cargo run --release --bin badminton-openskill -- migrate

@@ -1,19 +1,62 @@
 use crate::cache::RankingsCache;
 use axum::Json;
-use axum::extract::{Path, Query, State};
+use axum::extract::{FromRequest, FromRequestParts, Path, Query, Request, State};
 use axum::http::StatusCode;
+use axum::http::request::Parts;
 use axum::response::{IntoResponse, Response};
-use chrono::{DateTime, Datelike, NaiveDate, Utc};
+use chrono::{DateTime, NaiveDate, Utc};
 use domain::{Discipline, MatchSource, MatchStatus, OpenSkillConfig, RatingSet, WinnerSide};
 use ratings::{
     ExpectedScoreProjection, ModelValidationSummary, PRODUCTION_MODEL_VALIDATION, Rating, ordinal,
     predict_draw, predict_win, project_expected_scores, rate_plackett_luce,
 };
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::str::FromStr;
 use std::sync::Arc;
 use tokio::sync::RwLock;
+
+const MAX_SEARCH_QUERY_CHARS: usize = 200;
+
+/// Query extractor that returns structured `{ "error": ... }` JSON on deserialization failure.
+pub struct ApiQuery<T>(pub T);
+
+impl<T, S> FromRequestParts<S> for ApiQuery<T>
+where
+    T: DeserializeOwned,
+    S: Send + Sync,
+{
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
+        match Query::<T>::from_request_parts(parts, state).await {
+            Ok(Query(val)) => Ok(ApiQuery(val)),
+            Err(rej) => Err(ApiError::bad_request(rej.body_text())),
+        }
+    }
+}
+
+/// JSON extractor that returns structured `{ "error": ... }` JSON on malformed/oversized payloads.
+pub struct ApiJson<T>(pub T);
+
+impl<T, S> FromRequest<S> for ApiJson<T>
+where
+    T: DeserializeOwned,
+    S: Send + Sync,
+{
+    type Rejection = ApiError;
+
+    async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
+        match Json::<T>::from_request(req, state).await {
+            Ok(Json(val)) => Ok(ApiJson(val)),
+            Err(rej) => Err(ApiError {
+                status: rej.status(),
+                message: rej.body_text(),
+            }),
+        }
+    }
+}
 
 #[derive(Clone)]
 pub struct AppState {
@@ -190,7 +233,7 @@ pub struct RankingsResponse {
 
 pub async fn rankings_handler(
     State(state): State<AppState>,
-    Query(q): Query<RankingsQuery>,
+    ApiQuery(q): ApiQuery<RankingsQuery>,
 ) -> Result<Json<RankingsResponse>, ApiError> {
     let rating_set = match q.set.as_deref() {
         Some(s) => RatingSet::from_str(s).map_err(ApiError::bad_request)?,
@@ -222,18 +265,24 @@ pub async fn rankings_handler(
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"));
-    let search_q =
+    let search_q: Option<String> =
         q.q.as_deref()
-            .map(|s| s.trim().to_ascii_lowercase())
+            .map(|s| {
+                s.trim()
+                    .chars()
+                    .take(MAX_SEARCH_QUERY_CHARS)
+                    .collect::<String>()
+            })
+            .map(|s| s.to_ascii_lowercase())
             .filter(|s| !s.is_empty());
 
     let page = q.page.unwrap_or(1).max(1);
     let page_size = q.page_size.unwrap_or(50).clamp(1, 200);
     let offset = (page - 1).saturating_mul(page_size);
-    let reference_year = Utc::now().year();
 
     let cache = state.snapshot().await;
-    let empty_vec = Vec::new();
+    let reference_year = cache.reference_year;
+    let empty_vec: Vec<i64> = Vec::new();
     let ladder = cache
         .ladders
         .get(&(rating_set, discipline))
@@ -241,8 +290,11 @@ pub async fn rankings_handler(
 
     let mut total: usize = 0;
     let mut items: Vec<RankingRowDto> = Vec::with_capacity(page_size);
-    for r in ladder {
-        let Some(player) = cache.players.get(&r.player_id) else {
+    for &pid in ladder {
+        let Some(r) = cache.player_ratings.get(&(pid, rating_set, discipline)) else {
+            continue;
+        };
+        let Some(player) = cache.players.get(&pid) else {
             continue;
         };
         if !include_provisional && r.is_provisional {
@@ -276,11 +328,15 @@ pub async fn rankings_handler(
             continue;
         }
         if let Some(ref sq) = search_q {
-            let name_match = player.name.to_ascii_lowercase().contains(sq);
-            let usab_match = player
-                .usab_id
-                .as_deref()
-                .is_some_and(|id| id.to_ascii_lowercase().contains(sq));
+            let name_match = cache
+                .player_names_lower
+                .get(&pid)
+                .is_some_and(|low| low.contains(sq.as_str()));
+            let usab_match = !name_match
+                && player
+                    .usab_id
+                    .as_deref()
+                    .is_some_and(|id| id.contains(sq.as_str()));
             if !name_match && !usab_match {
                 continue;
             }
@@ -553,7 +609,7 @@ async fn build_player_detail(
     key_or_id: &str,
 ) -> Result<Json<PlayerDetailResponse>, ApiError> {
     let cache = state.snapshot().await;
-    let reference_year = Utc::now().year();
+    let reference_year = cache.reference_year;
     let player_id = cache
         .resolve_player_id(key_or_id)
         .ok_or_else(|| ApiError::not_found(format!("player '{key_or_id}' not found")))?;
@@ -586,6 +642,28 @@ async fn build_player_detail(
             })
     };
 
+    // Build small O(1) lookup tables for just this player's rating deltas
+    let mut delta_usab_map: HashMap<(Discipline, i64), f64> = HashMap::new();
+    let mut delta_club_map: HashMap<(Discipline, i64), f64> = HashMap::new();
+    for disc in [Discipline::Singles, Discipline::Doubles] {
+        if let Some(pts) = cache
+            .player_history
+            .get(&(player_id, RatingSet::Usab, disc))
+        {
+            for h in pts {
+                delta_usab_map.insert((disc, h.match_id), h.delta_ordinal);
+            }
+        }
+        if let Some(pts) = cache
+            .player_history
+            .get(&(player_id, RatingSet::Club, disc))
+        {
+            for h in pts {
+                delta_club_map.insert((disc, h.match_id), h.delta_ordinal);
+            }
+        }
+    }
+
     let mut matches_dto = Vec::new();
     if let Some(mids) = cache.player_matches.get(&player_id) {
         for &mid in mids {
@@ -617,14 +695,8 @@ async fn build_player_detail(
 
             let event_name = event_name_of(&cache, m);
 
-            let delta_usab = cache
-                .match_deltas
-                .get(&(RatingSet::Usab, m.discipline, player_id, m.match_id))
-                .copied();
-            let delta_club = cache
-                .match_deltas
-                .get(&(RatingSet::Club, m.discipline, player_id, m.match_id))
-                .copied();
+            let delta_usab = delta_usab_map.get(&(m.discipline, m.match_id)).copied();
+            let delta_club = delta_club_map.get(&(m.discipline, m.match_id)).copied();
 
             matches_dto.push(PlayerMatchDto {
                 match_id: m.match_id,
@@ -724,7 +796,7 @@ pub struct PlayerSearchItem {
 
 pub async fn player_search_handler(
     State(state): State<AppState>,
-    Query(q): Query<SearchQuery>,
+    ApiQuery(q): ApiQuery<SearchQuery>,
 ) -> Result<Json<Vec<PlayerSearchItem>>, ApiError> {
     let rating_set = match q.set.as_deref() {
         Some(s) => RatingSet::from_str(s).map_err(ApiError::bad_request)?,
@@ -735,10 +807,16 @@ pub async fn player_search_handler(
         None => Discipline::Singles,
     };
     let limit = q.limit.unwrap_or(20).clamp(1, 50);
-    let needle = q.q.unwrap_or_default().trim().to_ascii_lowercase();
+    let needle: String =
+        q.q.unwrap_or_default()
+            .trim()
+            .chars()
+            .take(MAX_SEARCH_QUERY_CHARS)
+            .collect::<String>()
+            .to_ascii_lowercase();
 
     let cache = state.snapshot().await;
-    // Collect lightweight candidates first so we only allocate PlayerSearchItem for the top `limit`.
+    // Zero-allocation match check using precomputed `player_names_lower` + partial top-k selection.
     let mut candidates: Vec<(bool, f64, i64)> = cache
         .players
         .values()
@@ -746,12 +824,14 @@ pub async fn player_search_handler(
             let is_prefix = if needle.is_empty() {
                 false
             } else {
-                let lower = p.name.to_ascii_lowercase();
+                let lower = cache
+                    .player_names_lower
+                    .get(&p.player_id)
+                    .map(String::as_str)
+                    .unwrap_or("");
                 let name_hit = lower.contains(&needle);
-                let usab_hit = !name_hit
-                    && p.usab_id
-                        .as_deref()
-                        .is_some_and(|id| id.to_ascii_lowercase().contains(&needle));
+                let usab_hit =
+                    !name_hit && p.usab_id.as_deref().is_some_and(|id| id.contains(&needle));
                 if !name_hit && !usab_hit {
                     return None;
                 }
@@ -762,13 +842,16 @@ pub async fn player_search_handler(
         })
         .collect();
 
-    // Sort prefix matches first, then highest ordinal, then deterministic player_id
-    candidates.sort_by(|a, b| {
+    let cmp_cand = |a: &(bool, f64, i64), b: &(bool, f64, i64)| {
         b.0.cmp(&a.0)
             .then_with(|| b.1.total_cmp(&a.1))
             .then_with(|| a.2.cmp(&b.2))
-    });
-    candidates.truncate(limit);
+    };
+    if candidates.len() > limit {
+        candidates.select_nth_unstable_by(limit, cmp_cand);
+        candidates.truncate(limit);
+    }
+    candidates.sort_by(cmp_cand);
 
     let matches: Vec<PlayerSearchItem> = candidates
         .into_iter()
@@ -924,7 +1007,7 @@ pub struct PredictResponse {
 
 pub async fn predict_handler(
     State(state): State<AppState>,
-    Json(req): Json<PredictRequest>,
+    ApiJson(req): ApiJson<PredictRequest>,
 ) -> Result<Json<PredictResponse>, ApiError> {
     let expected_size = match req.discipline {
         Discipline::Singles => 1,
@@ -947,7 +1030,7 @@ pub async fn predict_handler(
     }
 
     let cache = state.snapshot().await;
-    let reference_year = Utc::now().year();
+    let reference_year = cache.reference_year;
     let ladder_total = cache
         .ladders
         .get(&(req.set, req.discipline))
@@ -1067,7 +1150,10 @@ pub async fn predict_handler(
         let Some(m) = cache.matches_by_id.get(&mid) else {
             continue;
         };
-        if m.discipline != req.discipline || !ladder_accepts_source(m.source) {
+        if m.discipline != req.discipline
+            || !ladder_accepts_source(m.source)
+            || m.status == MatchStatus::Nullified
+        {
             continue;
         }
         let side_1 = m.team_a_ids();
@@ -1104,18 +1190,14 @@ pub async fn predict_handler(
             }
         }
 
-        let team_a_delta = req.team_a.iter().find_map(|&pid| {
-            cache
-                .match_deltas
-                .get(&(req.set, req.discipline, pid, m.match_id))
-                .copied()
-        });
-        let team_b_delta = req.team_b.iter().find_map(|&pid| {
-            cache
-                .match_deltas
-                .get(&(req.set, req.discipline, pid, m.match_id))
-                .copied()
-        });
+        let team_a_delta = req
+            .team_a
+            .iter()
+            .find_map(|&pid| cache.match_delta(req.set, req.discipline, pid, m.match_id));
+        let team_b_delta = req
+            .team_b
+            .iter()
+            .find_map(|&pid| cache.match_delta(req.set, req.discipline, pid, m.match_id));
 
         direct_matches.push(H2hMatchDto {
             match_id: m.match_id,
@@ -1192,10 +1274,7 @@ pub async fn predict_handler(
                     }
                     let won = (on_s1 && m.winner_side == WinnerSide::A)
                         || (!on_s1 && m.winner_side == WinnerSide::B);
-                    let delta_ordinal = cache
-                        .match_deltas
-                        .get(&(req.set, req.discipline, pid, m.match_id))
-                        .copied();
+                    let delta_ordinal = cache.match_delta(req.set, req.discipline, pid, m.match_id);
                     map.entry(opp_id).or_default().push(CommonOpponentMatchDto {
                         match_id: m.match_id,
                         played_date: m.played_date,
