@@ -154,6 +154,7 @@ pub struct MetaResponse {
     pub cache_loaded_at: DateTime<Utc>,
     pub players_count: usize,
     pub matches_count: usize,
+    pub club_matches_count: usize,
 }
 
 pub async fn meta_handler(State(state): State<AppState>) -> Json<MetaResponse> {
@@ -176,6 +177,7 @@ pub async fn meta_handler(State(state): State<AppState>) -> Json<MetaResponse> {
         cache_loaded_at: cache.loaded_at,
         players_count: cache.players.len(),
         matches_count: cache.matches_by_id.len(),
+        club_matches_count: cache.club_matches_count,
     })
 }
 

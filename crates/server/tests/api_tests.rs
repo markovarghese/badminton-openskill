@@ -193,6 +193,7 @@ async fn serves_all_read_only_api_endpoints_from_in_memory_cache() {
     // 2. /api/meta
     let (st, meta) = get_json(&app, "/api/meta").await;
     assert_eq!(st, StatusCode::OK);
+    assert_eq!(meta["club_matches_count"], 1);
     assert_eq!(meta["openskill"]["limit_sigma"], true);
     assert_eq!(meta["openskill"]["beta"], 9.0);
     assert_eq!(meta["openskill"]["tau"], 0.5);

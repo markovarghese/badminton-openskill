@@ -56,6 +56,7 @@ export interface MetaResponse {
   cache_loaded_at: string;
   players_count: number;
   matches_count: number;
+  club_matches_count: number;
 }
 
 export interface RankingRow {

@@ -201,10 +201,11 @@
       USAB bios, tournament placements, and medals.
     </p>
     <p>
-      <strong>Club Data:</strong> Club matches and score overrides live in version-controlled
-      <code>data/*.csv</code> files validated in CI. All age groups and genders are pooled per
-      discipline (<code>Singles</code> and <code>Doubles</code>) across two ladders:
-      <strong>USAB</strong> and <strong>Club (Combined)</strong>.
+      <strong>Club Data:</strong> Local club matches and score overrides can be added via
+      version-controlled <code>data/*.csv</code> files validated in CI. All age groups and genders
+      are pooled per discipline (<code>Singles</code> and <code>Doubles</code>); whenever club
+      matches are present, a combined <strong>+ Club Matches</strong> ladder appears automatically
+      alongside the official <strong>USAB Only</strong> ladder.
     </p>
   </div>
 
@@ -218,7 +219,9 @@
         </dd>
 
         <dt>In-Memory Cache</dt>
-        <dd class="mono">{meta.players_count.toLocaleString()} players · {meta.matches_count.toLocaleString()} matches</dd>
+        <dd class="mono">
+          {meta.players_count.toLocaleString()} players · {meta.matches_count.toLocaleString()} matches{#if meta.club_matches_count > 0} ({meta.club_matches_count.toLocaleString()} club){/if}
+        </dd>
 
         <dt>16feathers db-mtime</dt>
         <dd class="mono">{meta.feathers_db_mtime ?? 'Not synced yet'}</dd>

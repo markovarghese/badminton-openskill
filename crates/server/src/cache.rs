@@ -1,8 +1,8 @@
 use chrono::{DateTime, Datelike, Utc};
 use db::DatabaseSnapshot;
 use domain::{
-    Discipline, MatchRecord, OpenSkillConfig, Player, PlayerRating, RatingHistoryPoint, RatingSet,
-    SyncState, Tournament,
+    Discipline, MatchRecord, MatchSource, MatchStatus, OpenSkillConfig, Player, PlayerRating,
+    RatingHistoryPoint, RatingSet, SyncState, Tournament,
 };
 use ratings::apply_overrides_in_place;
 use std::collections::{BTreeSet, HashMap};
@@ -15,6 +15,8 @@ pub struct RankingsCache {
     pub key_to_player_id: HashMap<String, i64>,
     pub tournaments: HashMap<i64, Tournament>,
     pub matches_by_id: HashMap<i64, MatchRecord>,
+    /// Number of active (non-nullified) club matches in `matches_by_id`.
+    pub club_matches_count: usize,
     pub player_matches: HashMap<i64, Vec<i64>>,
     /// Sorted `player_id`s per `(RatingSet, Discipline)` (avoids duplicating `PlayerRating` structs).
     pub ladders: HashMap<(RatingSet, Discipline), Vec<i64>>,
@@ -110,8 +112,12 @@ impl RankingsCache {
             .collect();
 
         let mut matches_by_id = HashMap::with_capacity(snap.matches.len());
+        let mut club_matches_count = 0usize;
         let mut player_matches: HashMap<i64, Vec<i64>> = HashMap::with_capacity(players.len());
         for m in snap.matches {
+            if m.source == MatchSource::Club && m.status != MatchStatus::Nullified {
+                club_matches_count += 1;
+            }
             let mut seen_pids = [0i64; 4];
             let mut seen_len = 0usize;
             for pid in m.all_player_ids() {
@@ -192,6 +198,7 @@ impl RankingsCache {
             key_to_player_id,
             tournaments,
             matches_by_id,
+            club_matches_count,
             player_matches,
             ladders,
             player_ratings,

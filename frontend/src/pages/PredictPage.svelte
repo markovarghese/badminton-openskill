@@ -27,9 +27,10 @@
 
   let { meta = null }: Props = $props();
   let provMin = $derived(meta?.openskill.provisional_min_matches ?? 5);
+  let hasClubData = $derived((meta?.club_matches_count ?? 0) > 0);
 
   const initQs = router.queryParams();
-  let ratingSet = $state<RatingSet>(initQs.get('set') === 'usab' ? 'usab' : 'club');
+  let ratingSet = $state<RatingSet>(initQs.get('set') === 'club' ? 'club' : 'usab');
   let discipline = $state<Discipline>(initQs.get('discipline') === 'doubles' ? 'doubles' : 'singles');
   let scoreFormat = $state<'15' | '21'>(initQs.get('format') === '21' ? '21' : '15');
 
@@ -124,7 +125,8 @@
     hydrateAbort = controller;
     const mySeq = ++hydrateSeq;
     const qs = router.queryParams();
-    const nextSet: RatingSet = qs.get('set') === 'usab' ? 'usab' : 'club';
+    const nextSet: RatingSet =
+      qs.get('set') === 'club' && (meta === null || hasClubData) ? 'club' : 'usab';
     const nextDisc: Discipline = qs.get('discipline') === 'doubles' ? 'doubles' : 'singles';
     const maxSlots = nextDisc === 'singles' ? 1 : 2;
     ratingSet = nextSet;
@@ -200,6 +202,13 @@
       lastNavVersion = nv;
       hydratedFromUrl = false;
       hydrateFromCurrentUrl();
+    }
+  });
+
+  // Coerce `?set=club` back to `usab` when no active club matches exist
+  $effect(() => {
+    if (meta !== null && !hasClubData && ratingSet === 'club') {
+      ratingSet = 'usab';
     }
   });
 
@@ -398,7 +407,7 @@
     const bPicked = teamB.slice(0, slotCount).filter((p): p is PlayerSearchItem => p !== null);
     if (hydratedFromUrl) {
       router.replaceQuery({
-        set: ratingSet !== 'club' ? ratingSet : null,
+        set: hasClubData && ratingSet !== 'usab' ? ratingSet : null,
         discipline: discipline !== 'singles' ? discipline : null,
         format: scoreFormat === '21' ? '21' : null,
         a: aPicked.length > 0 ? aPicked.map((p) => p.player_key).join(',') : null,
@@ -527,7 +536,7 @@
   }
 
   let ladderLabel = $derived(
-    `${ratingSet === 'usab' ? 'USAB' : 'Club'} ${discipline === 'singles' ? 'Singles' : 'Doubles'}`
+    `${ratingSet === 'usab' ? 'USAB' : 'USAB + Club'} ${discipline === 'singles' ? 'Singles' : 'Doubles'}`
   );
 
   let predSummary = $derived.by(() => {
@@ -748,12 +757,21 @@
   </div>
 
   <div class="toggles-group">
-    <div class="segmented" role="group" aria-label="Rating set">
-      <button type="button" aria-pressed={ratingSet === 'usab'} class={{ active: ratingSet === 'usab' }} onclick={() => (ratingSet = 'usab')}>USAB</button>
-      <button type="button" aria-pressed={ratingSet === 'club'} class={{ active: ratingSet === 'club' }} onclick={() => (ratingSet = 'club')}>
-        Club (Combined)
-      </button>
-    </div>
+    {#if hasClubData}
+      <div class="toggle-with-tip">
+        <div class="segmented" role="group" aria-label="Rating set">
+          <button type="button" aria-pressed={ratingSet === 'usab'} class={{ active: ratingSet === 'usab' }} onclick={() => (ratingSet = 'usab')}>USAB Only</button>
+          <button type="button" aria-pressed={ratingSet === 'club'} class={{ active: ratingSet === 'club' }} onclick={() => (ratingSet = 'club')}>
+            + Club Matches
+          </button>
+        </div>
+        <InfoTip
+          align="right"
+          label="About USAB Only vs + Club Matches"
+          text="USAB Only rates official USAB tournaments from 16feathers.org. + Club Matches adds local club ladder and challenge matches on the same rating scale."
+        />
+      </div>
+    {/if}
 
     <div class="segmented" role="group" aria-label="Discipline">
       <button type="button" aria-pressed={discipline === 'singles'} class={{ active: discipline === 'singles' }} onclick={() => selectDiscipline('singles')}>
@@ -1733,6 +1751,12 @@
     display: flex;
     gap: 10px;
     flex-wrap: wrap;
+    align-items: center;
+  }
+  .toggle-with-tip {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
   }
   .error-row {
     display: flex;

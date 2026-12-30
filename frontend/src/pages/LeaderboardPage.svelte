@@ -20,6 +20,7 @@
   let { meta }: Props = $props();
 
   let provMin = $derived(meta?.openskill.provisional_min_matches ?? 5);
+  let hasClubData = $derived((meta?.club_matches_count ?? 0) > 0);
 
   function readStateFromUrl() {
     const qs = router.queryParams();
@@ -78,6 +79,14 @@
     }
   });
 
+  // If no active club matches exist, coerce any `?set=club` URL back to `usab`
+  $effect(() => {
+    if (meta !== null && !hasClubData && ratingSet === 'club') {
+      ratingSet = 'usab';
+      page = 1;
+    }
+  });
+
   // Debounce free-text search by 250ms so typing doesn't fire an API request on every keystroke
   $effect(() => {
     const val = searchText;
@@ -95,7 +104,7 @@
     void reloadNonce;
     const qVal = debouncedSearch.trim();
     router.replaceQuery({
-      set: ratingSet !== 'usab' ? ratingSet : null,
+      set: hasClubData && ratingSet !== 'usab' ? ratingSet : null,
       discipline: discipline !== 'singles' ? discipline : null,
       gender: gender !== 'all' ? gender : null,
       age_group: ageGroup !== 'all' ? ageGroup : null,
@@ -199,30 +208,39 @@
   </div>
 
   <div class="toggles-group">
-    <div class="segmented" role="group" aria-label="Rating set">
-      <button
-        type="button"
-        aria-pressed={ratingSet === 'usab'}
-        class={{ active: ratingSet === 'usab' }}
-        onclick={() => {
-          ratingSet = 'usab';
-          resetPage();
-        }}
-      >
-        USAB
-      </button>
-      <button
-        type="button"
-        aria-pressed={ratingSet === 'club'}
-        class={{ active: ratingSet === 'club' }}
-        onclick={() => {
-          ratingSet = 'club';
-          resetPage();
-        }}
-      >
-        Club (Combined)
-      </button>
-    </div>
+    {#if hasClubData}
+      <div class="toggle-with-tip">
+        <div class="segmented" role="group" aria-label="Rating set">
+          <button
+            type="button"
+            aria-pressed={ratingSet === 'usab'}
+            class={{ active: ratingSet === 'usab' }}
+            onclick={() => {
+              ratingSet = 'usab';
+              resetPage();
+            }}
+          >
+            USAB Only
+          </button>
+          <button
+            type="button"
+            aria-pressed={ratingSet === 'club'}
+            class={{ active: ratingSet === 'club' }}
+            onclick={() => {
+              ratingSet = 'club';
+              resetPage();
+            }}
+          >
+            + Club Matches
+          </button>
+        </div>
+        <InfoTip
+          align="right"
+          label="About USAB Only vs + Club Matches"
+          text="USAB Only rates official USAB tournaments from 16feathers.org. + Club Matches adds local club ladder and challenge matches on the same rating scale."
+        />
+      </div>
+    {/if}
 
     <div class="segmented" role="group" aria-label="Discipline">
       <button
@@ -498,6 +516,12 @@
     display: flex;
     gap: 10px;
     flex-wrap: wrap;
+    align-items: center;
+  }
+  .toggle-with-tip {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
   }
   .guide-toggle {
     background: none;

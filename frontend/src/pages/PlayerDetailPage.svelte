@@ -22,6 +22,7 @@
 
   let { playerKey, meta = null }: Props = $props();
   let provMin = $derived(meta?.openskill.provisional_min_matches ?? 5);
+  let hasClubData = $derived((meta?.club_matches_count ?? 0) > 0);
 
   type LadderKey = 'usab_singles' | 'usab_doubles' | 'club_singles' | 'club_doubles';
   const validLadders: LadderKey[] = ['usab_singles', 'usab_doubles', 'club_singles', 'club_doubles'];
@@ -62,6 +63,14 @@
     }
   });
 
+  // Coerce club_* ladder selections back to usab_* when no active club matches exist
+  $effect(() => {
+    if (meta !== null && !hasClubData && selectedChart.startsWith('club_')) {
+      selectedChart = selectedChart === 'club_doubles' ? 'usab_doubles' : 'usab_singles';
+      if (player) syncUrl();
+    }
+  });
+
   let reqSeq = 0;
 
   $effect(() => {
@@ -89,12 +98,15 @@
         if (currentSeq !== reqSeq) return;
         player = res;
         document.title = `${res.name} — Badminton OpenSkill Ratings`;
-        // Only auto-pick first populated ladder when URL didn't explicitly specify one
-        if (!urlLadder) {
+        // Preserve discipline if coercing a club_* URL param when no club matches exist;
+        // otherwise auto-pick first populated ladder only when URL didn't specify one.
+        if (urlLadder && meta !== null && !hasClubData && urlLadder.startsWith('club_')) {
+          selectedChart = urlLadder === 'club_doubles' ? 'usab_doubles' : 'usab_singles';
+        } else if (!urlLadder) {
           if (res.history.usab_singles.length > 0) selectedChart = 'usab_singles';
-          else if (res.history.club_singles.length > 0) selectedChart = 'club_singles';
           else if (res.history.usab_doubles.length > 0) selectedChart = 'usab_doubles';
-          else if (res.history.club_doubles.length > 0) selectedChart = 'club_doubles';
+          else if (hasClubData && res.history.club_singles.length > 0) selectedChart = 'club_singles';
+          else if (hasClubData && res.history.club_doubles.length > 0) selectedChart = 'club_doubles';
           else selectedChart = 'usab_singles';
         }
         syncUrl(res.player_url);
@@ -120,9 +132,13 @@
   }[] = [
     { key: 'usab_singles', label: 'USAB Singles' },
     { key: 'usab_doubles', label: 'USAB Doubles' },
-    { key: 'club_singles', label: 'Club Singles' },
-    { key: 'club_doubles', label: 'Club Doubles' },
+    { key: 'club_singles', label: 'USAB + Club Singles' },
+    { key: 'club_doubles', label: 'USAB + Club Doubles' },
   ];
+
+  let visibleLadderDefs = $derived(
+    hasClubData ? ladderDefs : ladderDefs.filter((l) => l.key.startsWith('usab_'))
+  );
 
   function getCard(p: PlayerDetailResponse, key: LadderKey): RatingCard | null {
     return p.ratings[key];
@@ -141,7 +157,7 @@
   }
 
   let ratingCards = $derived(
-    player ? ladderDefs.map((ld) => ({ ld, card: getCard(player!, ld.key) })) : []
+    player ? visibleLadderDefs.map((ld) => ({ ld, card: getCard(player!, ld.key) })) : []
   );
 
   let selectedLadderLabel = $derived(
@@ -149,6 +165,9 @@
   );
 
   let isUsabLadder = $derived(selectedChart.startsWith('usab_'));
+  let showUsabDelta = $derived(showAllMatches || isUsabLadder);
+  let showClubDelta = $derived(hasClubData && (showAllMatches || !isUsabLadder));
+  let tableColSpan = $derived(6 + (showUsabDelta ? 1 : 0) + (showClubDelta ? 1 : 0));
   let selectedSet = $derived(isUsabLadder ? 'usab' : 'club');
   let selectedDisc = $derived(selectedChart.endsWith('_singles') ? 'singles' : 'doubles');
 
@@ -165,7 +184,7 @@
     p: PlayerDetailResponse,
     m: PlayerDetailResponse['matches'][number]
   ): string | null {
-    const set = m.source === 'club' ? 'club' : selectedSet;
+    const set = hasClubData && m.source === 'club' ? 'club' : selectedSet;
     if (m.discipline === 'singles' && m.opponents.length === 1) {
       const qs = new URLSearchParams({
         set,
@@ -279,7 +298,7 @@
     </div>
   </div>
 
-  <div class="grid-4" style="margin-bottom: 18px;">
+  <div class={hasClubData ? 'grid-4' : 'grid-2'} style="margin-bottom: 18px;">
     {#each ratingCards as { ld, card }}
       <div class={['card', 'rating-card', { selected: selectedChart === ld.key }]}>
         <button
@@ -348,7 +367,7 @@
   <div class="card" style="margin-bottom: 18px;">
     <div class="controls-row">
       <div class="segmented" role="group" aria-label="History ladder">
-        {#each ladderDefs as ld}
+        {#each visibleLadderDefs as ld}
           <button
             type="button"
             aria-pressed={selectedChart === ld.key}
@@ -414,7 +433,7 @@
             <th scope="col">Result</th>
             <th scope="col">Score</th>
             <th scope="col">Partner / Opponents</th>
-            {#if showAllMatches || isUsabLadder}
+            {#if showUsabDelta}
               <th scope="col" class="text-right">
                 USAB Δ<InfoTip
                   align="right"
@@ -423,12 +442,12 @@
                 />
               </th>
             {/if}
-            {#if showAllMatches || !isUsabLadder}
+            {#if showClubDelta}
               <th scope="col" class="text-right">
-                Club Δ<InfoTip
+                + Club Δ<InfoTip
                   align="right"
-                  label="About Club Rating Change"
-                  text="Rating change on the Club (Combined) ladder from this match. Positive (+) means rating went up; '—' means unrated (such as a walkover)."
+                  label="About Combined Club Rating Change"
+                  text="Rating change on the USAB + Club combined ladder from this match. Positive (+) means rating went up; '—' means unrated (such as a walkover)."
                 />
               </th>
             {/if}
@@ -437,7 +456,7 @@
         <tbody>
           {#if displayedMatches.length === 0}
             <tr>
-              <td colspan={showAllMatches ? 8 : 7} style="text-align:center; padding: 28px; color: var(--text-subtle);">
+              <td colspan={tableColSpan} style="text-align:center; padding: 28px; color: var(--text-subtle);">
                 No matches recorded for this filter yet.
                 {#if !showAllMatches && player.matches.length > 0}
                   <button
@@ -520,7 +539,7 @@
                     {/if}
                   </div>
                 </td>
-                {#if showAllMatches || isUsabLadder}
+                {#if showUsabDelta}
                   <td class="text-right num">
                     {#if m.delta_ordinal_usab !== null}
                       <span class={deltaClass(m.delta_ordinal_usab)}>
@@ -531,7 +550,7 @@
                     {/if}
                   </td>
                 {/if}
-                {#if showAllMatches || !isUsabLadder}
+                {#if showClubDelta}
                   <td class="text-right num">
                     {#if m.delta_ordinal_club !== null}
                       <span class={deltaClass(m.delta_ordinal_club)}>

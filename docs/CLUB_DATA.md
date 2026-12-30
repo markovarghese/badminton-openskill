@@ -7,7 +7,7 @@ Because `badminton-openskill` is a **100% read-only web server**, all non-`16fea
 - [`data/match_overrides.csv`](../data/match_overrides.csv) — Score corrections, nullifications, or restorations for either USAB or club matches
 
 > [!TIP]
-> The **USAB** ladders (`usab_singles`, `usab_doubles`) include only `16feathers.org` USAB tournament matches (plus any `usab` rows in `match_overrides.csv`). The **Club (Combined)** ladders (`club_singles`, `club_doubles`) include **all USAB matches plus all `club_matches.csv` matches**, so USAB players and club-only players are rated on one shared scale.
+> The **USAB Only** ladders (`usab_singles`, `usab_doubles`) include only `16feathers.org` USAB tournament matches (plus any `usab` rows in `match_overrides.csv`). The **+ Club Matches** ladders (`club_singles`, `club_doubles`) include **all USAB matches plus all `club_matches.csv` matches**, so USAB players and club-only players are rated on one shared scale. When `data/club_matches.csv` has 0 active matches, the UI automatically hides the `+ Club Matches` toggle and Club cards so visitors only see USAB ladders; adding your first club match reveals them automatically.
 
 ---
 
