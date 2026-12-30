@@ -22,11 +22,16 @@ Choose a region (e.g., `eastus2` or `centralus`), a globally unique `sqlServerNa
 
 ```bash
 RG="rg-badminton-openskill"
-LOCATION="eastus2"
+LOCATION="centralus"
 SQL_SERVER="sql-badminton-openskill-mv"
 
 az group create --name "$RG" --location "$LOCATION"
 
+# Initial bootstrap (before the first GHCR image exists):
+#   containerImage="mcr.microsoft.com/azuredocs/containerapps-helloworld:latest"
+#   enableHealthProbes=false
+# Once your first release image is pushed and made Public on GHCR, re-run with
+# the GHCR image and enableHealthProbes=true.
 az deployment group create \
   --resource-group "$RG" \
   --template-file infra/main.bicep \
@@ -35,7 +40,8 @@ az deployment group create \
     sqlServerName="$SQL_SERVER" \
     sqlAdminLogin="sqladmin" \
     sqlAdminPassword="<STRONG_SQL_PASSWORD>" \
-    containerImage="ghcr.io/markovarghese/badminton-openskill:0.1.0"
+    containerImage="ghcr.io/markovarghese/badminton-openskill:0.1.0" \
+    enableHealthProbes=true
 ```
 
 > [!NOTE]
@@ -63,24 +69,17 @@ az role assignment create \
   --scope "/subscriptions/$SUB_ID/resourceGroups/$RG"
 ```
 
-Add federated credentials allowing GitHub Actions on `markovarghese/badminton-openskill` (tags & `main` workflow dispatch) to request short-lived OIDC tokens:
+Add a federated credential allowing GitHub Actions on `markovarghese/badminton-openskill` (`main`, used by both `release-please.yml` `workflow_call` releases and manual `workflow_dispatch` deploys) to request short-lived OIDC tokens:
 
 ```bash
-# 1. For main branch (workflow_dispatch)
+# GitHub OIDC presents the immutable owner/repo ID subject format on newer repos:
+#   repo:<owner>@<owner_id>/<repo>@<repo_id>:ref:refs/heads/main
+# (Check the exact subject in any Azure Login OIDC error if migrating to a new repo.)
 az ad app federated-credential create --id "$APP_ID" --parameters '{
-  "name": "github-main",
+  "name": "github-main-immutable",
   "issuer": "https://token.actions.githubusercontent.com",
-  "subject": "repo:markovarghese/badminton-openskill:ref:refs/heads/main",
-  "description": "GitHub Actions deploy from main",
-  "audiences": ["api://AzureADTokenExchange"]
-}'
-
-# 2. For release tags (release published -> deploy.yml)
-az ad app federated-credential create --id "$APP_ID" --parameters '{
-  "name": "github-release-tags",
-  "issuer": "https://token.actions.githubusercontent.com",
-  "subject": "repo:markovarghese/badminton-openskill:ref:refs/tags/v*",
-  "description": "GitHub Actions deploy on release tags",
+  "subject": "repo:markovarghese@9046675/badminton-openskill@1517164629:ref:refs/heads/main",
+  "description": "GitHub Actions deploy from main (release-please workflow_call & workflow_dispatch)",
   "audiences": ["api://AzureADTokenExchange"]
 }'
 ```
@@ -135,4 +134,4 @@ After the backfill completes, restart the Container App revision (or deploy a re
 
 1. Merge commits using Conventional Commits (`feat: ...`, `fix: ...`) into `main`.
 2. `release-please.yml` automatically maintains a Release PR bumping `Cargo.toml`, `frontend/package.json`, and `CHANGELOG.md`.
-3. Merging the Release PR creates tag `vX.Y.Z` + a GitHub Release, triggering `deploy.yml` to build/push the multi-stage container to `ghcr.io/markovarghese/badminton-openskill` and update the Azure Container App via OIDC.
+3. Merging the Release PR creates tag `vX.Y.Z` + a GitHub Release, and `release-please.yml` automatically invokes `deploy.yml` via `workflow_call` (with scoped `packages: write` + `id-token: write` permissions) to build/push the multi-stage container to `ghcr.io/markovarghese/badminton-openskill` and update the Azure Container App via OIDC. Manual redeploys or rollbacks remain available via `workflow_dispatch` on `deploy.yml`.
