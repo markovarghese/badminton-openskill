@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.2.0](https://github.com/markovarghese/badminton-openskill/compare/v0.1.0...v0.2.0) (2026-12-30)
+
+
+### Features
+
+* add plain-English rating clarity and Head-to-Head matchup analytics ([900c140](https://github.com/markovarghese/badminton-openskill/commit/900c140b12f21c5acc5783da12431caeca58307a))
+
 ## 0.1.0 (2026-12-30)
 
 
