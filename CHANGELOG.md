@@ -1,5 +1,28 @@
 # Changelog
 
+## [1.0.0](https://github.com/markovarghese/badminton-openskill/compare/v0.2.1...v1.0.0) (2026-12-30)
+
+
+### Features
+
+* **db:** add openskill_config_hash migration and automatic startup recompute ([83769b9](https://github.com/markovarghese/badminton-openskill/commit/83769b90f5c357ebfdbd15766103f82eddbceee2))
+* **predict:** add calibrated Best-of-3 set/score projections and validation UI ([6483868](https://github.com/markovarghese/badminton-openskill/commit/64838689f1ebd1809f65d82e5fb027847a924edb))
+* **ratings:** add tuning sweep, Elo baseline, and v1.0.0 tuned OpenSkill config ([15849d4](https://github.com/markovarghese/badminton-openskill/commit/15849d48d914077d1b6911b8987de25031126f2f))
+* rebrand UI to ShuttleSkill and add shuttleskill.org Open Graph metadata ([c3bf9b8](https://github.com/markovarghese/badminton-openskill/commit/c3bf9b86e146cb1acf2d0e378098c07efa8bac11))
+* **ui:** hide club ladders until club matches exist and clarify toggle wording ([69ced8a](https://github.com/markovarghese/badminton-openskill/commit/69ced8aed1079220d63972cfec7cca633a7fea22))
+
+
+### Bug Fixes
+
+* **core:** harden CSV/score validation, OpenSkill math, DB/sync safety, and clear sample CSVs ([6170c74](https://github.com/markovarghese/badminton-openskill/commit/6170c747f0c849e72b939bfc4f131228eb3e378b))
+* **frontend:** fix PlayerDetail fetch loop, Predict rounding/a11y, and InfoTip/chart polish ([f7b0a28](https://github.com/markovarghese/badminton-openskill/commit/f7b0a280bb5d2ab7eb0ce28fc1a237aa28d690d3))
+* **server:** fix SPA 200 status & middleware order, halve cache RAM, and harden Docker/CI/Bicep ([6ddf80e](https://github.com/markovarghese/badminton-openskill/commit/6ddf80e10b38b2d13bf356b8b99c727388207f3b))
+
+
+### Miscellaneous Chores
+
+* release 1.0.0 ([97631dc](https://github.com/markovarghese/badminton-openskill/commit/97631dc2108a0445058d478125886c90a6f3b168))
+
 ## [0.2.1](https://github.com/markovarghese/badminton-openskill/compare/v0.2.0...v0.2.1) (2026-12-30)
 
 
