@@ -2,6 +2,7 @@
 
 OpenSkill v5.2.0 (Plackett-Luce) badminton rating system for USAB tournaments (politely synced from [16feathers.org](https://www.16feathers.org)) and repo-managed club play.
 
+- **Live App**: [https://badminton-openskill.wonderfulpond-0f89c2b8.centralus.azurecontainerapps.io](https://badminton-openskill.wonderfulpond-0f89c2b8.centralus.azurecontainerapps.io)
 - **Specification**: [docs/SPEC.md](docs/SPEC.md)
 - **Azure Deployment Guide**: [infra/AZURE_SETUP.md](infra/AZURE_SETUP.md)
 
@@ -43,3 +44,15 @@ cargo run --bin badminton-openskill -- serve
 | `sync` | Politely sync `16feathers.org` tournaments & player matches |
 | `recompute` | Deterministically replay all matches across all 4 ladders |
 | `evaluate` | Run zero-leakage walk-forward accuracy & calibration metrics |
+
+## CI/CD & Releases
+
+- **Continuous Integration (`.github/workflows/ci.yml`)**: Runs on every push to `main` and pull request — Svelte typecheck & Vite build, `cargo fmt --check`, `cargo clippy -- -D warnings`, Rust unit & API tests, `data/*.csv` validation (`validate-csv`), and Docker image build verification.
+- **Automated SemVer Releases & Deploys (`.github/workflows/release-please.yml` → `.github/workflows/deploy.yml`)**:
+  1. Push Conventional Commits (`feat:`, `fix:`, etc.) to `main`.
+  2. `release-please.yml` maintains a Release PR bumping `Cargo.toml`, `frontend/package.json`, and `CHANGELOG.md`.
+  3. Merging the Release PR creates tag `vX.Y.Z` + a GitHub Release, then automatically invokes `deploy.yml` via `workflow_call` to build/push `ghcr.io/markovarghese/badminton-openskill:X.Y.Z` and update the Azure Container App via passwordless Entra ID OIDC.
+- **Manual Redeploy / Rollback**: Trigger `deploy.yml` directly via `workflow_dispatch` from the GitHub Actions UI or CLI:
+  ```bash
+  gh workflow run deploy.yml --ref main -f version=0.1.0
+  ```

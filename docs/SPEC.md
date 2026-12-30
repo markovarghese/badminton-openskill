@@ -60,8 +60,8 @@ badminton-openskill/
 └── .github/
     └── workflows/
         ├── ci.yml              # Rust test/clippy/fmt, CSV validation, Svelte check/build, Docker build
-        ├── release-please.yml  # Conventional Commits -> SemVer PR bumping Cargo.toml & package.json
-        └── deploy.yml          # On vX.Y.Z tag/release -> GHCR push + Azure Container Apps deploy (OIDC)
+        ├── release-please.yml  # Conventional Commits -> SemVer PR -> calls deploy.yml on release
+        └── deploy.yml          # Reusable workflow_call + workflow_dispatch -> GHCR push + Azure OIDC deploy
 ```
 
 ---
@@ -202,13 +202,13 @@ All non-`16feathers.org` data lives in `data/` in Git:
 ## 7. Hosting, CI/CD & SemVer Release Workflow
 
 - **Azure Subscription**: `c00841b0-b03a-4065-a199-634f21d29d6b`.
-- **Hosting**: **Azure Container Apps** (Consumption plan, `minReplicas = 1`, `maxReplicas = 2`, `0.25 vCPU / 0.5 GiB`, HTTPS ingress on port `8080`, health probe `/api/health`).
+- **Hosting**: **Azure Container Apps** (Consumption plan, `minReplicas = 1`, `maxReplicas = 2`, `0.25 vCPU / 0.5 GiB`, HTTPS ingress on port `8080`, health probe `/api/health`) — live at `https://badminton-openskill.wonderfulpond-0f89c2b8.centralus.azurecontainerapps.io`.
 - **Database**: **Azure SQL Database** (Free Serverless tier, GP_S_Gen5, auto-pause enabled).
 - **Container Registry**: **GHCR** (`ghcr.io/markovarghese/badminton-openskill`).
 - **SemVer & `release-please`**:
   - Root `Cargo.toml` defines `[workspace.package].version = "0.1.0"`, inherited by all workspace crates (`version.workspace = true`).
   - `release-please.yml` tracks Conventional Commits on `main` and maintains a Release PR updating root `Cargo.toml`, `frontend/package.json`, and `CHANGELOG.md`.
-  - Merging the Release PR tags `vX.Y.Z` and creates a GitHub Release, triggering `deploy.yml`:
+  - Merging the Release PR tags `vX.Y.Z` and creates a GitHub Release, then `release-please.yml` invokes `deploy.yml` via `workflow_call` (manual redeploys/rollbacks also supported via `workflow_dispatch`):
     1. Builds multi-stage Docker image passing `--build-arg APP_VERSION=X.Y.Z --build-arg GIT_SHA=<sha>`.
     2. Pushes `:X.Y.Z`, `:X.Y`, `:latest`, and `:sha-<short>` to GHCR.
     3. Authenticates to Azure via **OIDC** (`azure/login@v2`, zero long-lived secrets) and updates the Azure Container App revision.

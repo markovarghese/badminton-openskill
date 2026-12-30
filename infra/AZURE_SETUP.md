@@ -2,6 +2,8 @@
 
 This guide provisions **Azure SQL Database (Free Serverless)** + **Azure Container Apps (Consumption)** in Azure subscription **`c00841b0-b03a-4065-a199-634f21d29d6b`** and configures passwordless **GitHub Actions OIDC** deployments from **GHCR** (`ghcr.io/markovarghese/badminton-openskill`).
 
+- **Live Production URL**: `https://badminton-openskill.wonderfulpond-0f89c2b8.centralus.azurecontainerapps.io`
+
 ---
 
 ## 1. Prerequisites
@@ -92,6 +94,9 @@ gh secret set AZURE_TENANT_ID --body "$TENANT_ID"
 gh variable set AZURE_RESOURCE_GROUP --body "$RG"
 gh variable set AZURE_CONTAINER_APP_NAME --body "badminton-openskill"
 ```
+
+Enable Release PR creation for `release-please`:
+- In GitHub, open **Settings → Actions → General → Workflow permissions**, check **"Allow GitHub Actions to create and approve pull requests"**, and click **Save**.
 
 ---
 
