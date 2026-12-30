@@ -1,14 +1,14 @@
 use crate::recompute::recompute_ratings_in_db;
 use anyhow::{anyhow, Result};
 use db::{
-    ensure_usab_player_stub, load_sync_state, replace_overrides, update_sync_state,
-    upsert_club_player, upsert_match, DbConn, UpsertMatchInput,
+    ensure_usab_player_stub, load_sync_state, nullify_removed_club_matches, replace_overrides,
+    update_sync_state, upsert_club_player, upsert_match, DbConn, UpsertMatchInput,
 };
 use domain::{
     compute_club_match_fingerprint, load_and_validate_csv_dir, MatchSource, OpenSkillConfig,
     PlayerRef,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use tracing::info;
 
@@ -34,7 +34,7 @@ pub async fn reconcile_csv_dir(
         anyhow!("CSV validation failed:\n{}", msgs.join("\n"))
     })?;
 
-    let mut state = load_sync_state(conn).await?;
+    let state = load_sync_state(conn).await?;
     if !force && state.csv_bundle_hash.as_deref() == Some(bundle.bundle_sha256.as_str()) {
         info!(hash = %bundle.bundle_sha256, "data/*.csv unchanged; skipping CSV reconcile");
         return Ok(CsvReconcileResult {
@@ -53,9 +53,11 @@ pub async fn reconcile_csv_dir(
     }
 
     let mut usab_cache: HashMap<String, i64> = HashMap::new();
+    let mut active_club_match_keys: HashSet<String> = HashSet::new();
     let mut club_matches_upserted = 0usize;
 
     for m in &bundle.club_matches {
+        active_club_match_keys.insert(m.match_key.clone());
         let a1 = resolve_player_ref(conn, &m.team_a_p1, &club_key_to_pid, &mut usab_cache).await?;
         let a2 = match &m.team_a_p2 {
             Some(r) => Some(resolve_player_ref(conn, r, &club_key_to_pid, &mut usab_cache).await?),
@@ -100,16 +102,20 @@ pub async fn reconcile_csv_dir(
         club_matches_upserted += 1;
     }
 
+    let removed_nullified = nullify_removed_club_matches(conn, &active_club_match_keys).await?;
     replace_overrides(conn, &bundle.match_overrides).await?;
 
-    state.csv_bundle_hash = Some(bundle.bundle_sha256.clone());
-    update_sync_state(conn, &state).await?;
-
+    // Recompute ratings BEFORE persisting csv_bundle_hash so transient recompute failures retry cleanly.
     recompute_ratings_in_db(conn, config).await?;
+
+    let mut final_state = load_sync_state(conn).await?;
+    final_state.csv_bundle_hash = Some(bundle.bundle_sha256.clone());
+    update_sync_state(conn, &final_state).await?;
 
     info!(
         club_players = bundle.club_players.len(),
         club_matches = club_matches_upserted,
+        removed_nullified,
         overrides = bundle.match_overrides.len(),
         hash = %bundle.bundle_sha256,
         "reconciled data/*.csv and recomputed ratings"

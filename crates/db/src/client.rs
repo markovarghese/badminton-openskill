@@ -24,6 +24,20 @@ impl DbConn {
         sql: impl Into<String>,
         params: Vec<RpcParameter>,
     ) -> Result<Vec<Vec<ColumnValues>>> {
+        self.query_map(sql, params, Ok).await
+    }
+
+    /// Stream rows through `mapper` one at a time so large tables (like `rating_history`)
+    /// are decoded directly into compact structs without buffering raw `ColumnValues`.
+    pub async fn query_map<T, F>(
+        &mut self,
+        sql: impl Into<String>,
+        params: Vec<RpcParameter>,
+        mut mapper: F,
+    ) -> Result<Vec<T>>
+    where
+        F: FnMut(Vec<ColumnValues>) -> Result<T>,
+    {
         let sql_str = sql.into();
         if params.is_empty() {
             self.client
@@ -37,22 +51,30 @@ impl DbConn {
                 .context("TDS execute_sp_executesql failed")?;
         }
 
-        let mut rows = Vec::new();
+        let mut out = Vec::new();
         if self.client.on_rows() {
-            while let Some(row) = self
-                .client
-                .next_row()
-                .await
-                .context("TDS next_row failed")?
-            {
-                rows.push(row);
+            loop {
+                match self.client.next_row().await {
+                    Ok(Some(row)) => match mapper(row) {
+                        Ok(item) => out.push(item),
+                        Err(e) => {
+                            let _ = self.client.close_query().await;
+                            return Err(e);
+                        }
+                    },
+                    Ok(None) => break,
+                    Err(e) => {
+                        let _ = self.client.close_query().await;
+                        return Err(e).context("TDS next_row failed");
+                    }
+                }
             }
         }
         self.client
             .close_query()
             .await
             .context("TDS close_query failed")?;
-        Ok(rows)
+        Ok(out)
     }
 
     pub async fn exec(&mut self, sql: impl Into<String>, params: Vec<RpcParameter>) -> Result<()> {
@@ -131,14 +153,6 @@ pub fn p_opt_i32(name: &str, val: Option<i32>) -> RpcParameter {
     RpcParameter::new(Some(name.to_string()), StatusFlags::NONE, SqlType::Int(val))
 }
 
-pub fn p_f64(name: &str, val: f64) -> RpcParameter {
-    RpcParameter::new(
-        Some(name.to_string()),
-        StatusFlags::NONE,
-        SqlType::Float(Some(val)),
-    )
-}
-
 pub fn p_bool(name: &str, val: bool) -> RpcParameter {
     RpcParameter::new(
         Some(name.to_string()),
@@ -171,7 +185,9 @@ pub fn col_i32(row: &[ColumnValues], idx: usize) -> Result<i32> {
         Some(ColumnValues::Int(v)) => Ok(*v),
         Some(ColumnValues::SmallInt(v)) => Ok(*v as i32),
         Some(ColumnValues::TinyInt(v)) => Ok(*v as i32),
-        Some(ColumnValues::BigInt(v)) => Ok(*v as i32),
+        Some(ColumnValues::BigInt(v)) => {
+            i32::try_from(*v).map_err(|_| anyhow!("col[{idx}]: BigInt {v} overflows i32"))
+        }
         other => Err(anyhow!("col[{idx}]: expected i32, got {other:?}")),
     }
 }

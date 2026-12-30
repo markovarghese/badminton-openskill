@@ -7,7 +7,7 @@ services:
       MSSQL_PID: "Developer"
       MSSQL_SA_PASSWORD: "${MSSQL_SA_PASSWORD:-LocalDev!Strong123}"
     ports:
-      - "1433:1433"
+      - "127.0.0.1:1433:1433"
     volumes:
       - mssql_data:/var/opt/mssql
     healthcheck:
@@ -26,7 +26,6 @@ services:
       context: .
       dockerfile: Dockerfile
       args:
-        APP_VERSION: "0.1.0"
         GIT_SHA: "local"
     container_name: badminton-openskill-app
     profiles: ["app"]

@@ -158,6 +158,12 @@ pub async fn run_feathers_sync(
     let mut affected_usab_ids: BTreeSet<String> = BTreeSet::new();
     let mut tournaments_checked = 0usize;
     let mut tournaments_changed = 0usize;
+    let mut tournament_fetch_errors = 0usize;
+    // Defer persisting new wl_checksum_sha256 until all affected domestic players succeed in Step 4.
+    let mut pending_tournament_checksums: Vec<(Tournament, Vec<String>)> = Vec::new();
+    // Map tournament_id -> (normalized_name -> country) so international doubles partners resolve
+    // the same country key as when they appear on the opponent side.
+    let mut intl_country_by_tournament: HashMap<i64, HashMap<String, String>> = HashMap::new();
 
     for summary in &summaries {
         // When smoke-testing with `--limit-players`, stop scanning tournaments once we have
@@ -171,6 +177,7 @@ pub async fn run_feathers_sync(
         let detail = match client.fetch_tournament(summary.id).await {
             Ok(d) => d,
             Err(e) => {
+                tournament_fetch_errors += 1;
                 warn!(tournament_id = summary.id, error = %e, "failed fetching tournament detail; continuing");
                 continue;
             }
@@ -180,17 +187,31 @@ pub async fn run_feathers_sync(
         let checksum = compute_tournament_wl_checksum(&detail);
         let prev_checksum = existing_tournaments
             .get(&detail.id)
-            .and_then(|t| t.wl_checksum_sha256.as_deref());
+            .and_then(|t| t.wl_checksum_sha256.clone());
 
-        let is_changed = opts.force || prev_checksum != Some(checksum.as_str());
-        if is_changed {
-            tournaments_changed += 1;
-            for ev in &detail.events {
-                for p in &ev.players {
-                    if is_domestic_usab_id(&p.player_id, &p.country) {
-                        affected_usab_ids.insert(p.player_id.trim().to_string());
+        let mut tourney_domestic_ids = Vec::new();
+        let intl_map = intl_country_by_tournament.entry(detail.id).or_default();
+        for ev in &detail.events {
+            for p in &ev.players {
+                if is_domestic_usab_id(&p.player_id, &p.country) {
+                    tourney_domestic_ids.push(p.player_id.trim().to_string());
+                } else {
+                    let c = p.country.trim();
+                    if !c.is_empty() && !c.eq_ignore_ascii_case("USA") {
+                        let clean = strip_seeding_suffix(&p.name).to_ascii_lowercase();
+                        if !clean.is_empty() {
+                            intl_map.insert(clean, c.to_ascii_uppercase());
+                        }
                     }
                 }
+            }
+        }
+
+        let is_changed = opts.force || prev_checksum.as_deref() != Some(checksum.as_str());
+        if is_changed {
+            tournaments_changed += 1;
+            for uid in &tourney_domestic_ids {
+                affected_usab_ids.insert(uid.clone());
             }
         }
 
@@ -200,35 +221,41 @@ pub async fn run_feathers_sync(
             .map(|v| (v.city.clone(), v.state.clone()))
             .unwrap_or_else(|| (summary.city.clone(), summary.state.clone()));
 
-        upsert_tournament(
-            &mut conn,
-            &Tournament {
-                tournament_id: detail.id,
-                source: MatchSource::Usab,
-                name: detail.name,
-                tournament_type: detail
-                    .tournament_type
-                    .or_else(|| summary.tournament_type.clone()),
-                start_date: parse_opt_date(
-                    detail
-                        .start_date
-                        .as_deref()
-                        .or(summary.start_date.as_deref()),
-                ),
-                end_date: parse_opt_date(
-                    detail.end_date.as_deref().or(summary.end_date.as_deref()),
-                ),
-                region: detail.region.or_else(|| summary.region.clone()),
-                city,
-                state,
-                wl_checksum_sha256: Some(checksum),
-                last_synced_at: Some(Utc::now()),
+        let tourney_row = Tournament {
+            tournament_id: detail.id,
+            source: MatchSource::Usab,
+            name: detail.name,
+            tournament_type: detail
+                .tournament_type
+                .or_else(|| summary.tournament_type.clone()),
+            start_date: parse_opt_date(
+                detail
+                    .start_date
+                    .as_deref()
+                    .or(summary.start_date.as_deref()),
+            ),
+            end_date: parse_opt_date(detail.end_date.as_deref().or(summary.end_date.as_deref())),
+            region: detail.region.or_else(|| summary.region.clone()),
+            city,
+            state,
+            wl_checksum_sha256: if is_changed {
+                prev_checksum.clone()
+            } else {
+                Some(checksum.clone())
             },
-        )
-        .await?;
+            last_synced_at: Some(Utc::now()),
+        };
+
+        upsert_tournament(&mut conn, &tourney_row).await?;
+
+        if is_changed {
+            let mut finalized = tourney_row;
+            finalized.wl_checksum_sha256 = Some(checksum);
+            pending_tournament_checksums.push((finalized, tourney_domestic_ids));
+        }
     }
 
-    // Step 3: Add rolling sweep of oldest-refreshed active USAB players to catch score-only edits
+    // Step 3: Add rolling sweep of active USAB players to catch score-only edits
     let mut rolling_cursor = sync_state.rolling_cursor_player_id.unwrap_or(0);
     if opts.rolling_sweep_limit > 0 && opts.limit_players.is_none() {
         let all_players = load_all_players(&mut conn).await?;
@@ -250,7 +277,7 @@ pub async fn run_feathers_sync(
             }
         }
         if picked < opts.rolling_sweep_limit {
-            for p in active_usab.iter() {
+            for p in active_usab.iter().filter(|p| p.player_id <= start_cursor) {
                 if picked >= opts.rolling_sweep_limit {
                     break;
                 }
@@ -270,10 +297,14 @@ pub async fn run_feathers_sync(
 
     // Step 4: Fetch player profiles, deduplicate & upsert matches
     let mut players_synced = 0usize;
+    let mut player_fetch_errors = 0usize;
+    let mut failed_usab_ids: HashSet<String> = HashSet::new();
     let mut matches_upserted = 0usize;
     let mut matches_changed = 0usize;
     let mut refreshed_player_ids: HashSet<i64> = HashSet::new();
     let mut seen_fps_by_tournament: HashMap<i64, HashSet<String>> = HashMap::new();
+    let mut usab_pid_cache: HashMap<String, i64> = HashMap::new();
+    let mut intl_pid_cache: HashMap<String, i64> = HashMap::new();
     let mut known_tournaments: HashSet<i64> = load_all_tournaments(&mut conn)
         .await?
         .into_iter()
@@ -284,6 +315,8 @@ pub async fn run_feathers_sync(
         let profile = match client.fetch_player(usab_id).await {
             Ok(p) => p,
             Err(e) => {
+                player_fetch_errors += 1;
+                failed_usab_ids.insert(usab_id.clone());
                 warn!(usab_id = %usab_id, error = %e, "failed fetching player profile; skipping");
                 continue;
             }
@@ -304,6 +337,7 @@ pub async fn run_feathers_sync(
         )
         .await?;
 
+        usab_pid_cache.insert(profile.usab_id.clone(), self_pid);
         refreshed_player_ids.insert(self_pid);
         players_synced += 1;
 
@@ -352,6 +386,9 @@ pub async fn run_feathers_sync(
                         self_pid,
                         &profile.usab_id,
                         m,
+                        intl_country_by_tournament.get(&pt.tournament_id),
+                        &mut usab_pid_cache,
+                        &mut intl_pid_cache,
                     )
                     .await?
                     {
@@ -418,13 +455,35 @@ pub async fn run_feathers_sync(
         }
     }
 
+    // Step 5b: Finalize tournament checksums ONLY for tournaments with zero failed player fetches
+    if opts.limit_players.is_none() {
+        for (tourney_row, domestic_ids) in pending_tournament_checksums {
+            let any_failed = domestic_ids.iter().any(|uid| failed_usab_ids.contains(uid));
+            if !any_failed {
+                upsert_tournament(&mut conn, &tourney_row).await?;
+            } else {
+                warn!(
+                    tournament_id = tourney_row.tournament_id,
+                    "deferring tournament wl_checksum update because one or more player fetches failed"
+                );
+            }
+        }
+    }
+
     // Step 6: Full deterministic recompute + update sync_state
     recompute_ratings_in_db(&mut conn, openskill_cfg).await?;
 
+    let had_fetch_errors = tournament_fetch_errors > 0 || player_fetch_errors > 0;
     let mut final_state = load_sync_state(&mut conn).await?;
-    // Only record feathers_db_mtime as fully synced when not running a truncated smoke test
-    if opts.limit_players.is_none() && opts.limit_tournaments.is_none() {
+    // Only record feathers_db_mtime as fully synced when not truncated AND zero fetches failed
+    if opts.limit_players.is_none() && opts.limit_tournaments.is_none() && !had_fetch_errors {
         final_state.feathers_db_mtime = Some(remote_mtime.clone());
+    } else if had_fetch_errors {
+        warn!(
+            tournament_fetch_errors,
+            player_fetch_errors,
+            "not advancing feathers_db_mtime due to transient fetch errors; next sync will retry"
+        );
     }
     final_state.last_sync_completed_at = Some(Utc::now());
     final_state.rolling_cursor_player_id = Some(rolling_cursor);
@@ -463,6 +522,9 @@ async fn ingest_player_match(
     self_pid: i64,
     self_usab_id: &str,
     m: &FeathersPlayerMatch,
+    tourney_intl_countries: Option<&HashMap<String, String>>,
+    usab_pid_cache: &mut HashMap<String, i64>,
+    intl_pid_cache: &mut HashMap<String, i64>,
 ) -> Result<Option<(String, bool)>> {
     let result_upper = m.result.trim().to_ascii_uppercase();
     let self_won = match result_upper.as_str() {
@@ -484,23 +546,57 @@ async fn ingest_player_match(
             return Ok(None);
         }
         let (pkey, ppid) = if is_domestic_usab_id(partner_id, "") {
-            let pid = ensure_usab_player_stub(conn, partner_id, partner_name).await?;
+            let pid = if let Some(&cached) = usab_pid_cache.get(partner_id) {
+                cached
+            } else {
+                let p = ensure_usab_player_stub(conn, partner_id, partner_name).await?;
+                usab_pid_cache.insert(partner_id.to_string(), p);
+                p
+            };
             (format!("usab:{partner_id}"), pid)
         } else {
             let clean = strip_seeding_suffix(partner_name);
-            let key = make_international_key(&clean, "INTL");
-            let pid = upsert_international_player(conn, &clean, "INTL", None).await?;
+            let country = tourney_intl_countries
+                .and_then(|map| map.get(&clean.to_ascii_lowercase()))
+                .cloned()
+                .unwrap_or_else(|| "INTL".to_string());
+            let key = make_international_key(&clean, &country);
+            let pid = if let Some(&cached) = intl_pid_cache.get(&key) {
+                cached
+            } else {
+                let p = upsert_international_player(
+                    conn,
+                    &clean,
+                    &country,
+                    infer_gender_from_category(category),
+                )
+                .await?;
+                intl_pid_cache.insert(key.clone(), p);
+                p
+            };
             (key, pid)
         };
         self_side.push((pkey, ppid));
     }
 
-    // Resolve opponent side
+    // Resolve opponent side (split combined "A / B" string cleanly if opponent_names is missing)
+    let split_fallback_opps: Vec<&str> = if m.opponent.trim().is_empty() {
+        Vec::new()
+    } else if discipline == Discipline::Doubles {
+        m.opponent
+            .split('/')
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .collect()
+    } else {
+        vec![m.opponent.trim()]
+    };
+
     let opp_count = m
         .opponent_names
         .len()
         .max(m.opponent_ids.len())
-        .max(if m.opponent.trim().is_empty() { 0 } else { 1 });
+        .max(split_fallback_opps.len());
     let expected_size = match discipline {
         Discipline::Singles => 1,
         Discipline::Doubles => 2,
@@ -517,7 +613,8 @@ async fn ingest_player_match(
             .get(idx)
             .map(|s| s.trim())
             .filter(|s| !s.is_empty())
-            .unwrap_or(m.opponent.trim());
+            .or_else(|| split_fallback_opps.get(idx).copied())
+            .unwrap_or("");
         let ocountry = m
             .opponent_countries
             .get(idx)
@@ -525,27 +622,42 @@ async fn ingest_player_match(
             .unwrap_or("");
 
         if is_domestic_usab_id(oid, ocountry) {
-            let pid = ensure_usab_player_stub(conn, oid, oname).await?;
+            let pid = if let Some(&cached) = usab_pid_cache.get(oid) {
+                cached
+            } else {
+                let p = ensure_usab_player_stub(conn, oid, oname).await?;
+                usab_pid_cache.insert(oid.to_string(), p);
+                p
+            };
             opp_side.push((format!("usab:{oid}"), pid));
         } else {
-            let country = if !ocountry.is_empty() && !ocountry.eq_ignore_ascii_case("USA") {
-                ocountry.to_ascii_uppercase()
-            } else {
-                "INTL".to_string()
-            };
             let clean_name = if oname.is_empty() {
                 format!("International {oid}")
             } else {
                 strip_seeding_suffix(oname)
             };
+            let country = if !ocountry.is_empty() && !ocountry.eq_ignore_ascii_case("USA") {
+                ocountry.to_ascii_uppercase()
+            } else {
+                tourney_intl_countries
+                    .and_then(|map| map.get(&clean_name.to_ascii_lowercase()))
+                    .cloned()
+                    .unwrap_or_else(|| "INTL".to_string())
+            };
             let key = make_international_key(&clean_name, &country);
-            let pid = upsert_international_player(
-                conn,
-                &clean_name,
-                &country,
-                infer_gender_from_category(category),
-            )
-            .await?;
+            let pid = if let Some(&cached) = intl_pid_cache.get(&key) {
+                cached
+            } else {
+                let p = upsert_international_player(
+                    conn,
+                    &clean_name,
+                    &country,
+                    infer_gender_from_category(category),
+                )
+                .await?;
+                intl_pid_cache.insert(key.clone(), p);
+                p
+            };
             opp_side.push((key, pid));
         }
     }

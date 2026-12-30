@@ -1,7 +1,7 @@
 use anyhow::{anyhow, Result};
 use chrono::NaiveDate;
 use clap::{Parser, Subcommand};
-use db::{load_snapshot, run_migrations, DbConfig, DbConn};
+use db::{load_replay_inputs, run_migrations, DbConfig, DbConn};
 use domain::{load_and_validate_csv_dir, OpenSkillConfig, RatingSet};
 use ratings::{evaluate_walk_forward, EvaluateOptions, EvaluationReport};
 use server::{run_server, ServerConfig};
@@ -12,10 +12,15 @@ use sync::{
 };
 use tracing_subscriber::EnvFilter;
 
+const CLI_VERSION: &str = match option_env!("APP_VERSION") {
+    Some(v) if !v.is_empty() => v,
+    _ => env!("CARGO_PKG_VERSION"),
+};
+
 #[derive(Parser)]
 #[command(
     name = "badminton-openskill",
-    version = option_env!("APP_VERSION").unwrap_or(env!("CARGO_PKG_VERSION")),
+    version = CLI_VERSION,
     about = "OpenSkill v5.2.0 badminton rankings for USAB tournaments and club play"
 )]
 struct Cli {
@@ -228,21 +233,36 @@ async fn main() -> Result<()> {
             if no_margin {
                 cfg.margin = None;
             } else if let Some(m) = margin {
+                if !m.is_finite() || m <= 0.0 {
+                    return Err(anyhow!("--margin must be finite and > 0"));
+                }
                 cfg.margin = Some(m);
             }
             if let Some(t) = tau {
+                if !t.is_finite() || t < 0.0 {
+                    return Err(anyhow!("--tau must be finite and >= 0"));
+                }
                 cfg.tau = t;
             }
             if let Some(b) = beta {
+                if !b.is_finite() || b <= 0.0 {
+                    return Err(anyhow!("--beta must be finite and > 0"));
+                }
                 cfg.beta = b;
             }
             if no_limit_sigma {
                 cfg.limit_sigma = false;
             }
             if let Some(im) = intl_mu {
+                if !im.is_finite() {
+                    return Err(anyhow!("--intl-mu must be finite"));
+                }
                 cfg.international_mu = im;
             }
             if let Some(is) = intl_sigma {
+                if !is.is_finite() || is <= 0.0 {
+                    return Err(anyhow!("--intl-sigma must be finite and > 0"));
+                }
                 cfg.international_sigma = is;
             }
 
@@ -255,12 +275,12 @@ async fn main() -> Result<()> {
 
             let db_cfg = DbConfig::from_env()?;
             let mut conn = DbConn::connect(&db_cfg).await?;
-            let snap = load_snapshot(&mut conn).await?;
+            let inputs = load_replay_inputs(&mut conn).await?;
 
             let report = evaluate_walk_forward(
-                &snap.players,
-                &snap.matches,
-                &snap.overrides,
+                &inputs.players,
+                &inputs.matches,
+                &inputs.overrides,
                 &cfg,
                 &eval_opts,
             );
@@ -269,9 +289,9 @@ async fn main() -> Result<()> {
                 let mut wl_cfg = cfg.clone();
                 wl_cfg.margin = None;
                 let wl_report = evaluate_walk_forward(
-                    &snap.players,
-                    &snap.matches,
-                    &snap.overrides,
+                    &inputs.players,
+                    &inputs.matches,
+                    &inputs.overrides,
                     &wl_cfg,
                     &eval_opts,
                 );

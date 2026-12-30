@@ -202,7 +202,7 @@ All non-`16feathers.org` data lives in `data/` in Git:
 ## 7. Hosting, CI/CD & SemVer Release Workflow
 
 - **Azure Subscription**: `c00841b0-b03a-4065-a199-634f21d29d6b`.
-- **Hosting**: **Azure Container Apps** (Consumption plan, `minReplicas = 1`, `maxReplicas = 2`, `0.25 vCPU / 0.5 GiB`, HTTPS ingress on port `8080`, health probe `/api/health`) — live at `https://badminton-openskill.wonderfulpond-0f89c2b8.centralus.azurecontainerapps.io`.
+- **Hosting**: **Azure Container Apps** (Consumption plan, `minReplicas = 1`, `maxReplicas = 1`, `0.25 vCPU / 0.5 GiB`, HTTPS ingress on port `8080`, health probe `/api/health`) — live at `https://badminton-openskill.wonderfulpond-0f89c2b8.centralus.azurecontainerapps.io`.
 - **Database**: **Azure SQL Database** (Free Serverless tier, GP_S_Gen5, auto-pause enabled).
 - **Container Registry**: **GHCR** (`ghcr.io/markovarghese/badminton-openskill`).
 - **SemVer & `release-please`**:

@@ -52,20 +52,25 @@ pub fn parse_score(raw: &str) -> Result<ParsedScore, ScoreParseError> {
         return Ok(ParsedScore::CompletedNoScore);
     }
 
-    let lower = trimmed.to_ascii_lowercase();
-    if lower == "walkover"
-        || lower == "w.o."
-        || lower == "wo"
-        || lower == "w/o"
-        || lower.starts_with("walkover")
+    let tokens: Vec<String> = trimmed
+        .split(|c: char| c.is_whitespace() || c == ',' || c == ';')
+        .filter(|s| !s.is_empty())
+        .map(normalize_marker_token)
+        .collect();
+
+    if tokens
+        .iter()
+        .any(|t| matches!(t.as_str(), "walkover" | "wo" | "w/o"))
     {
         return Ok(ParsedScore::Walkover);
     }
 
-    let is_retired = lower.contains("ret")
-        || lower.contains("retired")
-        || lower.contains("injury")
-        || lower.contains("default");
+    let is_retired = tokens.iter().any(|t| {
+        matches!(
+            t.as_str(),
+            "ret" | "retired" | "retirement" | "def" | "default" | "inj" | "injury"
+        )
+    });
 
     let cleaned = strip_status_markers(trimmed);
     if cleaned.is_empty() {
@@ -105,18 +110,27 @@ pub fn parse_score(raw: &str) -> Result<ParsedScore, ScoreParseError> {
     }
 }
 
+fn normalize_marker_token(token: &str) -> String {
+    let trimmed = token
+        .trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '/')
+        .to_ascii_lowercase();
+    if trimmed == "w.o" || trimmed == "w.o." {
+        return "wo".to_string();
+    }
+    trimmed.replace('.', "")
+}
+
 fn strip_status_markers(raw: &str) -> String {
     let mut out = Vec::new();
     for token in raw.split_whitespace() {
-        let low = token
-            .trim_matches(|c: char| !c.is_ascii_alphanumeric())
-            .to_ascii_lowercase();
+        let low = normalize_marker_token(token);
         if matches!(
             low.as_str(),
             "ret"
                 | "retired"
                 | "retirement"
                 | "wo"
+                | "w/o"
                 | "walkover"
                 | "def"
                 | "default"
@@ -163,26 +177,22 @@ pub fn flip_score_string(raw: &str) -> String {
     if trimmed.is_empty() {
         return String::new();
     }
-    let lower = trimmed.to_ascii_lowercase();
-    if lower.starts_with("walkover") || lower == "w.o." || lower == "wo" || lower == "w/o" {
-        return trimmed.to_string();
-    }
-
-    let is_retired = lower.contains("ret");
     match parse_score(trimmed) {
-        Ok(ParsedScore::Completed(games)) | Ok(ParsedScore::Retired(games)) => {
+        Ok(ParsedScore::Walkover) => trimmed.to_string(),
+        Ok(ParsedScore::Completed(games)) => games
+            .into_iter()
+            .map(|g| format!("{}-{}", g.loser_pts, g.winner_pts))
+            .collect::<Vec<_>>()
+            .join(", "),
+        Ok(ParsedScore::Retired(games)) => {
             let flipped: Vec<String> = games
                 .into_iter()
                 .map(|g| format!("{}-{}", g.loser_pts, g.winner_pts))
                 .collect();
-            if is_retired {
-                if flipped.is_empty() {
-                    "Ret.".to_string()
-                } else {
-                    format!("{} Ret.", flipped.join(", "))
-                }
+            if flipped.is_empty() {
+                "Ret.".to_string()
             } else {
-                flipped.join(", ")
+                format!("{} Ret.", flipped.join(", "))
             }
         }
         _ => trimmed.to_string(),
@@ -200,6 +210,19 @@ pub fn normalize_club_score_for_winner(raw: &str, winner_is_team_b: bool) -> Str
             let side1_wins = games.iter().filter(|g| g.winner_pts > g.loser_pts).count();
             let side2_wins = games.iter().filter(|g| g.loser_pts > g.winner_pts).count();
             if side2_wins > side1_wins {
+                flip_score_string(raw)
+            } else {
+                raw.trim().to_string()
+            }
+        }
+        Ok(ParsedScore::Retired(ref games)) if !games.is_empty() => {
+            // In Team A - Team B CSV convention, when winner=B we always flip retired scores to winner-first
+            // if Team B has more game wins or more total points.
+            let side1_wins = games.iter().filter(|g| g.winner_pts > g.loser_pts).count();
+            let side2_wins = games.iter().filter(|g| g.loser_pts > g.winner_pts).count();
+            let side1_pts: u32 = games.iter().map(|g| g.winner_pts).sum();
+            let side2_pts: u32 = games.iter().map(|g| g.loser_pts).sum();
+            if side2_wins > side1_wins || (side2_wins == side1_wins && side2_pts > side1_pts) {
                 flip_score_string(raw)
             } else {
                 raw.trim().to_string()
@@ -336,7 +359,31 @@ mod tests {
     fn flips_score_string_correctly() {
         assert_eq!(flip_score_string("4-15, 5-15"), "15-4, 15-5");
         assert_eq!(flip_score_string("15-21, 2-5 Ret."), "21-15, 5-2 Ret.");
+        assert_eq!(flip_score_string("15-21, 2-5 Injury"), "21-15, 5-2 Ret.");
+        assert_eq!(flip_score_string("15-21, 2-5 Default"), "21-15, 5-2 Ret.");
         assert_eq!(flip_score_string("Walkover"), "Walkover");
+        assert_eq!(flip_score_string("0-0 Walkover"), "0-0 Walkover");
+    }
+
+    #[test]
+    fn handles_def_inj_walkover_and_retired_normalization() {
+        assert_eq!(parse_score("0-0 Walkover").unwrap(), ParsedScore::Walkover);
+        assert_eq!(
+            parse_score("21-0 (Walkover)").unwrap(),
+            ParsedScore::Walkover
+        );
+        assert_eq!(
+            parse_score("21-15, 5-2 Def.").unwrap().inferred_status(),
+            MatchStatus::Retired
+        );
+        assert_eq!(
+            parse_score("21-15, 5-2 Inj.").unwrap().inferred_status(),
+            MatchStatus::Retired
+        );
+        assert_eq!(
+            normalize_club_score_for_winner("15-21, 2-5 Ret.", true),
+            "21-15, 5-2 Ret."
+        );
     }
 
     #[test]

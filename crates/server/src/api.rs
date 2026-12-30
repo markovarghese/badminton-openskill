@@ -3,7 +3,7 @@ use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
-use chrono::{DateTime, NaiveDate, Utc};
+use chrono::{DateTime, Datelike, NaiveDate, Utc};
 use domain::{Discipline, MatchSource, MatchStatus, OpenSkillConfig, RatingSet, WinnerSide};
 use ratings::{ordinal, predict_draw, predict_win, rate_plackett_luce, Rating};
 use serde::{Deserialize, Serialize};
@@ -200,23 +200,23 @@ pub async fn rankings_handler(
     let gender_filter = q
         .gender
         .as_deref()
-        .map(|s| s.trim().to_ascii_uppercase())
-        .filter(|s| !s.is_empty() && s != "ALL");
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"));
     let age_filter = q
         .age_group
         .as_deref()
-        .map(|s| s.trim().to_ascii_lowercase())
-        .filter(|s| !s.is_empty() && s != "all");
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"));
     let club_filter = q
         .club
         .as_deref()
-        .map(|s| s.trim().to_ascii_lowercase())
-        .filter(|s| !s.is_empty() && s != "all");
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"));
     let state_filter = q
         .state
         .as_deref()
-        .map(|s| s.trim().to_ascii_lowercase())
-        .filter(|s| !s.is_empty() && s != "all");
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"));
     let search_q =
         q.q.as_deref()
             .map(|s| s.trim().to_ascii_lowercase())
@@ -224,6 +224,8 @@ pub async fn rankings_handler(
 
     let page = q.page.unwrap_or(1).max(1);
     let page_size = q.page_size.unwrap_or(50).clamp(1, 200);
+    let offset = (page - 1).saturating_mul(page_size);
+    let reference_year = Utc::now().year();
 
     let cache = state.snapshot().await;
     let empty_vec = Vec::new();
@@ -232,7 +234,8 @@ pub async fn rankings_handler(
         .get(&(rating_set, discipline))
         .unwrap_or(&empty_vec);
 
-    let mut filtered: Vec<RankingRowDto> = Vec::new();
+    let mut total: usize = 0;
+    let mut items: Vec<RankingRowDto> = Vec::with_capacity(page_size);
     for r in ladder {
         let Some(player) = cache.players.get(&r.player_id) else {
             continue;
@@ -243,30 +246,28 @@ pub async fn rankings_handler(
         if !include_international && player.is_international {
             continue;
         }
-        if let Some(ref gf) = gender_filter {
-            if player
+        if let Some(gf) = gender_filter {
+            if !player
                 .gender
                 .as_deref()
-                .map(|g| g.to_ascii_uppercase())
-                .as_deref()
-                != Some(gf.as_str())
+                .is_some_and(|g| g.eq_ignore_ascii_case(gf))
             {
                 continue;
             }
         }
-        let age_group = player.derived_age_group(cache.reference_year).to_string();
-        if let Some(ref af) = age_filter {
-            if age_group.to_ascii_lowercase() != *af {
+        let age_group = player.derived_age_group(reference_year);
+        if let Some(af) = age_filter {
+            if !age_group.eq_ignore_ascii_case(af) {
                 continue;
             }
         }
-        if let Some(ref cf) = club_filter {
-            if !player.clubs.iter().any(|c| c.to_ascii_lowercase() == *cf) {
+        if let Some(cf) = club_filter {
+            if !player.clubs.iter().any(|c| c.eq_ignore_ascii_case(cf)) {
                 continue;
             }
         }
-        if let Some(ref sf) = state_filter {
-            if !player.states.iter().any(|s| s.to_ascii_lowercase() == *sf) {
+        if let Some(sf) = state_filter {
+            if !player.states.iter().any(|s| s.eq_ignore_ascii_case(sf)) {
                 continue;
             }
         }
@@ -281,41 +282,36 @@ pub async fn rankings_handler(
             }
         }
 
-        let filtered_rank = filtered.len() + 1;
-        filtered.push(RankingRowDto {
-            rank_overall: r.rank_overall,
-            filtered_rank,
-            player_id: player.player_id,
-            player_key: player.stable_key(),
-            player_url: player.url_path(),
-            usab_id: player.usab_id.clone(),
-            feathers_url: player.feathers_url(),
-            name: player.name.clone(),
-            gender: player.gender.clone(),
-            clubs: player.clubs.clone(),
-            states: player.states.clone(),
-            age_group,
-            country: player.country.clone(),
-            is_international: player.is_international,
-            is_provisional: r.is_provisional,
-            ordinal: r.ordinal,
-            mu: r.mu,
-            sigma: r.sigma,
-            matches_played: r.matches_played,
-            wins: r.wins,
-            losses: r.losses,
-            last_delta_ordinal: r.last_delta_ordinal,
-            last_match_date: r.last_match_date,
-        });
+        let matched_idx = total;
+        total += 1;
+        if matched_idx >= offset && items.len() < page_size {
+            items.push(RankingRowDto {
+                rank_overall: r.rank_overall,
+                filtered_rank: matched_idx + 1,
+                player_id: player.player_id,
+                player_key: player.stable_key(),
+                player_url: player.url_path(),
+                usab_id: player.usab_id.clone(),
+                feathers_url: player.feathers_url(),
+                name: player.name.clone(),
+                gender: player.gender.clone(),
+                clubs: player.clubs.clone(),
+                states: player.states.clone(),
+                age_group: age_group.to_string(),
+                country: player.country.clone(),
+                is_international: player.is_international,
+                is_provisional: r.is_provisional,
+                ordinal: r.ordinal,
+                mu: r.mu,
+                sigma: r.sigma,
+                matches_played: r.matches_played,
+                wins: r.wins,
+                losses: r.losses,
+                last_delta_ordinal: r.last_delta_ordinal,
+                last_match_date: r.last_match_date,
+            });
+        }
     }
-
-    let total = filtered.len();
-    let offset = (page - 1).saturating_mul(page_size);
-    let items = if offset < total {
-        filtered.into_iter().skip(offset).take(page_size).collect()
-    } else {
-        Vec::new()
-    };
 
     Ok(Json(RankingsResponse {
         set: rating_set,
@@ -446,11 +442,114 @@ pub async fn player_detail_by_intl_handler(
     build_player_detail(&state, &format!("intl:{country}:{slug}")).await
 }
 
+struct ResolvedRating {
+    rating: Rating,
+    ordinal: f64,
+    rank_overall: Option<i32>,
+    matches_played: i32,
+    wins: i32,
+    losses: i32,
+    is_provisional: bool,
+}
+
+fn resolve_player_rating(
+    cache: &RankingsCache,
+    player: &domain::Player,
+    set: RatingSet,
+    disc: Discipline,
+) -> ResolvedRating {
+    match cache.player_ratings.get(&(player.player_id, set, disc)) {
+        Some(pr) => ResolvedRating {
+            rating: Rating::new(pr.mu, pr.sigma),
+            ordinal: pr.ordinal,
+            rank_overall: Some(pr.rank_overall),
+            matches_played: pr.matches_played,
+            wins: pr.wins,
+            losses: pr.losses,
+            is_provisional: pr.is_provisional,
+        },
+        None => {
+            let base = if player.is_international {
+                Rating::international_prior(&cache.openskill_config)
+            } else {
+                Rating::default_newcomer(&cache.openskill_config)
+            };
+            ResolvedRating {
+                rating: base,
+                ordinal: ordinal(base, &cache.openskill_config),
+                rank_overall: None,
+                matches_played: 0,
+                wins: 0,
+                losses: 0,
+                is_provisional: true,
+            }
+        }
+    }
+}
+
+fn player_ref_summary(cache: &RankingsCache, pid: i64) -> PlayerRefSummary {
+    match cache.players.get(&pid) {
+        Some(p) => PlayerRefSummary {
+            player_id: p.player_id,
+            player_key: p.stable_key(),
+            player_url: p.url_path(),
+            name: p.name.clone(),
+            usab_id: p.usab_id.clone(),
+            country: p.country.clone(),
+            is_international: p.is_international,
+        },
+        None => PlayerRefSummary {
+            player_id: pid,
+            player_key: pid.to_string(),
+            player_url: format!("/players/{pid}"),
+            name: format!("Player #{pid}"),
+            usab_id: None,
+            country: None,
+            is_international: false,
+        },
+    }
+}
+
+fn event_name_of(cache: &RankingsCache, m: &domain::MatchRecord) -> String {
+    match m.tournament_id.and_then(|tid| cache.tournaments.get(&tid)) {
+        Some(t) => t.name.clone(),
+        None => m
+            .club_event
+            .clone()
+            .unwrap_or_else(|| "Club Match".to_string()),
+    }
+}
+
+fn collect_history_points(
+    cache: &RankingsCache,
+    pid: i64,
+    set: RatingSet,
+    disc: Discipline,
+) -> Vec<HistoryPointDto> {
+    cache
+        .player_history
+        .get(&(pid, set, disc))
+        .map(|pts| {
+            pts.iter()
+                .map(|p| HistoryPointDto {
+                    match_id: p.match_id,
+                    played_date: p.played_date,
+                    mu_after: p.mu_after,
+                    sigma_after: p.sigma_after,
+                    ordinal_after: p.ordinal_after,
+                    delta_ordinal: p.delta_ordinal,
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 async fn build_player_detail(
     state: &AppState,
     key_or_id: &str,
 ) -> Result<Json<PlayerDetailResponse>, ApiError> {
     let cache = state.snapshot().await;
+    let reference_year = Utc::now().year();
     let player_id = cache
         .resolve_player_id(key_or_id)
         .ok_or_else(|| ApiError::not_found(format!("player '{key_or_id}' not found")))?;
@@ -483,48 +582,6 @@ async fn build_player_detail(
             })
     };
 
-    let hist = |set: RatingSet, disc: Discipline| -> Vec<HistoryPointDto> {
-        cache
-            .player_history
-            .get(&(player_id, set, disc))
-            .map(|pts| {
-                pts.iter()
-                    .map(|p| HistoryPointDto {
-                        match_id: p.match_id,
-                        played_date: p.played_date,
-                        mu_after: p.mu_after,
-                        sigma_after: p.sigma_after,
-                        ordinal_after: p.ordinal_after,
-                        delta_ordinal: p.delta_ordinal,
-                    })
-                    .collect()
-            })
-            .unwrap_or_default()
-    };
-
-    let ref_summary = |pid: i64| -> PlayerRefSummary {
-        match cache.players.get(&pid) {
-            Some(p) => PlayerRefSummary {
-                player_id: p.player_id,
-                player_key: p.stable_key(),
-                player_url: p.url_path(),
-                name: p.name.clone(),
-                usab_id: p.usab_id.clone(),
-                country: p.country.clone(),
-                is_international: p.is_international,
-            },
-            None => PlayerRefSummary {
-                player_id: pid,
-                player_key: pid.to_string(),
-                player_url: format!("/players/{pid}"),
-                name: format!("Player #{pid}"),
-                usab_id: None,
-                country: None,
-                is_international: false,
-            },
-        }
-    };
-
     let mut matches_dto = Vec::new();
     if let Some(mids) = cache.player_matches.get(&player_id) {
         for &mid in mids {
@@ -547,17 +604,14 @@ async fn build_player_detail(
                 .iter()
                 .copied()
                 .find(|&pid| pid != player_id)
-                .map(ref_summary);
-            let opponents: Vec<PlayerRefSummary> =
-                opp_team.iter().copied().map(ref_summary).collect();
+                .map(|pid| player_ref_summary(&cache, pid));
+            let opponents: Vec<PlayerRefSummary> = opp_team
+                .iter()
+                .copied()
+                .map(|pid| player_ref_summary(&cache, pid))
+                .collect();
 
-            let event_name = match m.tournament_id.and_then(|tid| cache.tournaments.get(&tid)) {
-                Some(t) => t.name.clone(),
-                None => m
-                    .club_event
-                    .clone()
-                    .unwrap_or_else(|| "Club Match".to_string()),
-            };
+            let event_name = event_name_of(&cache, m);
 
             let delta_usab = cache
                 .match_deltas
@@ -599,7 +653,7 @@ async fn build_player_detail(
         clubs: player.clubs.clone(),
         states: player.states.clone(),
         est_birth_year: player.est_birth_year,
-        age_group: player.derived_age_group(cache.reference_year).to_string(),
+        age_group: player.derived_age_group(reference_year).to_string(),
         country: player.country.clone(),
         is_international: player.is_international,
         ratings: PlayerRatingsBundle {
@@ -609,10 +663,30 @@ async fn build_player_detail(
             club_doubles: card(RatingSet::Club, Discipline::Doubles),
         },
         history: PlayerHistoryBundle {
-            usab_singles: hist(RatingSet::Usab, Discipline::Singles),
-            usab_doubles: hist(RatingSet::Usab, Discipline::Doubles),
-            club_singles: hist(RatingSet::Club, Discipline::Singles),
-            club_doubles: hist(RatingSet::Club, Discipline::Doubles),
+            usab_singles: collect_history_points(
+                &cache,
+                player_id,
+                RatingSet::Usab,
+                Discipline::Singles,
+            ),
+            usab_doubles: collect_history_points(
+                &cache,
+                player_id,
+                RatingSet::Usab,
+                Discipline::Doubles,
+            ),
+            club_singles: collect_history_points(
+                &cache,
+                player_id,
+                RatingSet::Club,
+                Discipline::Singles,
+            ),
+            club_doubles: collect_history_points(
+                &cache,
+                player_id,
+                RatingSet::Club,
+                Discipline::Doubles,
+            ),
         },
         matches: matches_dto,
     }))
@@ -660,41 +734,44 @@ pub async fn player_search_handler(
     let needle = q.q.unwrap_or_default().trim().to_ascii_lowercase();
 
     let cache = state.snapshot().await;
-    let mut matches: Vec<PlayerSearchItem> = cache
+    // Collect lightweight candidates first so we only allocate PlayerSearchItem for the top `limit`.
+    let mut candidates: Vec<(bool, f64, i64)> = cache
         .players
         .values()
-        .filter(|p| {
-            if needle.is_empty() {
-                return true;
-            }
-            p.name.to_ascii_lowercase().contains(&needle)
-                || p.usab_id
-                    .as_deref()
-                    .is_some_and(|id| id.to_ascii_lowercase().contains(&needle))
+        .filter_map(|p| {
+            let is_prefix = if needle.is_empty() {
+                false
+            } else {
+                let lower = p.name.to_ascii_lowercase();
+                let name_hit = lower.contains(&needle);
+                let usab_hit = !name_hit
+                    && p.usab_id
+                        .as_deref()
+                        .is_some_and(|id| id.to_ascii_lowercase().contains(&needle));
+                if !name_hit && !usab_hit {
+                    return None;
+                }
+                lower.starts_with(&needle)
+            };
+            let resolved = resolve_player_rating(&cache, p, rating_set, discipline);
+            Some((is_prefix, resolved.ordinal, p.player_id))
         })
-        .map(|p| {
-            let (ord, mu, sigma, mp, prov) =
-                match cache
-                    .player_ratings
-                    .get(&(p.player_id, rating_set, discipline))
-                {
-                    Some(r) => (r.ordinal, r.mu, r.sigma, r.matches_played, r.is_provisional),
-                    None => {
-                        let base = if p.is_international {
-                            Rating::international_prior(&cache.openskill_config)
-                        } else {
-                            Rating::default_newcomer(&cache.openskill_config)
-                        };
-                        (
-                            ordinal(base, &cache.openskill_config),
-                            base.mu,
-                            base.sigma,
-                            0,
-                            true,
-                        )
-                    }
-                };
-            PlayerSearchItem {
+        .collect();
+
+    // Sort prefix matches first, then highest ordinal, then deterministic player_id
+    candidates.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| b.1.total_cmp(&a.1))
+            .then_with(|| a.2.cmp(&b.2))
+    });
+    candidates.truncate(limit);
+
+    let matches: Vec<PlayerSearchItem> = candidates
+        .into_iter()
+        .filter_map(|(_, _, pid)| {
+            let p = cache.players.get(&pid)?;
+            let r = resolve_player_rating(&cache, p, rating_set, discipline);
+            Some(PlayerSearchItem {
                 player_id: p.player_id,
                 player_key: p.stable_key(),
                 player_url: p.url_path(),
@@ -704,25 +781,14 @@ pub async fn player_search_handler(
                 states: p.states.clone(),
                 country: p.country.clone(),
                 is_international: p.is_international,
-                ordinal: ord,
-                mu,
-                sigma,
-                matches_played: mp,
-                is_provisional: prov,
-            }
+                ordinal: r.ordinal,
+                mu: r.rating.mu,
+                sigma: r.rating.sigma,
+                matches_played: r.matches_played,
+                is_provisional: r.is_provisional,
+            })
         })
         .collect();
-
-    // Sort prefix matches first, then highest ordinal
-    matches.sort_by(|a, b| {
-        let a_prefix = !needle.is_empty() && a.name.to_ascii_lowercase().starts_with(&needle);
-        let b_prefix = !needle.is_empty() && b.name.to_ascii_lowercase().starts_with(&needle);
-        b_prefix
-            .cmp(&a_prefix)
-            .then_with(|| b.ordinal.total_cmp(&a.ordinal))
-            .then_with(|| a.player_id.cmp(&b.player_id))
-    });
-    matches.truncate(limit);
 
     Ok(Json(matches))
 }
@@ -876,6 +942,7 @@ pub async fn predict_handler(
     }
 
     let cache = state.snapshot().await;
+    let reference_year = Utc::now().year();
     let ladder_total = cache
         .ladders
         .get(&(req.set, req.discipline))
@@ -891,35 +958,8 @@ pub async fn predict_handler(
                     .players
                     .get(&pid)
                     .ok_or_else(|| ApiError::not_found(format!("player {pid} not found")))?;
-                let (r, ord, rank_overall, mp, wins, losses, prov) =
-                    match cache.player_ratings.get(&(pid, req.set, req.discipline)) {
-                        Some(pr) => (
-                            Rating::new(pr.mu, pr.sigma),
-                            pr.ordinal,
-                            Some(pr.rank_overall),
-                            pr.matches_played,
-                            pr.wins,
-                            pr.losses,
-                            pr.is_provisional,
-                        ),
-                        None => {
-                            let base = if player.is_international {
-                                Rating::international_prior(&cache.openskill_config)
-                            } else {
-                                Rating::default_newcomer(&cache.openskill_config)
-                            };
-                            (
-                                base,
-                                ordinal(base, &cache.openskill_config),
-                                None,
-                                0,
-                                0,
-                                0,
-                                true,
-                            )
-                        }
-                    };
-                ratings_vec.push(r);
+                let r = resolve_player_rating(&cache, player, req.set, req.discipline);
+                ratings_vec.push(r.rating);
                 breakdowns.push(PredictPlayerBreakdown {
                     player_id: player.player_id,
                     player_key: player.stable_key(),
@@ -928,19 +968,19 @@ pub async fn predict_handler(
                     usab_id: player.usab_id.clone(),
                     feathers_url: player.feathers_url(),
                     gender: player.gender.clone(),
-                    age_group: player.derived_age_group(cache.reference_year).to_string(),
+                    age_group: player.derived_age_group(reference_year).to_string(),
                     clubs: player.clubs.clone(),
                     states: player.states.clone(),
                     country: player.country.clone(),
-                    ordinal: ord,
-                    mu: r.mu,
-                    sigma: r.sigma,
-                    rank_overall,
+                    ordinal: r.ordinal,
+                    mu: r.rating.mu,
+                    sigma: r.rating.sigma,
+                    rank_overall: r.rank_overall,
                     ladder_total,
-                    matches_played: mp,
-                    wins,
-                    losses,
-                    is_provisional: prov,
+                    matches_played: r.matches_played,
+                    wins: r.wins,
+                    losses: r.losses,
+                    is_provisional: r.is_provisional,
                     is_international: player.is_international,
                 });
             }
@@ -986,39 +1026,6 @@ pub async fn predict_handler(
             dominant_loss_delta: ordinal(a_dom[1][i], cfg) - p.ordinal,
         })
         .collect();
-
-    let ref_summary = |pid: i64| -> PlayerRefSummary {
-        match cache.players.get(&pid) {
-            Some(p) => PlayerRefSummary {
-                player_id: p.player_id,
-                player_key: p.stable_key(),
-                player_url: p.url_path(),
-                name: p.name.clone(),
-                usab_id: p.usab_id.clone(),
-                country: p.country.clone(),
-                is_international: p.is_international,
-            },
-            None => PlayerRefSummary {
-                player_id: pid,
-                player_key: pid.to_string(),
-                player_url: format!("/players/{pid}"),
-                name: format!("Player #{pid}"),
-                usab_id: None,
-                country: None,
-                is_international: false,
-            },
-        }
-    };
-
-    let event_name_of = |m: &domain::MatchRecord| -> String {
-        match m.tournament_id.and_then(|tid| cache.tournaments.get(&tid)) {
-            Some(t) => t.name.clone(),
-            None => m
-                .club_event
-                .clone()
-                .unwrap_or_else(|| "Club Match".to_string()),
-        }
-    };
 
     let ladder_accepts_source = |src: MatchSource| -> bool {
         match req.set {
@@ -1105,7 +1112,7 @@ pub async fn predict_handler(
             played_date: m.played_date,
             source: m.source,
             discipline: m.discipline,
-            event_name: event_name_of(m),
+            event_name: event_name_of(&cache, m),
             category: m.category.clone(),
             age_group: m.age_group.clone(),
             round_name: m.round_name.clone(),
@@ -1113,8 +1120,14 @@ pub async fn predict_handler(
             raw_score: m.raw_score.clone(),
             winner_team,
             is_exact_matchup,
-            side_a_players: side_a_ids.into_iter().map(ref_summary).collect(),
-            side_b_players: side_b_ids.into_iter().map(ref_summary).collect(),
+            side_a_players: side_a_ids
+                .into_iter()
+                .map(|pid| player_ref_summary(&cache, pid))
+                .collect(),
+            side_b_players: side_b_ids
+                .into_iter()
+                .map(|pid| player_ref_summary(&cache, pid))
+                .collect(),
             team_a_delta,
             team_b_delta,
         });
@@ -1124,20 +1137,7 @@ pub async fn predict_handler(
     direct_matches.sort_by(|x, y| {
         let mx = &cache.matches_by_id[&x.match_id];
         let my = &cache.matches_by_id[&y.match_id];
-        (
-            my.played_date,
-            my.source.source_rank(),
-            my.tournament_id.unwrap_or(0),
-            my.round_order,
-            &my.match_fingerprint,
-        )
-            .cmp(&(
-                mx.played_date,
-                mx.source.source_rank(),
-                mx.tournament_id.unwrap_or(0),
-                mx.round_order,
-                &mx.match_fingerprint,
-            ))
+        RankingsCache::replay_order_key(my).cmp(&RankingsCache::replay_order_key(mx))
     });
 
     // Common opponents & dual-line rating history (1v1 Singles)
@@ -1149,26 +1149,8 @@ pub async fn predict_handler(
         let pid_a = req.team_a[0];
         let pid_b = req.team_b[0];
 
-        let collect_history = |pid: i64| -> Vec<HistoryPointDto> {
-            cache
-                .player_history
-                .get(&(pid, req.set, req.discipline))
-                .map(|pts| {
-                    pts.iter()
-                        .map(|p| HistoryPointDto {
-                            match_id: p.match_id,
-                            played_date: p.played_date,
-                            mu_after: p.mu_after,
-                            sigma_after: p.sigma_after,
-                            ordinal_after: p.ordinal_after,
-                            delta_ordinal: p.delta_ordinal,
-                        })
-                        .collect()
-                })
-                .unwrap_or_default()
-        };
-        team_a_history = collect_history(pid_a);
-        team_b_history = collect_history(pid_b);
+        team_a_history = collect_history_points(&cache, pid_a, req.set, req.discipline);
+        team_b_history = collect_history_points(&cache, pid_b, req.set, req.discipline);
 
         let collect_opponents =
             |pid: i64, exclude: i64| -> HashMap<i64, Vec<CommonOpponentMatchDto>> {
@@ -1208,7 +1190,7 @@ pub async fn predict_handler(
                         match_id: m.match_id,
                         played_date: m.played_date,
                         source: m.source,
-                        event_name: event_name_of(m),
+                        event_name: event_name_of(&cache, m),
                         round_name: m.round_name.clone(),
                         status: m.status,
                         won,
@@ -1229,25 +1211,7 @@ pub async fn predict_handler(
             let Some(opp) = cache.players.get(&opp_id) else {
                 continue;
             };
-            let (ord, mu, sigma, rank_overall, mp, prov) =
-                match cache.player_ratings.get(&(opp_id, req.set, req.discipline)) {
-                    Some(pr) => (
-                        pr.ordinal,
-                        pr.mu,
-                        pr.sigma,
-                        Some(pr.rank_overall),
-                        pr.matches_played,
-                        pr.is_provisional,
-                    ),
-                    None => {
-                        let base = if opp.is_international {
-                            Rating::international_prior(cfg)
-                        } else {
-                            Rating::default_newcomer(cfg)
-                        };
-                        (ordinal(base, cfg), base.mu, base.sigma, None, 0, true)
-                    }
-                };
+            let r = resolve_player_rating(&cache, opp, req.set, req.discipline);
             common_opponents.push(CommonOpponentDto {
                 opponent: CommonOpponentInfo {
                     player_id: opp.player_id,
@@ -1257,12 +1221,12 @@ pub async fn predict_handler(
                     usab_id: opp.usab_id.clone(),
                     country: opp.country.clone(),
                     is_international: opp.is_international,
-                    ordinal: ord,
-                    mu,
-                    sigma,
-                    rank_overall,
-                    matches_played: mp,
-                    is_provisional: prov,
+                    ordinal: r.ordinal,
+                    mu: r.rating.mu,
+                    sigma: r.rating.sigma,
+                    rank_overall: r.rank_overall,
+                    matches_played: r.matches_played,
+                    is_provisional: r.is_provisional,
                 },
                 a_matches,
                 b_matches,

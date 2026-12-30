@@ -16,10 +16,20 @@ rustc-ice-*.txt
 
 # Local env & secrets
 .env
-.env.local
+.env.*
+**/.env*
+!.env.example
+infra/*.bicepparam
+infra/*.parameters.json
 
 # Frontend build artifacts & deps
 frontend/node_modules
 frontend/dist
 frontend/.svelte-kit
 frontend/.vite
+
+# OS / IDE artifacts
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

@@ -7,7 +7,7 @@ use domain::{
 use ratings::apply_overrides;
 use std::collections::{BTreeSet, HashMap};
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct RankingsCache {
     pub players: HashMap<i64, Player>,
     pub key_to_player_id: HashMap<String, i64>,
@@ -32,7 +32,11 @@ impl RankingsCache {
         let now = Utc::now();
         let reference_year = now.year();
 
-        let effective_matches = apply_overrides(&snap.matches, &snap.overrides);
+        let effective_matches = if snap.overrides.is_empty() {
+            snap.matches
+        } else {
+            apply_overrides(&snap.matches, &snap.overrides)
+        };
 
         let mut players = HashMap::with_capacity(snap.players.len());
         let mut key_to_player_id = HashMap::with_capacity(snap.players.len() * 2);
@@ -80,27 +84,24 @@ impl RankingsCache {
         let mut matches_by_id = HashMap::with_capacity(effective_matches.len());
         let mut player_matches: HashMap<i64, Vec<i64>> = HashMap::new();
         for m in effective_matches {
+            let mut seen_pids = [0i64; 4];
+            let mut seen_len = 0usize;
             for pid in m.all_player_ids() {
-                player_matches.entry(pid).or_default().push(m.match_id);
+                if !seen_pids[..seen_len].contains(&pid) {
+                    seen_pids[seen_len] = pid;
+                    seen_len += 1;
+                    player_matches.entry(pid).or_default().push(m.match_id);
+                }
             }
             matches_by_id.insert(m.match_id, m);
         }
 
-        fn replay_key(m: &MatchRecord) -> (chrono::NaiveDate, u8, i64, i32, &str, &str, &str) {
-            (
-                m.played_date,
-                m.source.source_rank(),
-                m.tournament_id.unwrap_or(0),
-                m.round_order,
-                m.category.as_deref().unwrap_or(""),
-                m.age_group.as_deref().unwrap_or(""),
-                m.match_fingerprint.as_str(),
-            )
-        }
-
         // Sort each player's match history newest-first (exact reverse of deterministic replay order)
         for list in player_matches.values_mut() {
-            list.sort_by(|a, b| replay_key(&matches_by_id[b]).cmp(&replay_key(&matches_by_id[a])));
+            list.sort_by(|a, b| {
+                Self::replay_order_key(&matches_by_id[b])
+                    .cmp(&Self::replay_order_key(&matches_by_id[a]))
+            });
         }
 
         let mut ladders: HashMap<(RatingSet, Discipline), Vec<PlayerRating>> = HashMap::new();
@@ -137,7 +138,9 @@ impl RankingsCache {
                     matches_by_id.get(&a.match_id),
                     matches_by_id.get(&b.match_id),
                 ) {
-                    (Some(ma), Some(mb)) => replay_key(ma).cmp(&replay_key(mb)),
+                    (Some(ma), Some(mb)) => {
+                        Self::replay_order_key(ma).cmp(&Self::replay_order_key(mb))
+                    }
                     _ => a
                         .played_date
                         .cmp(&b.played_date)
@@ -173,6 +176,20 @@ impl RankingsCache {
         }
     }
 
+    pub fn replay_order_key(
+        m: &MatchRecord,
+    ) -> (chrono::NaiveDate, u8, i64, i32, &str, &str, &str) {
+        (
+            m.played_date,
+            m.source.source_rank(),
+            m.tournament_id.unwrap_or(0),
+            m.round_order,
+            m.category.as_deref().unwrap_or(""),
+            m.age_group.as_deref().unwrap_or(""),
+            m.match_fingerprint.as_str(),
+        )
+    }
+
     pub fn resolve_player_id(&self, key_or_id: &str) -> Option<i64> {
         let trimmed = key_or_id.trim();
         if let Some(&pid) = self.key_to_player_id.get(&trimmed.to_ascii_lowercase()) {
@@ -184,20 +201,5 @@ impl RankingsCache {
             }
         }
         None
-    }
-
-    pub fn empty(openskill_config: OpenSkillConfig) -> Self {
-        Self::from_snapshot(
-            DatabaseSnapshot {
-                players: vec![],
-                tournaments: vec![],
-                matches: vec![],
-                overrides: vec![],
-                ratings: vec![],
-                history: vec![],
-                sync_state: SyncState::default(),
-            },
-            openskill_config,
-        )
     }
 }

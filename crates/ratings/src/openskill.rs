@@ -233,8 +233,16 @@ pub fn rate_plackett_luce(
         team_mu.clone()
     };
 
-    // sumQ[q] = sum_{i: dense_ranks[i] >= dense_ranks[q]} exp(adjusted_mus[i] / c)
-    let exp_mu_c: Vec<f64> = adjusted_mus.iter().map(|&m| (m / c).exp()).collect();
+    // sumQ[q] = sum_{i: dense_ranks[i] >= dense_ranks[q]} exp((adjusted_mus[i] - max_mu) / c)
+    // Subtracting max_mu is mathematically identical in ratios exp_mu_c[i] / sum_q[q] and prevents f64 overflow on tiny beta.
+    let max_mu = adjusted_mus
+        .iter()
+        .copied()
+        .fold(f64::NEG_INFINITY, f64::max);
+    let exp_mu_c: Vec<f64> = adjusted_mus
+        .iter()
+        .map(|&m| ((m - max_mu) / c).exp())
+        .collect();
     let sum_q: Vec<f64> = (0..n)
         .map(|q| {
             (0..n)
@@ -271,6 +279,9 @@ pub fn rate_plackett_luce(
         let updated_team = ordered_teams[i]
             .iter()
             .map(|p| {
+                if i_sig_sq <= f64::EPSILON {
+                    return *p;
+                }
                 let sig_sq = p.sigma * p.sigma;
                 let mu_new = p.mu + (sig_sq / i_sig_sq) * i_omega;
                 let sigma_new = p.sigma
@@ -552,5 +563,41 @@ mod tests {
             1e-12,
             "unwind loser sigma",
         );
+    }
+
+    #[test]
+    fn extreme_beta_and_zero_sigma_stay_finite() {
+        let cfg = OpenSkillConfig {
+            beta: 0.001,
+            tau: 0.0,
+            ..Default::default()
+        };
+
+        let tiny_beta = rate_plackett_luce(
+            &[
+                vec![Rating::new(200.0, 2.0)],
+                vec![Rating::new(-100.0, 2.0)],
+            ],
+            &[1, 2],
+            None,
+            &cfg,
+        );
+        for team in &tiny_beta {
+            for r in team {
+                assert!(r.mu.is_finite(), "mu overflowed/NaN: {}", r.mu);
+                assert!(r.sigma.is_finite(), "sigma overflowed/NaN: {}", r.sigma);
+            }
+        }
+
+        let zero_sigma = rate_plackett_luce(
+            &[vec![Rating::new(25.0, 0.0)], vec![Rating::new(25.0, 5.0)]],
+            &[1, 2],
+            None,
+            &cfg,
+        );
+        assert_eq!(zero_sigma[0][0].mu, 25.0);
+        assert_eq!(zero_sigma[0][0].sigma, 0.0);
+        assert!(zero_sigma[1][0].mu.is_finite());
+        assert!(zero_sigma[1][0].sigma.is_finite());
     }
 }

@@ -226,7 +226,7 @@ dependencies = [
 
 [[package]]
 name = "badminton-openskill"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -239,7 +239,6 @@ dependencies = [
  "server",
  "sync",
  "tokio",
- "tracing",
  "tracing-subscriber",
 ]
 
@@ -505,7 +504,7 @@ checksum = "759826d540d3707afbe81a6bf65c19d99a57c83859d0b79679db04f0513c2a92"
 
 [[package]]
 name = "db"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -513,10 +512,8 @@ dependencies = [
  "hex",
  "mssql-tds",
  "ratings",
- "serde",
  "serde_json",
  "sha2",
- "thiserror",
  "tokio",
  "tracing",
 ]
@@ -594,7 +591,7 @@ dependencies = [
 
 [[package]]
 name = "domain"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "chrono",
  "csv",
@@ -1670,7 +1667,7 @@ dependencies = [
 
 [[package]]
 name = "ratings"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "chrono",
  "domain",
@@ -1937,7 +1934,7 @@ dependencies = [
 
 [[package]]
 name = "server"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -2086,7 +2083,7 @@ dependencies = [
 
 [[package]]
 name = "sync"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -2100,7 +2097,6 @@ dependencies = [
  "serde_json",
  "sha2",
  "tempfile",
- "thiserror",
  "tokio",
  "tracing",
  "wiremock",

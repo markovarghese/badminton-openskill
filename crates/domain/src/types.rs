@@ -274,8 +274,9 @@ impl Player {
             let country = self
                 .country
                 .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
                 .unwrap_or("intl")
-                .trim()
                 .to_ascii_lowercase();
             return format!("intl:{country}:{}", slugify_player_name(&self.name));
         }
@@ -301,8 +302,9 @@ impl Player {
             let country = self
                 .country
                 .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
                 .unwrap_or("intl")
-                .trim()
                 .to_ascii_lowercase();
             return format!(
                 "/players/intl/{country}/{}",

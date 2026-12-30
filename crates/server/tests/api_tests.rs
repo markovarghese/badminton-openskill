@@ -527,3 +527,96 @@ async fn predict_returns_h2h_common_opponents_stakes_and_history() {
     assert_eq!(pred["team_a_history"].as_array().unwrap().len(), 2);
     assert_eq!(pred["team_b_history"].as_array().unwrap().len(), 2);
 }
+
+#[tokio::test]
+async fn api_error_responses_and_self_match_cache_dedup() {
+    let app = build_router(sample_app_state(), Path::new("./nonexistent-dist"));
+
+    // 1. Unknown /api/* returns JSON 404 (not SPA index.html)
+    let (st, err) = get_json(&app, "/api/does-not-exist").await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+    assert!(err["error"].as_str().unwrap().contains("not found"));
+
+    // 2. Invalid query enum returns 400 JSON
+    let (st, err) = get_json(&app, "/api/rankings?set=bogus&discipline=singles").await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert!(err["error"].is_string());
+
+    // 3. Duplicate player in /api/predict returns 400 JSON
+    let dup_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/predict")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "set": "usab",
+                        "discipline": "singles",
+                        "team_a": [1],
+                        "team_b": [1]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(dup_resp.status(), StatusCode::BAD_REQUEST);
+
+    // 4. RankingsCache deduplicates player_matches when a corrupt self-match references the same player twice
+    let cfg = OpenSkillConfig::default();
+    let players = vec![Player {
+        player_id: 1,
+        usab_id: Some("999".into()),
+        club_player_key: None,
+        international_key: None,
+        name: "Solo Player".into(),
+        gender: Some("F".into()),
+        clubs: vec![],
+        states: vec![],
+        est_birth_year: Some(2015),
+        country: Some("USA".into()),
+        is_international: false,
+        is_inactive: false,
+        is_alumni: false,
+        last_synced_at: None,
+    }];
+    let self_match = MatchRecord {
+        match_id: 42,
+        source: MatchSource::Usab,
+        match_fingerprint: "self-fp".into(),
+        external_key: None,
+        tournament_id: None,
+        club_event: Some("Test".into()),
+        played_date: NaiveDate::from_ymd_opt(2026, 4, 1).unwrap(),
+        discipline: Discipline::Singles,
+        category: None,
+        age_group: None,
+        round_name: None,
+        round_order: 0,
+        team_a_p1: 1,
+        team_a_p2: None,
+        team_b_p1: 1,
+        team_b_p2: None,
+        winner_side: WinnerSide::A,
+        raw_score: Some("21-10".into()),
+        status: MatchStatus::Completed,
+        duration_minutes: None,
+        updated_at: Utc::now(),
+    };
+    let cache = RankingsCache::from_snapshot(
+        DatabaseSnapshot {
+            players,
+            tournaments: vec![],
+            matches: vec![self_match],
+            overrides: vec![],
+            ratings: vec![],
+            history: vec![],
+            sync_state: SyncState::default(),
+        },
+        cfg,
+    );
+    assert_eq!(cache.player_matches.get(&1).unwrap(), &vec![42]);
+}

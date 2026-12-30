@@ -46,10 +46,9 @@ pub fn normalize_round(round: &str) -> String {
 /// Assign a deterministic intra-tournament chronological order to a badminton round name.
 pub fn round_to_order(round: &str) -> i32 {
     let r = normalize_round(round);
+    let is_qual = r.contains("qual");
     let is_consolation = r.contains("consolation") || r.contains("cons") || r.contains("playoff");
-    let base = if r.contains("qual") {
-        10
-    } else if r.contains("round of 128") || r.contains("r128") {
+    let depth = if r.contains("round of 128") || r.contains("r128") {
         20
     } else if r.contains("round of 64") || r.contains("r64") {
         30
@@ -70,10 +69,13 @@ pub fn round_to_order(round: &str) -> i32 {
     } else {
         55
     };
-    if is_consolation {
-        base + 100
+    if is_qual {
+        // Qualification rounds always precede main draw while preserving sub-round order
+        depth / 10
+    } else if is_consolation {
+        depth + 100
     } else {
-        base
+        depth
     }
 }
 

@@ -18,7 +18,7 @@
 Run everything in Docker (SQL Server 2022 + web app on `http://localhost:8080`):
 
 ```bash
-docker compose up -d --build
+docker compose --profile app up -d --build
 ```
 
 Or run the Rust backend and Svelte SPA locally against the Docker MSSQL container:

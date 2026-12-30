@@ -570,7 +570,8 @@ pub async fn upsert_match(conn: &mut DbConn, input: &UpsertMatchInput) -> Result
 
     let existing = conn
         .query(
-            "SELECT match_id, winner_side, raw_score, status \
+            "SELECT match_id, club_event, played_date, discipline, round_name, \
+             team_a_p1, team_a_p2, team_b_p1, team_b_p2, winner_side, raw_score, status \
              FROM dbo.matches \
              WHERE source = @source AND match_fingerprint = @fp;",
             vec![
@@ -582,22 +583,51 @@ pub async fn upsert_match(conn: &mut DbConn, input: &UpsertMatchInput) -> Result
 
     if let Some(row) = existing.first() {
         let match_id = col_i64(row, 0)?;
-        let old_winner = col_str(row, 1)?;
-        let old_score = col_opt_str(row, 2)?;
-        let old_status = col_str(row, 3)?;
+        let old_club_event = col_opt_str(row, 1)?;
+        let old_date = col_date(row, 2)?;
+        let old_disc = col_str(row, 3)?;
+        let old_round = col_opt_str(row, 4)?;
+        let old_a1 = col_i64(row, 5)?;
+        let old_a2 = col_opt_i64(row, 6)?;
+        let old_b1 = col_i64(row, 7)?;
+        let old_b2 = col_opt_i64(row, 8)?;
+        let old_winner = col_str(row, 9)?;
+        let old_score = col_opt_str(row, 10)?;
+        let old_status = col_str(row, 11)?;
 
         let changed = old_winner != input.winner_side.as_str()
             || old_score != input.raw_score
-            || old_status != input.status.as_str();
+            || old_status != input.status.as_str()
+            || (input.source == MatchSource::Club
+                && (old_club_event != input.club_event
+                    || old_date != input.played_date
+                    || old_disc != input.discipline.as_str()
+                    || old_round != input.round_name
+                    || old_a1 != input.team_a_p1
+                    || old_a2 != input.team_a_p2
+                    || old_b1 != input.team_b_p1
+                    || old_b2 != input.team_b_p2));
 
         if changed {
             let old_payload = json!({
+                "club_event": old_club_event,
+                "played_date": old_date.to_string(),
+                "discipline": old_disc,
+                "round_name": old_round,
+                "team_a": [old_a1, old_a2],
+                "team_b": [old_b1, old_b2],
                 "winner_side": old_winner,
                 "raw_score": old_score,
                 "status": old_status,
             })
             .to_string();
             let new_payload = json!({
+                "club_event": input.club_event,
+                "played_date": date_str,
+                "discipline": input.discipline.as_str(),
+                "round_name": input.round_name,
+                "team_a": [input.team_a_p1, input.team_a_p2],
+                "team_b": [input.team_b_p1, input.team_b_p2],
                 "winner_side": input.winner_side.as_str(),
                 "raw_score": input.raw_score,
                 "status": input.status.as_str(),
@@ -606,6 +636,11 @@ pub async fn upsert_match(conn: &mut DbConn, input: &UpsertMatchInput) -> Result
 
             conn.exec(
                 "UPDATE dbo.matches SET \
+                 club_event = COALESCE(@club_ev, club_event), \
+                 played_date = CAST(@pdate AS DATE), \
+                 discipline = @disc, \
+                 round_name = COALESCE(@rname, round_name), \
+                 team_a_p1 = @a1, team_a_p2 = @a2, team_b_p1 = @b1, team_b_p2 = @b2, \
                  winner_side = @winner, raw_score = @score, status = @status, \
                  duration_minutes = COALESCE(@dur, duration_minutes), \
                  updated_at = SYSUTCDATETIME() \
@@ -613,6 +648,14 @@ pub async fn upsert_match(conn: &mut DbConn, input: &UpsertMatchInput) -> Result
                  INSERT INTO dbo.match_audit_log (match_id, change_type, old_payload_json, new_payload_json) \
                  VALUES (@mid, N'score_or_status_changed', @old_json, @new_json);",
                 vec![
+                    p_opt_str("@club_ev", input.club_event.as_deref()),
+                    p_str("@pdate", &date_str),
+                    p_str("@disc", input.discipline.as_str()),
+                    p_opt_str("@rname", input.round_name.as_deref()),
+                    p_i64("@a1", input.team_a_p1),
+                    p_opt_i64("@a2", input.team_a_p2),
+                    p_i64("@b1", input.team_b_p1),
+                    p_opt_i64("@b2", input.team_b_p2),
                     p_str("@winner", input.winner_side.as_str()),
                     p_opt_str("@score", input.raw_score.as_deref()),
                     p_str("@status", input.status.as_str()),
@@ -669,11 +712,38 @@ pub async fn nullify_match(conn: &mut DbConn, match_id: i64, reason: &str) -> Re
     conn.exec(
         "UPDATE dbo.matches SET status = N'nullified', updated_at = SYSUTCDATETIME() \
          WHERE match_id = @mid AND status <> N'nullified'; \
+         IF @@ROWCOUNT > 0 \
          INSERT INTO dbo.match_audit_log (match_id, change_type, old_payload_json, new_payload_json) \
          VALUES (@mid, N'nullified_upstream', NULL, @new_json);",
         vec![p_i64("@mid", match_id), p_str("@new_json", payload)],
     )
     .await
+}
+
+/// Soft-nullify `source = 'club'` matches whose `external_key` is no longer present in `data/club_matches.csv`.
+pub async fn nullify_removed_club_matches(
+    conn: &mut DbConn,
+    active_keys: &std::collections::HashSet<String>,
+) -> Result<usize> {
+    let rows = conn
+        .query(
+            "SELECT match_id, external_key FROM dbo.matches \
+             WHERE source = N'club' AND status <> N'nullified';",
+            vec![],
+        )
+        .await?;
+
+    let mut nullified = 0usize;
+    for r in rows {
+        let mid = col_i64(&r, 0)?;
+        let ext = col_opt_str(&r, 1)?;
+        let still_present = ext.as_deref().is_some_and(|k| active_keys.contains(k));
+        if !still_present {
+            nullify_match(conn, mid, "removed from data/club_matches.csv").await?;
+            nullified += 1;
+        }
+    }
+    Ok(nullified)
 }
 
 pub async fn load_audit_log_count(conn: &mut DbConn) -> Result<i64> {
@@ -755,7 +825,7 @@ pub async fn replace_ratings_and_history(
     conn.begin_tx().await?;
     let res: Result<()> = async {
         conn.exec(
-            "DELETE FROM dbo.rating_history; DELETE FROM dbo.player_ratings;",
+            "TRUNCATE TABLE dbo.rating_history; TRUNCATE TABLE dbo.player_ratings;",
             vec![],
         )
         .await?;
@@ -768,6 +838,16 @@ pub async fn replace_ratings_and_history(
                   losses, last_match_date, last_delta_ordinal, is_provisional, rank_overall) VALUES ",
             );
             for (idx, r) in chunk.iter().enumerate() {
+                if !r.mu.is_finite()
+                    || !r.sigma.is_finite()
+                    || !r.ordinal.is_finite()
+                    || !r.last_delta_ordinal.is_finite()
+                {
+                    return Err(anyhow!(
+                        "non-finite rating float for player_id={}",
+                        r.player_id
+                    ));
+                }
                 if idx > 0 {
                     sql.push(',');
                 }
@@ -806,6 +886,17 @@ pub async fn replace_ratings_and_history(
                   mu_after, sigma_after, ordinal_after, delta_ordinal) VALUES ",
             );
             for (idx, h) in chunk.iter().enumerate() {
+                if !h.mu_after.is_finite()
+                    || !h.sigma_after.is_finite()
+                    || !h.ordinal_after.is_finite()
+                    || !h.delta_ordinal.is_finite()
+                {
+                    return Err(anyhow!(
+                        "non-finite history float for player_id={} match_id={}",
+                        h.player_id,
+                        h.match_id
+                    ));
+                }
                 if idx > 0 {
                     sql.push(',');
                 }
@@ -874,31 +965,27 @@ pub async fn load_all_ratings(conn: &mut DbConn) -> Result<Vec<PlayerRating>> {
 }
 
 pub async fn load_all_rating_history(conn: &mut DbConn) -> Result<Vec<RatingHistoryPoint>> {
-    let rows = conn
-        .query(
-            "SELECT rating_set, discipline, player_id, match_id, played_date, \
-             mu_after, sigma_after, ordinal_after, delta_ordinal \
-             FROM dbo.rating_history \
-             ORDER BY played_date ASC, match_id ASC;",
-            vec![],
-        )
-        .await?;
-
-    let mut out = Vec::with_capacity(rows.len());
-    for r in rows {
-        out.push(RatingHistoryPoint {
-            rating_set: RatingSet::from_str(&col_str(&r, 0)?).map_err(|e| anyhow!(e))?,
-            discipline: Discipline::from_str(&col_str(&r, 1)?).map_err(|e| anyhow!(e))?,
-            player_id: col_i64(&r, 2)?,
-            match_id: col_i64(&r, 3)?,
-            played_date: col_date(&r, 4)?,
-            mu_after: col_f64(&r, 5)?,
-            sigma_after: col_f64(&r, 6)?,
-            ordinal_after: col_f64(&r, 7)?,
-            delta_ordinal: col_f64(&r, 8)?,
-        });
-    }
-    Ok(out)
+    conn.query_map(
+        "SELECT rating_set, discipline, player_id, match_id, played_date, \
+         mu_after, sigma_after, ordinal_after, delta_ordinal \
+         FROM dbo.rating_history \
+         ORDER BY played_date ASC, match_id ASC;",
+        vec![],
+        |r| {
+            Ok(RatingHistoryPoint {
+                rating_set: RatingSet::from_str(&col_str(&r, 0)?).map_err(|e| anyhow!(e))?,
+                discipline: Discipline::from_str(&col_str(&r, 1)?).map_err(|e| anyhow!(e))?,
+                player_id: col_i64(&r, 2)?,
+                match_id: col_i64(&r, 3)?,
+                played_date: col_date(&r, 4)?,
+                mu_after: col_f64(&r, 5)?,
+                sigma_after: col_f64(&r, 6)?,
+                ordinal_after: col_f64(&r, 7)?,
+                delta_ordinal: col_f64(&r, 8)?,
+            })
+        },
+    )
+    .await
 }
 
 pub async fn load_sync_state(conn: &mut DbConn) -> Result<SyncState> {
@@ -954,6 +1041,26 @@ pub async fn update_sync_state(conn: &mut DbConn, state: &SyncState) -> Result<(
         ],
     )
     .await
+}
+
+/// Minimal DB inputs required for deterministic OpenSkill replay & walk-forward evaluation,
+/// avoiding downloading hundreds of thousands of `rating_history` rows just to discard them.
+#[derive(Debug, Clone)]
+pub struct ReplayInputs {
+    pub players: Vec<Player>,
+    pub matches: Vec<MatchRecord>,
+    pub overrides: Vec<MatchOverride>,
+}
+
+pub async fn load_replay_inputs(conn: &mut DbConn) -> Result<ReplayInputs> {
+    let players = load_all_players(conn).await?;
+    let matches = load_all_matches(conn).await?;
+    let overrides = load_all_overrides(conn).await?;
+    Ok(ReplayInputs {
+        players,
+        matches,
+        overrides,
+    })
 }
 
 /// Load a complete database snapshot for hydrating the in-memory `RankingsCache`

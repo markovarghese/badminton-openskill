@@ -1,9 +1,9 @@
 use crate::score::{normalize_club_score_for_winner, parse_score};
 use crate::types::{Discipline, MatchSource, MatchStatus, OverrideAction, WinnerSide};
-use chrono::NaiveDate;
+use chrono::{Datelike, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 use std::str::FromStr;
@@ -183,6 +183,8 @@ pub fn load_and_validate_csv_dir(dir: &Path) -> Result<CsvBundle, Vec<CsvValidat
     let mut club_players = Vec::new();
     let mut seen_club_keys = HashSet::new();
     let mut seen_usab_ids = HashSet::new();
+    let mut club_key_to_usab: HashMap<String, String> = HashMap::new();
+    let max_birth_year = Utc::now().year();
     let mut rdr = csv::ReaderBuilder::new()
         .trim(csv::Trim::All)
         .from_reader(players_bytes.as_slice());
@@ -243,7 +245,7 @@ pub fn load_and_validate_csv_dir(dir: &Path) -> Result<CsvBundle, Vec<CsvValidat
             None
         } else {
             match raw.est_birth_year.parse::<i32>() {
-                Ok(y) if (1920..=2026).contains(&y) => Some(y),
+                Ok(y) if (1920..=max_birth_year).contains(&y) => Some(y),
                 _ => {
                     errors.push(CsvValidationError::new(
                         "club_players.csv",
@@ -265,6 +267,7 @@ pub fn load_and_validate_csv_dir(dir: &Path) -> Result<CsvBundle, Vec<CsvValidat
                     format!("duplicate usab_id '{}' in club_players.csv", raw.usab_id),
                 ));
             }
+            club_key_to_usab.insert(raw.club_player_key.clone(), raw.usab_id.clone());
             Some(raw.usab_id)
         };
 
@@ -399,7 +402,7 @@ pub fn load_and_validate_csv_dir(dir: &Path) -> Result<CsvBundle, Vec<CsvValidat
             }
         };
 
-        // Ensure no duplicate player appears twice in the same match
+        // Ensure no duplicate player appears twice in the same match (including linked club:<key> + usab:<id>)
         let mut match_players = HashSet::new();
         for pref in [
             Some(&team_a_p1),
@@ -410,7 +413,14 @@ pub fn load_and_validate_csv_dir(dir: &Path) -> Result<CsvBundle, Vec<CsvValidat
         .into_iter()
         .flatten()
         {
-            if !match_players.insert(pref.clone()) {
+            let canonical_ref = match pref {
+                PlayerRef::Club(k) => club_key_to_usab
+                    .get(k)
+                    .map(|uid| PlayerRef::Usab(uid.clone()))
+                    .unwrap_or_else(|| pref.clone()),
+                PlayerRef::Usab(_) => pref.clone(),
+            };
+            if !match_players.insert(canonical_ref) {
                 errors.push(CsvValidationError::new(
                     "club_matches.csv",
                     line,
@@ -444,12 +454,31 @@ pub fn load_and_validate_csv_dir(dir: &Path) -> Result<CsvBundle, Vec<CsvValidat
         };
 
         if !raw.scores.is_empty() {
-            if let Err(e) = parse_score(&raw.scores) {
-                errors.push(CsvValidationError::new(
-                    "club_matches.csv",
-                    line,
-                    format!("malformed scores '{}': {e}", raw.scores),
-                ));
+            match parse_score(&raw.scores) {
+                Err(e) => {
+                    errors.push(CsvValidationError::new(
+                        "club_matches.csv",
+                        line,
+                        format!("malformed scores '{}': {e}", raw.scores),
+                    ));
+                }
+                Ok(parsed) => {
+                    let inferred = parsed.inferred_status();
+                    if (status == MatchStatus::Completed
+                        && matches!(inferred, MatchStatus::Walkover | MatchStatus::Retired))
+                        || (status == MatchStatus::Walkover
+                            && matches!(inferred, MatchStatus::Completed | MatchStatus::Retired))
+                    {
+                        errors.push(CsvValidationError::new(
+                            "club_matches.csv",
+                            line,
+                            format!(
+                                "status '{}' conflicts with scores '{}' (parsed as '{}')",
+                                status, raw.scores, inferred
+                            ),
+                        ));
+                    }
+                }
             }
         }
 
@@ -670,5 +699,43 @@ mod tests {
         assert!(errs.iter().any(|e| e.file == "match_overrides.csv"
             && e.line == 2
             && e.message.contains("unknown club match_key")));
+    }
+
+    #[test]
+    fn rejects_cross_linked_self_match_and_walkover_status_mismatch() {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::write(
+            tmp.path().join("club_players.csv"),
+            "club_player_key,name,gender,club,state,est_birth_year,usab_id\n\
+             p1,Alice,F,Club,TX,2012,555001\n\
+             p2,Bob,M,Club,TX,2012,\n",
+        )
+        .unwrap();
+        fs::write(
+            tmp.path().join("club_matches.csv"),
+            "match_key,played_date,club_event,discipline,team_a_p1,team_a_p2,team_b_p1,team_b_p2,winner,scores,status,notes\n\
+             m_self,2026-10-01,Ladder,singles,club:p1,,usab:555001,,A,21-10,completed,\n\
+             m_wo,2026-10-02,Ladder,singles,club:p1,,club:p2,,A,Walkover,completed,\n",
+        )
+        .unwrap();
+        fs::write(
+            tmp.path().join("match_overrides.csv"),
+            "target_source,target_key,action,new_winner,new_scores,reason\n",
+        )
+        .unwrap();
+
+        let errs = load_and_validate_csv_dir(tmp.path()).unwrap_err();
+        assert!(
+            errs.iter().any(|e| e.file == "club_matches.csv"
+                && e.line == 2
+                && e.message.contains("duplicate player")),
+            "expected linked self-match error, got: {errs:?}"
+        );
+        assert!(
+            errs.iter().any(|e| e.file == "club_matches.csv"
+                && e.line == 3
+                && e.message.contains("walkover")),
+            "expected walkover status mismatch error, got: {errs:?}"
+        );
     }
 }

@@ -46,13 +46,14 @@ impl DbConfig {
             password,
             encrypt,
             trust_server_certificate: trust,
-            wake_retry_budget: Duration::from_secs(90),
+            wake_retry_budget: Duration::from_secs(120),
         })
     }
 
     /// Parse semicolon-delimited connection strings supporting both our concise format
     /// (`tcp:host,port;database=...;user=...;password=...;encrypt=on;trust_server_certificate=true`)
     /// and standard ADO.NET / Azure SQL syntax (`Server=tcp:...,1433;Initial Catalog=...;User ID=...;Password=...;Encrypt=True;TrustServerCertificate=False;`).
+    /// Quoted values (`"..."`, `'...'`, or `{...}`) preserve embedded semicolons.
     pub fn parse_connection_string(raw: &str) -> Result<Self> {
         let mut data_source: Option<String> = None;
         let mut database: Option<String> = None;
@@ -61,29 +62,29 @@ impl DbConfig {
         let mut encrypt = EncryptionSetting::On;
         let mut trust_server_certificate = false;
 
-        for part in raw.split(';') {
+        for part in split_connection_string_parts(raw) {
             let trimmed = part.trim();
             if trimmed.is_empty() {
                 continue;
             }
             if let Some((k, v)) = trimmed.split_once('=') {
                 let key = k.trim().to_ascii_lowercase();
-                let val = v.trim();
+                let val = unquote_conn_val(v.trim());
                 match key.as_str() {
                     "server" | "data source" | "addr" | "address" => {
-                        data_source = Some(normalize_data_source(val));
+                        data_source = Some(normalize_data_source(&val));
                     }
                     "database" | "initial catalog" => {
-                        database = Some(val.to_string());
+                        database = Some(val);
                     }
                     "user" | "user id" | "uid" => {
-                        user = Some(val.to_string());
+                        user = Some(val);
                     }
                     "password" | "pwd" => {
-                        password = Some(val.to_string());
+                        password = Some(val);
                     }
                     "encrypt" => {
-                        encrypt = parse_encrypt(val)?;
+                        encrypt = parse_encrypt(&val)?;
                     }
                     "trust_server_certificate" | "trustservercertificate" => {
                         trust_server_certificate =
@@ -104,7 +105,7 @@ impl DbConfig {
             password: password.ok_or_else(|| anyhow!("missing password in connection string"))?,
             encrypt,
             trust_server_certificate,
-            wake_retry_budget: Duration::from_secs(90),
+            wake_retry_budget: Duration::from_secs(120),
         })
     }
 
@@ -165,15 +166,26 @@ impl DbConfig {
     }
 
     /// Ensure the target database exists when running against local SQL Server (`sa`).
-    /// On Azure SQL Database, the database is pre-created by Bicep, so connecting directly
-    /// to the target database works and `master` creation is skipped if unauthorized.
+    /// On Azure SQL Database, the database is pre-created by Bicep, so transient serverless
+    /// cold-resume errors (e.g. `40613`) retry directly against the target database instead of
+    /// falling back to `master`.
     pub async fn ensure_database_exists(&self) -> Result<()> {
         if self.database.eq_ignore_ascii_case("master") {
             return Ok(());
         }
-        // First try connecting directly; if the DB already exists we're done without touching master.
-        if self.connect_once().await.is_ok() {
-            return Ok(());
+        match self.connect_once().await {
+            Ok(_) => return Ok(()),
+            Err(err) => {
+                let msg = format!("{err:?}");
+                if is_transient_wake_error(&msg) {
+                    // Serverless DB is resuming or transiently unreachable: retry directly against target DB.
+                    let _ = self.connect().await?;
+                    return Ok(());
+                }
+                if !is_missing_database_error(&msg) {
+                    return Err(err);
+                }
+            }
         }
         let master_cfg = self.with_database("master");
         let mut client = master_cfg.connect().await?;
@@ -215,15 +227,86 @@ fn parse_encrypt(val: &str) -> Result<EncryptionSetting> {
     }
 }
 
+fn split_connection_string_parts(raw: &str) -> Vec<String> {
+    let mut parts = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    let mut brace_depth = 0usize;
+
+    for ch in raw.chars() {
+        match quote {
+            Some(q) => {
+                cur.push(ch);
+                if ch == q {
+                    quote = None;
+                }
+            }
+            None if brace_depth > 0 => {
+                cur.push(ch);
+                if ch == '}' {
+                    brace_depth -= 1;
+                }
+            }
+            None => match ch {
+                ';' => {
+                    parts.push(std::mem::take(&mut cur));
+                }
+                '"' | '\'' => {
+                    quote = Some(ch);
+                    cur.push(ch);
+                }
+                '{' => {
+                    brace_depth += 1;
+                    cur.push(ch);
+                }
+                _ => cur.push(ch),
+            },
+        }
+    }
+    if !cur.is_empty() {
+        parts.push(cur);
+    }
+    parts
+}
+
+fn unquote_conn_val(val: &str) -> String {
+    if val.len() >= 2 {
+        if (val.starts_with('"') && val.ends_with('"'))
+            || (val.starts_with('\'') && val.ends_with('\''))
+        {
+            return val[1..val.len() - 1].to_string();
+        }
+        if val.starts_with('{') && val.ends_with('}') {
+            return val[1..val.len() - 1].replace("}}", "}");
+        }
+    }
+    val.to_string()
+}
+
+fn is_missing_database_error(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("4060") || lower.contains("cannot open database")
+}
+
 fn is_transient_wake_error(msg: &str) -> bool {
     let lower = msg.to_ascii_lowercase();
     lower.contains("40613")
+        || lower.contains("40627")
+        || lower.contains("40540")
+        || lower.contains("40615")
+        || lower.contains("49918")
+        || lower.contains("49919")
+        || lower.contains("49920")
         || lower.contains("not currently available")
         || lower.contains("resuming")
+        || lower.contains("operation in progress")
         || lower.contains("timed out")
         || lower.contains("timeout")
         || lower.contains("connection refused")
         || lower.contains("connection reset")
+        || lower.contains("connection closed")
+        || lower.contains("broken pipe")
+        || lower.contains("unexpected eof")
         || lower.contains("40197")
         || lower.contains("40501")
         || lower.contains("10928")
@@ -260,7 +343,26 @@ mod tests {
         assert!(is_transient_wake_error(
             "SQL error 40613: Database is not currently available"
         ));
+        assert!(is_transient_wake_error(
+            "SQL error 40627: Operation in progress"
+        ));
         assert!(is_transient_wake_error("TCP login timed out"));
+        assert!(is_transient_wake_error(
+            "unexpected eof during TLS handshake"
+        ));
         assert!(!is_transient_wake_error("Login failed for user 'sa'"));
+        assert!(is_missing_database_error(
+            "SQL error 4060: Cannot open database \"badminton_openskill\" requested by the login"
+        ));
+    }
+
+    #[test]
+    fn preserves_semicolons_in_quoted_passwords() {
+        let c = DbConfig::parse_connection_string(
+            "Server=tcp:db.example.com,1433;Initial Catalog=app;User ID=admin;Password=\"Ab;cd;12!\";Encrypt=Strict;",
+        )
+        .unwrap();
+        assert_eq!(c.password, "Ab;cd;12!");
+        assert_eq!(c.encrypt, EncryptionSetting::Strict);
     }
 }

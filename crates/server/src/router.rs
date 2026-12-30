@@ -4,9 +4,11 @@ use crate::api::{
     rankings_handler, AppState,
 };
 use crate::cache::RankingsCache;
-use anyhow::Result;
+use anyhow::{Context, Result};
+use axum::extract::DefaultBodyLimit;
+use axum::http::{header, HeaderValue, Method, StatusCode};
 use axum::routing::{get, post};
-use axum::Router;
+use axum::{Json, Router};
 use db::{load_snapshot, run_migrations, DbConfig, DbConn};
 use domain::OpenSkillConfig;
 use std::net::SocketAddr;
@@ -16,8 +18,9 @@ use std::time::Duration;
 use sync::{reconcile_csv_dir, run_feathers_sync, FeathersClient, SyncOptions};
 use tokio::sync::RwLock;
 use tower_http::compression::CompressionLayer;
-use tower_http::cors::CorsLayer;
+use tower_http::cors::{Any, CorsLayer};
 use tower_http::services::{ServeDir, ServeFile};
+use tower_http::set_header::SetResponseHeaderLayer;
 use tower_http::trace::TraceLayer;
 use tracing::{error, info, warn};
 
@@ -59,9 +62,13 @@ impl ServerConfig {
             feathers_base_url: std::env::var("FEATHERS_BASE_URL")
                 .unwrap_or_else(|_| "https://www.16feathers.org".to_string()),
             app_version: option_env!("APP_VERSION")
+                .filter(|v| !v.trim().is_empty())
                 .unwrap_or(env!("CARGO_PKG_VERSION"))
                 .to_string(),
-            git_sha: option_env!("GIT_SHA").unwrap_or("dev").to_string(),
+            git_sha: option_env!("GIT_SHA")
+                .filter(|v| !v.trim().is_empty())
+                .unwrap_or("dev")
+                .to_string(),
         }
     }
 }
@@ -85,13 +92,39 @@ pub fn build_router(state: AppState, frontend_dist_dir: &Path) -> Router {
             get(player_detail_by_intl_handler),
         )
         .route("/players/{id}", get(player_detail_handler))
-        .route("/predict", post(predict_handler));
+        .route(
+            "/predict",
+            post(predict_handler).layer(DefaultBodyLimit::max(16 * 1024)),
+        )
+        .fallback(|| async {
+            (
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({ "error": "API endpoint not found" })),
+            )
+        });
+
+    let cors = CorsLayer::new()
+        .allow_origin(Any)
+        .allow_methods([Method::GET, Method::POST, Method::OPTIONS])
+        .allow_headers([header::CONTENT_TYPE, header::ACCEPT]);
 
     let mut router = Router::new()
         .nest("/api", api)
         .with_state(state)
         .layer(CompressionLayer::new())
-        .layer(CorsLayer::permissive())
+        .layer(cors)
+        .layer(SetResponseHeaderLayer::if_not_present(
+            header::X_CONTENT_TYPE_OPTIONS,
+            HeaderValue::from_static("nosniff"),
+        ))
+        .layer(SetResponseHeaderLayer::if_not_present(
+            header::X_FRAME_OPTIONS,
+            HeaderValue::from_static("DENY"),
+        ))
+        .layer(SetResponseHeaderLayer::if_not_present(
+            header::REFERRER_POLICY,
+            HeaderValue::from_static("strict-origin-when-cross-origin"),
+        ))
         .layer(TraceLayer::new_for_http());
 
     let index_html = frontend_dist_dir.join("index.html");
@@ -117,6 +150,10 @@ pub fn build_router(state: AppState, frontend_dist_dir: &Path) -> Router {
 ///    waking the DB).
 /// 3. Serve HTTP exclusively from `Arc<RankingsCache>` with zero DB queries on web traffic.
 pub async fn run_server(db_cfg: DbConfig, server_cfg: ServerConfig) -> Result<()> {
+    // Validate bind address up front before waking Azure SQL.
+    let addr: SocketAddr = format!("{}:{}", server_cfg.host, server_cfg.port)
+        .parse()
+        .context("invalid HOST/PORT bind address")?;
     let openskill_cfg = OpenSkillConfig::default();
 
     // Short-lived startup DB hydration scope
@@ -140,8 +177,12 @@ pub async fn run_server(db_cfg: DbConfig, server_cfg: ServerConfig) -> Result<()
             }
         }
         let snap = load_snapshot(&mut conn).await?;
-        // conn dropped here -> zero idle DB connections held!
-        Arc::new(RankingsCache::from_snapshot(snap, openskill_cfg.clone()))
+        // Drop DB connection immediately before building in-memory cache so Azure SQL can auto-pause.
+        drop(conn);
+        let cfg_clone = openskill_cfg.clone();
+        tokio::task::spawn_blocking(move || Arc::new(RankingsCache::from_snapshot(snap, cfg_clone)))
+            .await
+            .context("RankingsCache hydration task panicked")?
     };
 
     info!(
@@ -161,12 +202,41 @@ pub async fn run_server(db_cfg: DbConfig, server_cfg: ServerConfig) -> Result<()
     }
 
     let app = build_router(state, &server_cfg.frontend_dist_dir);
-    let addr: SocketAddr = format!("{}:{}", server_cfg.host, server_cfg.port).parse()?;
     info!(%addr, version = %server_cfg.app_version, "listening for HTTP traffic");
 
     let listener = tokio::net::TcpListener::bind(addr).await?;
-    axum::serve(listener, app).await?;
+    axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown_signal())
+        .await?;
+    info!("HTTP server shut down cleanly");
     Ok(())
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+
+    #[cfg(unix)]
+    let terminate = async {
+        if let Ok(mut sig) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            sig.recv().await;
+        }
+    };
+
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        () = ctrl_c => {
+            info!("received SIGINT; starting graceful shutdown");
+        }
+        () = terminate => {
+            info!("received SIGTERM; starting graceful shutdown");
+        }
+    }
 }
 
 fn spawn_daily_sync_task(
@@ -193,29 +263,45 @@ fn spawn_daily_sync_task(
             ticker.tick().await;
             let known_mtime = state.snapshot().await.sync_state.feathers_db_mtime.clone();
             let opts = SyncOptions {
-                known_db_mtime: known_mtime,
+                known_db_mtime: known_mtime.clone(),
                 ..Default::default()
             };
             match run_feathers_sync(&db_cfg, &client, &opts, &openskill_cfg).await {
-                Ok(rep) if rep.skipped_unchanged => {
+                Ok(rep)
+                    if rep.skipped_unchanged
+                        && known_mtime.as_deref() == Some(rep.db_mtime.as_str()) =>
+                {
                     info!(db_mtime = %rep.db_mtime, "daily sync check: unchanged");
                 }
                 Ok(rep) => {
-                    info!(
-                        players_synced = rep.players_synced,
-                        matches_upserted = rep.matches_upserted,
-                        "daily sync updated DB; reloading RankingsCache"
-                    );
+                    if rep.skipped_unchanged {
+                        info!(
+                            db_mtime = %rep.db_mtime,
+                            "DB already synced externally to newer db-mtime; reloading RankingsCache"
+                        );
+                    } else {
+                        info!(
+                            players_synced = rep.players_synced,
+                            matches_upserted = rep.matches_upserted,
+                            "daily sync updated DB; reloading RankingsCache"
+                        );
+                    }
                     match DbConn::connect(&db_cfg).await {
                         Ok(mut conn) => match load_snapshot(&mut conn).await {
                             Ok(snap) => {
-                                state
-                                    .swap_cache(Arc::new(RankingsCache::from_snapshot(
-                                        snap,
-                                        openskill_cfg.clone(),
-                                    )))
-                                    .await;
-                                info!("atomically swapped RankingsCache after daily sync");
+                                drop(conn);
+                                let cfg_clone = openskill_cfg.clone();
+                                match tokio::task::spawn_blocking(move || {
+                                    Arc::new(RankingsCache::from_snapshot(snap, cfg_clone))
+                                })
+                                .await
+                                {
+                                    Ok(new_cache) => {
+                                        state.swap_cache(new_cache).await;
+                                        info!("atomically swapped RankingsCache after daily sync");
+                                    }
+                                    Err(e) => error!(error = %e, "cache hydration task panicked"),
+                                }
                             }
                             Err(e) => error!(error = %e, "failed reloading snapshot after sync"),
                         },

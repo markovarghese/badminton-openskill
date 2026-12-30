@@ -6,11 +6,11 @@ param location string = resourceGroup().location
 @description('Base name prefix for Azure resources')
 param appName string = 'badminton-openskill'
 
-@description('Container image to deploy from GHCR')
-param containerImage string = 'ghcr.io/markovarghese/badminton-openskill:0.1.0'
+@description('Container image to deploy from GHCR (required so re-running Bicep never downgrades production)')
+param containerImage string
 
 @description('Globally unique Azure SQL Server name (lowercase alphanumeric and hyphens)')
-param sqlServerName string = 'sql-badminton-openskill'
+param sqlServerName string = 'sql-badminton-openskill-mv'
 
 @description('Azure SQL Database name')
 param sqlDatabaseName string = 'badminton_openskill'
@@ -31,7 +31,6 @@ param enableHealthProbes bool = true
 
 var logAnalyticsName = 'law-${appName}'
 var containerEnvName = 'cae-${appName}'
-var connectionString = 'Server=tcp:${sqlServer.properties.fullyQualifiedDomainName},1433;Initial Catalog=${sqlDatabaseName};User ID=${sqlAdminLogin};Password=${sqlAdminPassword};Encrypt=True;TrustServerCertificate=False;'
 
 resource logAnalytics 'Microsoft.OperationalInsights/workspaces@2023-09-01' = {
   name: logAnalyticsName
@@ -114,8 +113,8 @@ resource containerApp 'Microsoft.App/containerApps@2024-03-01' = {
       }
       secrets: [
         {
-          name: 'mssql-connection-string'
-          value: connectionString
+          name: 'mssql-password'
+          value: sqlAdminPassword
         }
       ]
     }
@@ -130,8 +129,32 @@ resource containerApp 'Microsoft.App/containerApps@2024-03-01' = {
           }
           env: [
             {
-              name: 'MSSQL_CONNECTION_STRING'
-              secretRef: 'mssql-connection-string'
+              name: 'MSSQL_HOST'
+              value: sqlServer.properties.fullyQualifiedDomainName
+            }
+            {
+              name: 'MSSQL_PORT'
+              value: '1433'
+            }
+            {
+              name: 'MSSQL_DATABASE'
+              value: sqlDatabaseName
+            }
+            {
+              name: 'MSSQL_USER'
+              value: sqlAdminLogin
+            }
+            {
+              name: 'MSSQL_PASSWORD'
+              secretRef: 'mssql-password'
+            }
+            {
+              name: 'MSSQL_ENCRYPT'
+              value: 'strict'
+            }
+            {
+              name: 'MSSQL_TRUST_SERVER_CERTIFICATE'
+              value: 'false'
             }
             {
               name: 'PORT'
@@ -169,8 +192,9 @@ resource containerApp 'Microsoft.App/containerApps@2024-03-01' = {
                 path: '/api/health'
                 port: 8080
               }
-              initialDelaySeconds: 5
-              periodSeconds: 5
+              initialDelaySeconds: 10
+              periodSeconds: 10
+              timeoutSeconds: 5
               failureThreshold: 30
             }
             {
@@ -180,6 +204,8 @@ resource containerApp 'Microsoft.App/containerApps@2024-03-01' = {
                 port: 8080
               }
               periodSeconds: 15
+              timeoutSeconds: 5
+              failureThreshold: 3
             }
             {
               type: 'Liveness'
@@ -188,23 +214,16 @@ resource containerApp 'Microsoft.App/containerApps@2024-03-01' = {
                 port: 8080
               }
               periodSeconds: 30
+              timeoutSeconds: 5
+              failureThreshold: 3
             }
           ] : []
         }
       ]
       scale: {
+        // Keep maxReplicas = 1 while daily sync runs in-process to prevent concurrent sync races & stale caches
         minReplicas: 1
-        maxReplicas: 2
-        rules: [
-          {
-            name: 'http-scaling'
-            http: {
-              metadata: {
-                concurrentRequests: '100'
-              }
-            }
-          }
-        ]
+        maxReplicas: 1
       }
     }
   }

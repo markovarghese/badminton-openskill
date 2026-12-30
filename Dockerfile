@@ -6,8 +6,8 @@ RUN npm ci
 COPY frontend/ ./
 RUN npm run check && npm run build
 
-# Stage 2: Build release Rust binary
-FROM rust:1-slim AS rust-builder
+# Stage 2: Build release Rust binary (trixie matches runtime glibc & libssl3)
+FROM rust:1-slim-trixie AS rust-builder
 WORKDIR /src
 RUN apt-get update && apt-get install -y --no-install-recommends \
     pkg-config \
@@ -15,7 +15,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 
-ARG APP_VERSION=0.1.0
+ARG APP_VERSION=
 ARG GIT_SHA=dev
 ENV APP_VERSION=${APP_VERSION}
 ENV GIT_SHA=${GIT_SHA}
@@ -23,7 +23,6 @@ ENV GIT_SHA=${GIT_SHA}
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
 COPY migrations ./migrations
-COPY data ./data
 
 RUN cargo build --release --bin badminton-openskill
 
@@ -40,7 +39,7 @@ COPY --from=rust-builder /src/target/release/badminton-openskill /app/badminton-
 COPY --from=frontend-builder /src/frontend/dist /app/frontend/dist
 COPY data /app/data
 
-RUN chown -R appuser:appuser /app
+# Keep /app owned by root (read-only for appuser) since the web container never writes to disk
 USER appuser
 
 ENV HOST=0.0.0.0 \
