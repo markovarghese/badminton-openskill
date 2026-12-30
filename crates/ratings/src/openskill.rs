@@ -422,7 +422,7 @@ mod tests {
     /// Golden vectors generated directly from `openskill@5.2.0` (`philihp/openskill.js`).
     #[test]
     fn golden_vectors_match_openskill_v5_2_0_within_1e_6() {
-        let cfg = OpenSkillConfig::default();
+        let cfg = OpenSkillConfig::stock_v5_2_0();
         let tol = 1e-6;
 
         let r1 = Rating::default_newcomer(&cfg);
@@ -599,5 +599,28 @@ mod tests {
         assert_eq!(zero_sigma[0][0].sigma, 0.0);
         assert!(zero_sigma[1][0].mu.is_finite());
         assert!(zero_sigma[1][0].sigma.is_finite());
+    }
+
+    #[test]
+    fn production_v1_0_0_config_invariants_and_hash_distinct_from_stock() {
+        let prod = OpenSkillConfig::default();
+        let stock = OpenSkillConfig::stock_v5_2_0();
+
+        assert_eq!(prod, OpenSkillConfig::production_v1_0_0());
+        assert_eq!(prod.beta, 9.0);
+        assert_eq!(prod.tau, 0.5);
+        assert_eq!(prod.margin, Some(2.5));
+        assert!(prod.limit_sigma);
+        assert_eq!(prod.international_mu, 25.0);
+        assert!((prod.international_sigma - 25.0 / 3.0).abs() < 1e-12);
+        assert_ne!(prod.config_hash_sha256(), stock.config_hash_sha256());
+        assert_eq!(prod.config_hash_sha256().len(), 64);
+
+        // Verify limit_sigma monotonicity holds under production config (winning never lowers ordinal)
+        let strong = Rating::new(36.0, 1.5);
+        let weak = Rating::new(15.0, 2.0);
+        let updated = rate_plackett_luce(&[vec![strong], vec![weak]], &[1, 2], None, &prod);
+        assert!(updated[0][0].sigma <= strong.sigma);
+        assert!(ordinal(updated[0][0], &prod) >= ordinal(strong, &prod));
     }
 }

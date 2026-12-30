@@ -1,5 +1,29 @@
 use crate::types::MatchStatus;
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ScoringFormat {
+    Pt15,
+    Pt21,
+}
+
+impl ScoringFormat {
+    pub fn target_points(self) -> u32 {
+        match self {
+            ScoringFormat::Pt15 => 15,
+            ScoringFormat::Pt21 => 21,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ScoringFormat::Pt15 => "15pt",
+            ScoringFormat::Pt21 => "21pt",
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GameScore {
@@ -232,6 +256,69 @@ pub fn normalize_club_score_for_winner(raw: &str, winner_is_team_b: bool) -> Str
     }
 }
 
+/// Returns true if a single game score `(hi, lo)` is valid under BWF/USAB 15-point rules
+/// (normal finish at 15-0..13, win-by-2 deuce up to 20-18, or cap at 21-19 / 21-20).
+fn is_valid_15pt_game(hi: u32, lo: u32) -> bool {
+    (hi == 15 && lo <= 13)
+        || ((16..=20).contains(&hi) && hi.saturating_sub(lo) == 2)
+        || (hi == 21 && (lo == 19 || lo == 20))
+}
+
+/// Returns true if a single game score `(hi, lo)` is valid under BWF/USAB 21-point rules
+/// (normal finish at 21-0..19, win-by-2 deuce up to 29-27, or cap at 30-28 / 30-29).
+fn is_valid_21pt_game(hi: u32, lo: u32) -> bool {
+    (hi == 21 && lo <= 19)
+        || ((22..=29).contains(&hi) && hi.saturating_sub(lo) == 2)
+        || (hi == 30 && (lo == 28 || lo == 29))
+}
+
+/// Classify a completed Best-of-3 match's parsed game scores into `ScoringFormat::Pt15`
+/// or `ScoringFormat::Pt21`.
+///
+/// Strictly requires 2 or 3 completed games where the match winner won exactly 2 games
+/// (`2-0` or `2-1`), excluding single-game consolation formats (`1x21`, `1x31`), incomplete
+/// games, and malformed scores.
+pub fn classify_bo3_format(games: &[GameScore]) -> Option<ScoringFormat> {
+    if games.len() != 2 && games.len() != 3 {
+        return None;
+    }
+
+    let mut winner_games = 0usize;
+    let mut loser_games = 0usize;
+    for g in games {
+        if g.winner_pts > g.loser_pts {
+            winner_games += 1;
+        } else if g.loser_pts > g.winner_pts {
+            loser_games += 1;
+        } else {
+            return None;
+        }
+    }
+    if winner_games != 2 || loser_games != games.len() - 2 {
+        return None;
+    }
+
+    let all_21 = games.iter().all(|g| {
+        let hi = g.winner_pts.max(g.loser_pts);
+        let lo = g.winner_pts.min(g.loser_pts);
+        is_valid_21pt_game(hi, lo)
+    });
+    if all_21 {
+        return Some(ScoringFormat::Pt21);
+    }
+
+    let all_15 = games.iter().all(|g| {
+        let hi = g.winner_pts.max(g.loser_pts);
+        let lo = g.winner_pts.min(g.loser_pts);
+        is_valid_15pt_game(hi, lo)
+    });
+    if all_15 {
+        return Some(ScoringFormat::Pt15);
+    }
+
+    None
+}
+
 /// Compute the clamped normalized average point margin from the match winner's perspective:
 ///
 /// ```text
@@ -390,5 +477,64 @@ mod tests {
     fn rejects_garbage_scores() {
         assert!(parse_score("abc-def").is_err());
         assert!(parse_score("21-15-10").is_err());
+    }
+
+    #[test]
+    fn classifies_bo3_15pt_and_21pt_and_excludes_non_bo3() {
+        let g21 = parse_score("21-14, 18-21, 24-22").unwrap();
+        assert_eq!(
+            classify_bo3_format(g21.completed_games().unwrap()),
+            Some(ScoringFormat::Pt21)
+        );
+
+        let g21_cap = parse_score("30-29, 21-18").unwrap();
+        assert_eq!(
+            classify_bo3_format(g21_cap.completed_games().unwrap()),
+            Some(ScoringFormat::Pt21)
+        );
+
+        let g15 = parse_score("15-10, 13-15, 16-14").unwrap();
+        assert_eq!(
+            classify_bo3_format(g15.completed_games().unwrap()),
+            Some(ScoringFormat::Pt15)
+        );
+
+        let g15_cap = parse_score("21-20, 15-12").unwrap();
+        assert_eq!(
+            classify_bo3_format(g15_cap.completed_games().unwrap()),
+            Some(ScoringFormat::Pt15)
+        );
+
+        let g15_deuce_21_19 = parse_score("21-19, 15-11").unwrap();
+        assert_eq!(
+            classify_bo3_format(g15_deuce_21_19.completed_games().unwrap()),
+            Some(ScoringFormat::Pt15)
+        );
+
+        // Single-game consolation matches must be excluded
+        let single21 = parse_score("21-15").unwrap();
+        assert_eq!(
+            classify_bo3_format(single21.completed_games().unwrap()),
+            None
+        );
+
+        let single31 = parse_score("31-24").unwrap();
+        assert_eq!(
+            classify_bo3_format(single31.completed_games().unwrap()),
+            None
+        );
+
+        // 1-1 incomplete or 3-0 invalid Bo3 excluded
+        let three_wins = parse_score("21-10, 21-12, 21-14").unwrap();
+        assert_eq!(
+            classify_bo3_format(three_wins.completed_games().unwrap()),
+            None
+        );
+
+        let one_one = parse_score("21-15, 15-21").unwrap();
+        assert_eq!(
+            classify_bo3_format(one_one.completed_games().unwrap()),
+            None
+        );
     }
 }

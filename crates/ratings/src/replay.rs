@@ -546,7 +546,12 @@ mod tests {
 
     #[test]
     fn international_prior_and_club_to_usab_separate_ladders_work() {
-        let cfg = OpenSkillConfig::default();
+        // Explicitly test the configurable international prior mechanism
+        let cfg = OpenSkillConfig {
+            international_mu: 32.0,
+            international_sigma: 6.0,
+            ..OpenSkillConfig::stock_v5_2_0()
+        };
         let players = vec![
             make_player(1, false),
             make_player(2, false),

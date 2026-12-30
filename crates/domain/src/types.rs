@@ -1,5 +1,6 @@
 use chrono::{DateTime, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::fmt;
 use std::str::FromStr;
 
@@ -467,13 +468,14 @@ pub struct RatingHistoryPoint {
 pub struct SyncState {
     pub feathers_db_mtime: Option<String>,
     pub csv_bundle_hash: Option<String>,
+    pub openskill_config_hash: Option<String>,
     pub last_sync_started_at: Option<DateTime<Utc>>,
     pub last_sync_completed_at: Option<DateTime<Utc>>,
     pub last_recompute_duration_ms: Option<i64>,
     pub rolling_cursor_player_id: Option<i64>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct OpenSkillConfig {
     pub mu: f64,
     pub sigma: f64,
@@ -491,8 +493,9 @@ pub struct OpenSkillConfig {
     pub provisional_min_matches: i32,
 }
 
-impl Default for OpenSkillConfig {
-    fn default() -> Self {
+impl OpenSkillConfig {
+    /// Stock OpenSkill v5.2.0 Plackett-Luce reference hyperparameters.
+    pub fn stock_v5_2_0() -> Self {
         Self {
             mu: 25.0,
             sigma: 25.0 / 3.0,
@@ -509,5 +512,63 @@ impl Default for OpenSkillConfig {
             international_sigma: 6.0,
             provisional_min_matches: 5,
         }
+    }
+
+    /// Production v1.0.0 hyperparameters selected by the Milestone 2 walk-forward
+    /// tuning study (`docs/TUNING_REPORT.md`):
+    /// - `margin = Some(2.5)` (best ranking/margin balance)
+    /// - `beta = 9.0` (eliminates overconfidence from margin-amplified μ dispersion)
+    /// - `tau = 0.5` (keeps σ responsive for fast-improving juniors while `limit_sigma = true`)
+    /// - `international_mu = 25.0`, `international_sigma = 25.0 / 3.0` (standard prior; avoids overrating PanAm opponents)
+    pub fn production_v1_0_0() -> Self {
+        Self {
+            beta: 9.0,
+            tau: 0.5,
+            international_mu: 25.0,
+            international_sigma: 25.0 / 3.0,
+            ..Self::stock_v5_2_0()
+        }
+    }
+
+    /// Deterministic SHA-256 fingerprint of all rating hyperparameters so server startup
+    /// can detect config changes and trigger an automatic recomputation.
+    pub fn config_hash_sha256(&self) -> String {
+        fn norm_bits(v: f64) -> u64 {
+            if v == 0.0 {
+                0.0_f64.to_bits()
+            } else {
+                v.to_bits()
+            }
+        }
+        let margin_str = match self.margin {
+            Some(m) => format!("some:{:016x}", norm_bits(m)),
+            None => "none".to_string(),
+        };
+        let canonical = format!(
+            "v1|mu={:016x}|sigma={:016x}|beta={:016x}|tau={:016x}|kappa={:016x}|limit_sigma={}|pairwise_margin={}|margin={}|z={:016x}|alpha={:016x}|target={:016x}|intl_mu={:016x}|intl_sigma={:016x}|prov={}",
+            norm_bits(self.mu),
+            norm_bits(self.sigma),
+            norm_bits(self.beta),
+            norm_bits(self.tau),
+            norm_bits(self.kappa),
+            self.limit_sigma,
+            self.pairwise_margin,
+            margin_str,
+            norm_bits(self.ordinal_z),
+            norm_bits(self.ordinal_alpha),
+            norm_bits(self.ordinal_target),
+            norm_bits(self.international_mu),
+            norm_bits(self.international_sigma),
+            self.provisional_min_matches,
+        );
+        let mut hasher = Sha256::new();
+        hasher.update(canonical.as_bytes());
+        hex::encode(hasher.finalize())
+    }
+}
+
+impl Default for OpenSkillConfig {
+    fn default() -> Self {
+        Self::production_v1_0_0()
     }
 }
