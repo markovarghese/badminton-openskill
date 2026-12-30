@@ -4,13 +4,14 @@
 
 - **Live App**: [https://badminton-openskill.wonderfulpond-0f89c2b8.centralus.azurecontainerapps.io](https://badminton-openskill.wonderfulpond-0f89c2b8.centralus.azurecontainerapps.io)
 - **Specification**: [docs/SPEC.md](docs/SPEC.md)
+- **Model Tuning & Calibration Report**: [docs/TUNING_REPORT.md](docs/TUNING_REPORT.md)
 - **Azure Deployment Guide**: [infra/AZURE_SETUP.md](infra/AZURE_SETUP.md)
 
 ## Architecture Highlights
 
-- **Pure-Rust OpenSkill v5.2.0 Engine (`crates/ratings`)**: Plackett-Luce with normalized score-margin amplification, `limitSigma = true`, international experienced prior, `predictWin` / `predictDraw`, `<1s` deterministic full replay, and prequential walk-forward accuracy evaluator (`cli evaluate`).
+- **Tuned Pure-Rust OpenSkill v5.2.0 Engine (`crates/ratings`)**: Plackett-Luce with normalized score-margin amplification (`margin = 2.5`), empirically tuned dynamics/spread (`beta = 9.0`, `tau = 0.50`, `limitSigma = true`), `predictWin` / `predictDraw`, calibrated Best-of-3 set breakdown & score-band projections (`15-pt` and `21-pt`), `<1s` deterministic full replay with automatic config-hash recomputation, and prequential walk-forward tuning/calibration tools (`cli evaluate`, `cli tune`, `cli calibrate`).
 - **Zero-DB Web Traffic (`crates/server`)**: Axum JSON API + Svelte 5 SPA reads 100% from an in-memory `Arc<RankingsCache>`. Short-lived `mssql-tds` connections (`crates/db`) open only on startup and when upstream data changes, allowing Azure SQL Free Serverless to auto-pause.
-- **Head-to-Head & Matchup Predictor (`/predict`)**: Interactive 1v1 and 2v2 win probability, match competitiveness, projected rating stakes, mirrored stat comparison, dual-line rating history chart with H2H markers, direct match history, and Competitors in Common with expandable match scores.
+- **Head-to-Head & Matchup Predictor (`/predict`)**: Interactive 1v1 and 2v2 win probability, calibrated Expected Match Projection (`15-pt` default / `21-pt` toggle with 4-way set breakdown and IQR game score band), match competitiveness, projected rating stakes, mirrored stat comparison, dual-line rating history chart with H2H markers, direct match history, and Competitors in Common with expandable match scores.
 - **Git-Managed Club Data (`data/*.csv`)**: `club_players.csv`, `club_matches.csv`, and `match_overrides.csv` are validated in CI (`cli validate-csv`) and reconciled automatically by SHA-256 hash.
 
 ## Local Development Quickstart
@@ -52,7 +53,9 @@ cargo run --bin badminton-openskill -- serve
 | `import-csv` | Reconcile `data/*.csv` into MSSQL and recompute ratings |
 | `sync` | Politely sync `16feathers.org` tournaments & player matches |
 | `recompute` | Deterministically replay all matches across all 4 ladders |
-| `evaluate` | Run zero-leakage walk-forward accuracy & calibration metrics |
+| `evaluate` | Run zero-leakage walk-forward accuracy & calibration metrics (`--sweep` for full grid) |
+| `tune` | Run Milestone 2 hyperparameter tuning sweep (Elo + OpenSkill grid + decision check) |
+| `calibrate` | Fit & validate `{Singles, Doubles} × {15-pt, 21-pt}` Best-of-3 score calibration curves |
 
 ## CI/CD & Releases
 

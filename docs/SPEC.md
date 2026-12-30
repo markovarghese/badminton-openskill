@@ -92,14 +92,13 @@ Two rating sets, each with two discipline ladders (**4 ladders total**):
 
 ### 3.3 Exact OpenSkill v5.2.0 Parameters & Score Margin Formula
 - **Model**: **Plackett-Luce** (`openskill.js` v5.2.0 default).
-- **Hyperparameters**:
-  - `mu = 25.0` (newcomer default; international prior `mu = 32.0, sigma = 6.0`)
-  - `sigma = 25.0 / 3.0` (`8.333333333333334`)
-  - `beta = 25.0 / 6.0` (`4.166666666666667`)
-  - `tau = 25.0 / 300.0` (`0.08333333333333333`) — applied unconditionally before each rated match (`sigma_pre = sqrt(sigma^2 + tau^2)`)
+- **Hyperparameters** *(updated for `v1.0.0` per Milestone 2 tuning study in [`docs/TUNING_REPORT.md`](TUNING_REPORT.md); stock v5.2.0 constants preserved in `OpenSkillConfig::stock_v5_2_0()`)*:
+  - `mu = 25.0`, `sigma = 25.0 / 3.0` (`8.333333333333334`) for all newcomers (including PanAm international opponents, where empirical validation showed the elevated `(32.0, 6.0)` prior overrated international rosters)
+  - `beta = 9.0` (tuned from stock `25.0 / 6.0` to match empirical match variance + margin-amplified $\mu$ spread, reducing held-out ECE by 55% and Log-Loss by `0.020`)
+  - `tau = 0.50` (tuned from stock `25.0 / 300.0` to keep $\sigma$ responsive for fast-developing juniors across multi-year careers while `limit_sigma = true` prevents winning from lowering ordinal)
   - `kappa = 0.0001` — per-match `sigma` shrink floor
   - `limit_sigma = true` — clamps `sigma_final = min(sigma_old, sigma_new)` so winning a match never lowers a player's `ordinal` on leaderboards
-  - `pairwise_margin = false` — uses `openskill.js` v5.2.0 default margin amplification
+  - `pairwise_margin = false` — uses `openskill.js` v5.2.0 default margin amplification (`margin = 2.5`)
 - **Match Status & Score-Margin Handling**:
   - **Walkover** (`score == "Walkover"` or `status = 'walkover'`): Persisted and shown in match history with a `Walkover` badge; **skipped** during OpenSkill rating updates.
   - **Nullified** (`status = 'nullified'` via `16feathers.org` removal or `match_overrides.csv`): Persisted for auditability with a `Nullified` badge; **skipped** during rating updates.
@@ -244,7 +243,95 @@ Milestone 1 delivers the **complete, locally verified `v0.1.0` codebase ready to
 
 ---
 
-## 9. Milestone 2 Roadmap (Post-v0.1.0)
+## 9. Milestone 2 (`v1.0.0`) Specification & Verifiable Acceptance Criteria
 
-- **Calibrated Expected Set Breakdown & Score Band on `/predict`**: Once the full ~77k-match `16feathers.org` backfill is loaded, fit an empirical calibration curve mapping pre-match OpenSkill `predictWin` / standardized rating gap $z$ to best-of-3 set probabilities (`2–0`, `2–1`, `1–2`, `0–2`) and expected per-game score ranges (e.g., `~21–15 ± 3` for 21-pt games and 15-pt equivalent).
-- **Parameter Tuning Report**: Run `cli evaluate` on 2021–2024 (validation) and 2025–2026 (held-out test) real `16feathers.org` history to compare pure W/L vs. score-margin, `limitSigma`, `tau`/`beta`, international PanAm prior, and USAB points baseline.
+> [!NOTE]
+> Finalized through a structured design interview and data inspection of the full local SQL Server 2025 `16feathers.org` dataset (~4,829 players, ~77,134 matches; ~55k 21-pt Best-of-3 matches in 2021–2025 and ~5.7k 15-pt + ~9.8k 21-pt Best-of-3 matches in 2026). Ready to hand directly to `/goal` for Milestone 2 (`v1.0.0`) implementation.
+
+Milestone 2 hardens the statistical model and adds calibrated match-outcome projections before cutting **`v1.0.0`**, while preserving all core architectural invariants: **100% zero-DB web reads**, **in-process daily sync (`maxReplicas = 1`)**, and the **`0.25 vCPU / 0.5 GiB`** Azure Container App memory budget.
+
+### 9.1 Workstream A — Parameter Tuning Evaluation & Production Decision Policy
+
+1. **Evaluation Harness & Baselines (`crates/ratings`, `crates/cli`)**:
+   - Extend `crates/ratings` + `cli evaluate` with a structured sweep mode (e.g., `cli evaluate --sweep` or `cli tune`) that runs prequential (strict zero-leakage) walk-forward evaluation across:
+     - **Score Margin (`margin`)**: `None` (pure W/L), `1.5`, `2.5` (current default), `3.5`, `5.0`.
+     - **Dynamics (`tau`)**: e.g. `0.0`, `25/600` (`0.0417`), `25/300` (`0.0833`, default), `0.15`, `0.25`.
+     - **Skill Spread (`beta`)**: e.g. `2.5`, `3.333`, `25/6` (`4.167`, default), `5.5`, `7.0`.
+     - **Sigma Clamping (`limit_sigma`)**: `true` vs. `false` (measured diagnostically to quantify the exact accuracy vs. ordinal-monotonicity trade-off).
+     - **International PanAm Prior (`international_mu`, `international_sigma`)**: e.g. `(25.0, 8.333)` (no prior), `(30.0, 6.0)`, `(32.0, 6.0)` (default), `(35.0, 5.0)`.
+   - Implement a **standard Elo baseline** (initial rating `1500`, team-average rating for doubles, swept over standard $K$-factors e.g. `K = 24, 32`) alongside **Pure W/L OpenSkill** (replacing the originally sketched USAB ranking points baseline, as historical point-in-time USAB points are not stored in the database).
+   - **Chronological Splits & Slices**:
+     - **Validation set**: `2021-01-01` through `2024-12-31` (`warmup = 5` prior rated matches per participant).
+     - **Held-out test set**: `2025-01-01` through latest `2026` data (`warmup = 5`).
+     - Report **Log-Loss**, **Brier Score**, **Pick Accuracy**, and **ECE** (with calibration buckets) across `Overall`, `Singles`, `Doubles`, `International`, AND a dedicated **`2026 15-pt` vs. `2026 21-pt`** slice breakdown to confirm generalization across the 2026–2027 15-point scoring transition.
+2. **Production Hyperparameter Decision Rule**:
+   - Use a **single global `OpenSkillConfig`** across all 4 ladders (`usab`/`club` × `singles`/`doubles`).
+   - **Keep stock OpenSkill v5.2.0 defaults unless** a candidate configuration improves Log-Loss by **$\ge 0.002$** over defaults on **BOTH** the `2021–2024` validation set **AND** the `2025–2026` held-out test set, **without** degrading overall ECE or violating leaderboard ordinal monotonicity (`limit_sigma = true`).
+3. **Tuning Report & `/about` Methodology Surface**:
+   - Commit **`docs/TUNING_REPORT.md`** documenting the dataset snapshot, exact split counts, full sweep results, Elo vs. Pure W/L vs. Tuned OpenSkill comparisons, 2026 15-pt vs. 21-pt slice analysis, final `v1.0.0` parameter decision, and Section 9.2 calibration validation metrics.
+   - Surface a concise **"Model Validation & Accuracy"** summary section on `/about` (`frontend/src/pages/AboutPage.svelte`), populated from structured summary fields in `GET /api/meta` (held-out `2025–2026` Log-Loss, Pick Accuracy, ECE, match count, and Elo comparison).
+4. **Automatic Recompute on Config Change (`migrations/0002_openskill_config_hash.sql`)**:
+   - Add an idempotent T-SQL migration `migrations/0002_openskill_config_hash.sql` adding `openskill_config_hash NVARCHAR(64) NULL` to `dbo.sync_state`.
+   - Compute a deterministic SHA-256 fingerprint of the active `OpenSkillConfig`. On server startup (within the existing short-lived startup DB connection, right after CSV reconciliation) and on `cli recompute` / `cli sync`, if `sync_state.openskill_config_hash` differs from the active config hash (or is `NULL`), automatically run `recompute_ratings_in_db` and persist the new hash before hydrating `RankingsCache`. Subsequent restarts with an unchanged config remain zero-recompute no-ops.
+
+### 9.2 Workstream B — Calibrated Expected Set Breakdown & Score Band on `/predict`
+
+1. **Offline Fitting & Static Storage (`crates/ratings/src/calibration.rs`, `cli calibrate`)**:
+   - Add a `cli calibrate` command that runs a strict prequential walk-forward pass on the local SQL Server dataset using the finalized `v1.0.0` `OpenSkillConfig`, fits compact calibration parameters, evaluates them on chronological held-out test splits, and prints ready-to-commit Rust constants + JSON summary.
+   - Commit the compact fitted parameters directly in `crates/ratings/src/calibration.rs` (zero startup CPU overhead, zero temporary RAM spike on `0.5 GiB`, auditable held-out accuracy, works on empty/small dev DBs).
+2. **Format Classification & Chronological Splits**:
+   - Classify completed Best-of-3 matches (2 or 3 parsed games where the winner won 2 games; strictly excluding walkovers, retirements, single-game consolation matches such as `1×21` or `1×31`, and malformed scores) into:
+     - **`21-pt` Best-of-3**: games played to 21 (max game score `21..=30`, excluding 15-pt matches). Train on `2021–2024`, validate held-out on `2025–2026`.
+     - **`15-pt` Best-of-3**: games played to 15 (winning game scores `15..=21` without non-deuce 21-pt games, reflecting the 2026–2027 USAB/BWF 3×15 rollout). Because ~100% of 15-pt Best-of-3 matches (~5,700) occur in `2026`, train on the **earliest 70%** chronologically and validate held-out on the **latest 30%**.
+   - Fit **4 separate low-parameter curves**: `{Singles, Doubles} × {15-pt, 21-pt}`.
+3. **Statistical Models & Coherence Guarantees**:
+   - **Expected Best-of-3 Set Breakdown (`2–0`, `2–1`, `1–2`, `0–2`)**:
+     - Fit a **signed-logit straight-set logistic model** per `(discipline, format)`:
+       $$P(\text{straight sets} \mid \text{winner has pre-match prob } p_w) = \sigma\!\left(a + b \cdot \operatorname{logit}(\operatorname{clamp}(p_w, \epsilon, 1 - \epsilon))\right)$$
+     - At prediction time, given OpenSkill `predict_win` probabilities $p_A$ and $p_B = 1 - p_A$:
+       - $P(\text{A } 2\text{–}0) = p_A \cdot P(\text{straight} \mid p_A)$
+       - $P(\text{A } 2\text{–}1) = p_A \cdot (1 - P(\text{straight} \mid p_A))$
+       - $P(\text{B } 2\text{–}1) = p_B \cdot (1 - P(\text{straight} \mid p_B))$
+       - $P(\text{B } 2\text{–}0) = p_B \cdot P(\text{straight} \mid p_B)$
+     - Guarantees exact mathematical coherence ($P(2\text{–}0) + P(2\text{–}1) \equiv p_A$, $P(1\text{–}2) + P(0\text{–}2) \equiv p_B$, sum $\equiv 1.0$) and captures the higher 3-game frequency of underdog upsets ($p_w < 0.5$).
+     - Report held-out 4-class Log-Loss, 4-class Brier Score, and straight-set calibration error in `docs/TUNING_REPORT.md`.
+   - **Expected Per-Game Score Band (`15-pt` and `21-pt`)**:
+     - Fit smooth monotonic curves per `(discipline, format)` mapping favorite win probability $p_{\text{fav}} = \max(p_A, p_B) \in [0.5, 1.0]$ (via $\operatorname{logit}(p_{\text{fav}}) \ge 0$) to the **expected typical game loser points** (median/mean) and the **25th–75th percentile (IQR) loser-point range**, clamped cleanly to `[0, target_points - 2]`, representing a typical game score for the predicted favorite (or typical game margin in a 50/50 toss-up).
+     - Report held-out point MAE and empirical IQR coverage (~50% target) in `docs/TUNING_REPORT.md`.
+4. **API Contract (`POST /api/predict` & `GET /api/meta`)**:
+   - Extend `PredictResponse` with an `expected_score` payload returning **both `pt15` and `pt21`** projections in a single response (enabling instant client-side format switching with zero extra HTTP requests):
+     - Each format (`pt15`, `pt21`) includes `{ target_points, set_probs: { a_2_0, a_2_1, b_2_1, b_2_0 }, favorite_side, expected_loser_pts, loser_pts_p25, loser_pts_p75, sample_size }`.
+     - Include `has_provisional_player: bool` so the UI can surface a clear uncertainty caveat.
+   - Extend `GET /api/meta` with `model_validation` summary metrics for `/about`.
+5. **Frontend UX (`frontend/src/pages/PredictPage.svelte` & `AboutPage.svelte`)**:
+   - Add a compact **Expected Match Projection** card directly below the Win Probability Bar and above Projected Rating Stakes:
+     - Segmented **`15-pt` / `21-pt`** format toggle **defaulting to `15-pt`** (aligned with 2027+ USAB/BWF scoring), synced to `?format=21` in the URL via `history.replaceState` only when non-default.
+     - **4-bar Expected Set Breakdown** (`2–0`, `2–1`, `1–2`, `0–2`) color-coded to Team A vs. Team B, summing cleanly to `100%` and aligning with the headline win probability.
+     - **Typical Game Score & Range** (e.g. `~15–10` with `Typical range: 15–8 to 15–12`, and accessible `?` tooltip explaining the IQR band and favorite/toss-up interpretation).
+     - Subtle **Provisional / Wider Uncertainty** badge whenever any selected player is provisional (`< 5` rated matches) or unrated.
+   - Update `AboutPage.svelte` (`/about`) to document the `v1.0.0` validation study metrics, Elo comparison, and calibrated set/score projection methodology.
+
+### 9.3 Milestone 2 (`v1.0.0`) Verifiable Acceptance Criteria
+
+`/goal` must complete and verify all criteria below locally, stopping with clean commits on `main` ready for user review of `docs/TUNING_REPORT.md` before pushing and cutting `v1.0.0` (`Release-As: 1.0.0`):
+
+1. **Parameter Tuning Study & Production Config**:
+   - Full sweep executed on the real local SQL Server 2025 dataset (~77k matches) across `2021–2024` validation and `2025–2026` held-out test, including Elo baseline and `2026 15-pt` vs. `2026 21-pt` slices.
+   - `docs/TUNING_REPORT.md` checked in with reproducible CLI commands, full metric tables, and explicit justification applying the Section 9.1.2 decision rule.
+   - If the decision rule triggers a hyperparameter change, `OpenSkillConfig::default()` is updated accordingly (and golden tests updated/separated clearly between stock v5.2.0 math tests and production config tests).
+2. **Migration & Auto-Recompute**:
+   - `migrations/0002_openskill_config_hash.sql` applies cleanly and idempotently on local SQL Server 2025.
+   - Unit and MSSQL integration tests verify that changing `OpenSkillConfig` triggers automatic recomputation and updates `sync_state.openskill_config_hash`, while an unchanged config skips recomputation.
+3. **Calibrated Set Breakdown & Score Band**:
+   - `cli calibrate` fits all 4 curves (`{Singles, Doubles} × {15-pt, 21-pt}`) on the real local dataset and logs chronological held-out metrics (4-class Log-Loss, Brier, straight-set calibration, point MAE, IQR coverage) recorded in `docs/TUNING_REPORT.md`.
+   - Unit tests in `crates/ratings` verify mathematical invariants across all probabilities $p_A \in (0, 1)$: exact coherence ($P(2\text{–}0) + P(2\text{–}1) = p_A$, $P(1\text{–}2) + P(0\text{–}2) = 1 - p_A$), symmetry under team swap, monotonicity of straight-set probability and expected loser points, and valid score bounds `[0, target_points - 2]`.
+4. **API, Frontend & Documentation**:
+   - `POST /api/predict` returns coherent `expected_score.{pt15, pt21}` for both 1v1 and 2v2 matchups; `GET /api/meta` exposes `model_validation` metrics.
+   - `PredictPage.svelte` renders the Expected Match Projection card (defaulting to `15-pt`, instant `15-pt`/`21-pt` toggle, `?format=21` URL sync, provisional caveat badge); `AboutPage.svelte` surfaces the validation summary.
+   - `README.md` and `docs/SPEC.md` updated cleanly for `v1.0.0`.
+5. **Quality Gate, Memory Budget & End-to-End Verification**:
+   - `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` (including `mssql_integration` against SQL Server 2025), and `cli validate-csv --data-dir ./data` all pass with zero warnings/errors.
+   - `frontend`: `npm run check && npm run build` passes with zero errors/warnings.
+   - Rebuilt local Docker image boots cleanly, passes `/api/health`, `/api/meta`, and `POST /api/predict` **even after stopping `mssql`** (zero-DB reads verified), and stays comfortably below the `0.5 GiB` container memory budget (RSS verified via `docker stats`).
+   - Headless browser verification confirms `/predict` (Singles + Doubles, `15-pt` default + `21-pt` toggle + URL sync + provisional badge) and `/about` (Model Validation card) render with zero console/runtime errors.
+   - All changes cleanly committed on `main` (not yet pushed), ready for user review before cutting `v1.0.0`.
