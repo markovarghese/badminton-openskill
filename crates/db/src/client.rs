@@ -24,12 +24,24 @@ impl DbConn {
         sql: impl Into<String>,
         params: Vec<RpcParameter>,
     ) -> Result<Vec<Vec<ColumnValues>>> {
-        self.query_map(sql, params, Ok).await
+        self.query_map_owned(sql, params, Ok).await
     }
 
     /// Stream rows through `mapper` one at a time so large tables (like `rating_history`)
     /// are decoded directly into compact structs without buffering raw `ColumnValues`.
     pub async fn query_map<T, F>(
+        &mut self,
+        sql: impl Into<String>,
+        params: Vec<RpcParameter>,
+        mut mapper: F,
+    ) -> Result<Vec<T>>
+    where
+        F: FnMut(&[ColumnValues]) -> Result<T>,
+    {
+        self.query_map_owned(sql, params, |row| mapper(&row)).await
+    }
+
+    async fn query_map_owned<T, F>(
         &mut self,
         sql: impl Into<String>,
         params: Vec<RpcParameter>,

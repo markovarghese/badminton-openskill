@@ -99,10 +99,13 @@ pub fn phi_major_inverse(p: f64) -> f64 {
             / ((((D[0] * q + D[1]) * q + D[2]) * q + D[3]) * q + 1.0)
     };
 
-    // One Halley refinement step for full IEEE-754 precision
-    let e = phi_major(x) - p;
-    let u = e / phi_minor(x);
-    x -= u / (1.0 + 0.5 * x * u);
+    // One Halley refinement step for full IEEE-754 precision (guarded against extreme-tail PDF underflow)
+    let pdf = phi_minor(x);
+    if pdf > 0.0 {
+        let e = phi_major(x) - p;
+        let u = e / pdf;
+        x -= u / (1.0 + 0.5 * x * u);
+    }
     x
 }
 
@@ -207,7 +210,7 @@ pub fn rate_plackett_luce(
                             let diff = (ordered_sc[i] - ordered_sc[q]).abs();
                             if diff > 0.0 {
                                 let divisor = if diff > margin {
-                                    (diff / margin).ln_1p()
+                                    1.0 + (diff - margin).ln_1p()
                                 } else {
                                     1.0
                                 };

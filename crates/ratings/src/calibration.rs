@@ -254,7 +254,11 @@ impl CalibrationCurve {
     /// - `b_2_1 + b_2_0 == 1 - p_a`
     /// - symmetric under team swap
     pub fn predict_set_probs(&self, p_a: f64) -> SetProbabilities {
-        let pa = p_a.clamp(0.0, 1.0);
+        let pa = if p_a.is_finite() {
+            p_a.clamp(0.0, 1.0)
+        } else {
+            0.5
+        };
         let pb = 1.0 - pa;
         let sa = self.straight_set_prob(pa);
         let sb = self.straight_set_prob(pb);
@@ -270,7 +274,12 @@ impl CalibrationCurve {
     /// probability `p_fav = max(p_a, 1 - p_a) in [0.5, 1.0]`, clamped cleanly to `[0, target_points - 2]`.
     pub fn predict_loser_points(&self, p_a: f64) -> (f64, f64, f64) {
         let l_max = (self.format.target_points() - 2) as f64;
-        let p_fav = p_a.clamp(0.0, 1.0).max(1.0 - p_a.clamp(0.0, 1.0)).max(0.5);
+        let pa = if p_a.is_finite() {
+            p_a.clamp(0.0, 1.0)
+        } else {
+            0.5
+        };
+        let p_fav = pa.max(1.0 - pa).max(0.5);
         let x = clamped_logit(p_fav).max(0.0);
 
         let eval = |c: ScoreCurveParams| -> f64 {
@@ -487,6 +496,17 @@ fn fit_straight_set_logistic(samples: &[&CalibrationSample]) -> (f64, f64) {
             h11 += w * z * z;
         }
 
+        // Active-set KKT check for the `b >= 0` non-negativity constraint:
+        // If `b == 0` and the partial derivative w.r.t. `b` is >= 0, `b = 0` is optimal; solve 1D step for `a`.
+        if b == 0.0 && g1 >= 0.0 {
+            let step_a = g0 / h00;
+            a -= step_a;
+            if step_a.abs() < 1e-10 {
+                break;
+            }
+            continue;
+        }
+
         let det = h00 * h11 - h01 * h01;
         if det.abs() < 1e-15 {
             break;
@@ -494,11 +514,16 @@ fn fit_straight_set_logistic(samples: &[&CalibrationSample]) -> (f64, f64) {
         let step_a = (h11 * g0 - h01 * g1) / det;
         let step_b = (-h01 * g0 + h00 * g1) / det;
 
-        a -= step_a;
-        b = (b - step_b).max(0.0);
-
-        if step_a.abs() < 1e-10 && step_b.abs() < 1e-10 {
-            break;
+        if b - step_b <= 0.0 {
+            // Project onto the active boundary `b = 0` and refine `a` on the next iteration
+            b = 0.0;
+            a -= g0 / h00;
+        } else {
+            a -= step_a;
+            b -= step_b;
+            if step_a.abs() < 1e-10 && step_b.abs() < 1e-10 {
+                break;
+            }
         }
     }
 

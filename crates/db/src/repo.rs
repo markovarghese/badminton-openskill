@@ -11,7 +11,7 @@ use domain::{
     Tournament, WinnerSide,
 };
 use serde_json::json;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::str::FromStr;
 
 #[derive(Debug, Clone)]
@@ -61,38 +61,34 @@ pub struct DatabaseSnapshot {
 }
 
 pub async fn load_all_players(conn: &mut DbConn) -> Result<Vec<Player>> {
-    let rows = conn
-        .query(
-            "SELECT player_id, usab_id, club_player_key, international_key, name, gender, \
-             clubs_json, states_json, est_birth_year, country, is_international, is_inactive, \
-             is_alumni, CONVERT(NVARCHAR(32), last_synced_at, 126) \
-             FROM dbo.players ORDER BY player_id ASC;",
-            vec![],
-        )
-        .await?;
-
-    let mut out = Vec::with_capacity(rows.len());
-    for r in rows {
-        let clubs_json = col_str(&r, 6)?;
-        let states_json = col_str(&r, 7)?;
-        out.push(Player {
-            player_id: col_i64(&r, 0)?,
-            usab_id: col_opt_str(&r, 1)?,
-            club_player_key: col_opt_str(&r, 2)?,
-            international_key: col_opt_str(&r, 3)?,
-            name: col_str(&r, 4)?,
-            gender: col_opt_str(&r, 5)?,
-            clubs: serde_json::from_str(&clubs_json).unwrap_or_default(),
-            states: serde_json::from_str(&states_json).unwrap_or_default(),
-            est_birth_year: col_opt_i32(&r, 8)?,
-            country: col_opt_str(&r, 9)?,
-            is_international: col_bool(&r, 10)?,
-            is_inactive: col_bool(&r, 11)?,
-            is_alumni: col_bool(&r, 12)?,
-            last_synced_at: col_opt_datetime(&r, 13)?,
-        });
-    }
-    Ok(out)
+    conn.query_map(
+        "SELECT player_id, usab_id, club_player_key, international_key, name, gender, \
+         clubs_json, states_json, est_birth_year, country, is_international, is_inactive, \
+         is_alumni, CONVERT(NVARCHAR(32), last_synced_at, 126) \
+         FROM dbo.players ORDER BY player_id ASC;",
+        vec![],
+        |r| {
+            let clubs_json = col_str(r, 6)?;
+            let states_json = col_str(r, 7)?;
+            Ok(Player {
+                player_id: col_i64(r, 0)?,
+                usab_id: col_opt_str(r, 1)?,
+                club_player_key: col_opt_str(r, 2)?,
+                international_key: col_opt_str(r, 3)?,
+                name: col_str(r, 4)?,
+                gender: col_opt_str(r, 5)?,
+                clubs: serde_json::from_str(&clubs_json).unwrap_or_default(),
+                states: serde_json::from_str(&states_json).unwrap_or_default(),
+                est_birth_year: col_opt_i32(r, 8)?,
+                country: col_opt_str(r, 9)?,
+                is_international: col_bool(r, 10)?,
+                is_inactive: col_bool(r, 11)?,
+                is_alumni: col_bool(r, 12)?,
+                last_synced_at: col_opt_datetime(r, 13)?,
+            })
+        },
+    )
+    .await
 }
 
 pub async fn upsert_usab_player(conn: &mut DbConn, input: &UpsertUsabPlayerInput) -> Result<i64> {
@@ -211,12 +207,23 @@ pub async fn upsert_international_player(
 
     let existing = conn
         .query(
-            "SELECT player_id FROM dbo.players WHERE international_key = @intl_key;",
+            "SELECT player_id, gender FROM dbo.players WHERE international_key = @intl_key;",
             vec![p_str("@intl_key", &intl_key)],
         )
         .await?;
     if let Some(row) = existing.first() {
-        return col_i64(row, 0);
+        let pid = col_i64(row, 0)?;
+        let existing_gender = col_opt_str(row, 1)?;
+        if existing_gender.is_none()
+            && let Some(g) = gender
+        {
+            conn.exec(
+                "UPDATE dbo.players SET gender = @gender WHERE player_id = @pid AND gender IS NULL;",
+                vec![p_str("@gender", g), p_i64("@pid", pid)],
+            )
+            .await?;
+        }
+        return Ok(pid);
     }
 
     let rows = conn
@@ -265,8 +272,28 @@ pub async fn upsert_club_player(conn: &mut DbConn, row: &ClubPlayerCsvRow) -> Re
         // Case 1: Both a club-only player and a USAB player exist as separate rows -> MERGE into USAB row!
         (Some(club_r), Some(usab_r)) => {
             let club_pid = col_i64(club_r, 0)?;
+            let club_existing_usab = col_opt_str(club_r, 1)?;
             let usab_pid = col_i64(usab_r, 0)?;
+            let usab_existing_club = col_opt_str(usab_r, 1)?;
             if club_pid != usab_pid {
+                if let Some(ref prev_uid) = club_existing_usab {
+                    return Err(anyhow!(
+                        "club_player_key '{}' is already linked to usab_id '{}'; refusing to merge two distinct USAB players into '{:?}'",
+                        row.club_player_key,
+                        prev_uid,
+                        row.usab_id
+                    ));
+                }
+                if let Some(ref prev_ckey) = usab_existing_club
+                    && prev_ckey != &row.club_player_key
+                {
+                    return Err(anyhow!(
+                        "usab_id '{:?}' is already linked to club_player_key '{}'; cannot also link '{}'",
+                        row.usab_id,
+                        prev_ckey,
+                        row.club_player_key
+                    ));
+                }
                 let c_clubs: Vec<String> =
                     serde_json::from_str(&col_str(club_r, 2)?).unwrap_or_default();
                 let u_clubs: Vec<String> =
@@ -366,6 +393,16 @@ pub async fn upsert_club_player(conn: &mut DbConn, row: &ClubPlayerCsvRow) -> Re
         // Case 2: USAB row exists, club_player_key not yet attached -> attach club_player_key
         (None, Some(usab_r)) => {
             let usab_pid = col_i64(usab_r, 0)?;
+            if let Some(prev_ckey) = col_opt_str(usab_r, 1)?
+                && prev_ckey != row.club_player_key
+            {
+                return Err(anyhow!(
+                    "usab_id '{:?}' is already linked to club_player_key '{}'; cannot overwrite with '{}'",
+                    row.usab_id,
+                    prev_ckey,
+                    row.club_player_key
+                ));
+            }
             let u_clubs: Vec<String> =
                 serde_json::from_str(&col_str(usab_r, 2)?).unwrap_or_default();
             let u_states: Vec<String> =
@@ -398,11 +435,30 @@ pub async fn upsert_club_player(conn: &mut DbConn, row: &ClubPlayerCsvRow) -> Re
         // Case 3: Club row exists, no separate USAB row -> update (and attach usab_id if newly provided)
         (Some(club_r), None) => {
             let club_pid = col_i64(club_r, 0)?;
+            let existing_usab_id = col_opt_str(club_r, 1)?;
+            if let Some(ref prev_uid) = existing_usab_id
+                && row.usab_id.as_deref() != Some(prev_uid.as_str())
+            {
+                return Err(anyhow!(
+                    "club_player_key '{}' is already linked to usab_id '{}'; refusing to reassign or unlink to '{:?}' automatically",
+                    row.club_player_key,
+                    prev_uid,
+                    row.usab_id
+                ));
+            }
             let c_clubs: Vec<String> =
                 serde_json::from_str(&col_str(club_r, 2)?).unwrap_or_default();
             let c_states: Vec<String> =
                 serde_json::from_str(&col_str(club_r, 3)?).unwrap_or_default();
-            conn.exec(
+            let update_sql = if existing_usab_id.is_some() {
+                // Preserve synced USAB player's official name when already linked
+                "UPDATE dbo.players SET \
+                 gender = COALESCE(gender, @gender), \
+                 clubs_json = @clubs, \
+                 states_json = @states, \
+                 est_birth_year = COALESCE(est_birth_year, @birth_year) \
+                 WHERE player_id = @pid;"
+            } else {
                 "UPDATE dbo.players SET \
                  name = @name, \
                  usab_id = COALESCE(@usab_id, usab_id), \
@@ -410,7 +466,23 @@ pub async fn upsert_club_player(conn: &mut DbConn, row: &ClubPlayerCsvRow) -> Re
                  clubs_json = @clubs, \
                  states_json = @states, \
                  est_birth_year = COALESCE(@birth_year, est_birth_year) \
-                 WHERE player_id = @pid;",
+                 WHERE player_id = @pid;"
+            };
+            let params = if existing_usab_id.is_some() {
+                vec![
+                    p_opt_str("@gender", row.gender.as_deref()),
+                    p_str(
+                        "@clubs",
+                        serde_json::to_string(&merge_string_lists(&c_clubs, &club_list))?,
+                    ),
+                    p_str(
+                        "@states",
+                        serde_json::to_string(&merge_string_lists(&c_states, &state_list))?,
+                    ),
+                    p_opt_i32("@birth_year", row.est_birth_year),
+                    p_i64("@pid", club_pid),
+                ]
+            } else {
                 vec![
                     p_str("@name", &row.name),
                     p_opt_str("@usab_id", row.usab_id.as_deref()),
@@ -425,9 +497,9 @@ pub async fn upsert_club_player(conn: &mut DbConn, row: &ClubPlayerCsvRow) -> Re
                     ),
                     p_opt_i32("@birth_year", row.est_birth_year),
                     p_i64("@pid", club_pid),
-                ],
-            )
-            .await?;
+                ]
+            };
+            conn.exec(update_sql, params).await?;
             Ok(club_pid)
         }
         // Case 4: Brand new club player
@@ -456,32 +528,28 @@ pub async fn upsert_club_player(conn: &mut DbConn, row: &ClubPlayerCsvRow) -> Re
 }
 
 pub async fn load_all_tournaments(conn: &mut DbConn) -> Result<Vec<Tournament>> {
-    let rows = conn
-        .query(
-            "SELECT tournament_id, source, name, tournament_type, start_date, end_date, \
-             region, city, state, wl_checksum_sha256, CONVERT(NVARCHAR(32), last_synced_at, 126) \
-             FROM dbo.tournaments ORDER BY tournament_id ASC;",
-            vec![],
-        )
-        .await?;
-
-    let mut out = Vec::with_capacity(rows.len());
-    for r in rows {
-        out.push(Tournament {
-            tournament_id: col_i64(&r, 0)?,
-            source: MatchSource::from_str(&col_str(&r, 1)?).map_err(|e| anyhow!(e))?,
-            name: col_str(&r, 2)?,
-            tournament_type: col_opt_str(&r, 3)?,
-            start_date: col_opt_date(&r, 4)?,
-            end_date: col_opt_date(&r, 5)?,
-            region: col_opt_str(&r, 6)?,
-            city: col_opt_str(&r, 7)?,
-            state: col_opt_str(&r, 8)?,
-            wl_checksum_sha256: col_opt_str(&r, 9)?,
-            last_synced_at: col_opt_datetime(&r, 10)?,
-        });
-    }
-    Ok(out)
+    conn.query_map(
+        "SELECT tournament_id, source, name, tournament_type, start_date, end_date, \
+         region, city, state, wl_checksum_sha256, CONVERT(NVARCHAR(32), last_synced_at, 126) \
+         FROM dbo.tournaments ORDER BY tournament_id ASC;",
+        vec![],
+        |r| {
+            Ok(Tournament {
+                tournament_id: col_i64(r, 0)?,
+                source: MatchSource::from_str(&col_str(r, 1)?).map_err(|e| anyhow!(e))?,
+                name: col_str(r, 2)?,
+                tournament_type: col_opt_str(r, 3)?,
+                start_date: col_opt_date(r, 4)?,
+                end_date: col_opt_date(r, 5)?,
+                region: col_opt_str(r, 6)?,
+                city: col_opt_str(r, 7)?,
+                state: col_opt_str(r, 8)?,
+                wl_checksum_sha256: col_opt_str(r, 9)?,
+                last_synced_at: col_opt_datetime(r, 10)?,
+            })
+        },
+    )
+    .await
 }
 
 pub async fn upsert_tournament(conn: &mut DbConn, t: &Tournament) -> Result<()> {
@@ -521,45 +589,154 @@ pub async fn upsert_tournament(conn: &mut DbConn, t: &Tournament) -> Result<()> 
 }
 
 pub async fn load_all_matches(conn: &mut DbConn) -> Result<Vec<MatchRecord>> {
+    // Stream directly into `MatchRecord` without SQL `ORDER BY` (both `replay` and `RankingsCache`
+    // sort deterministically in Rust, avoiding Azure SQL tempdb sort pressure and raw row buffering).
+    conn.query_map(
+        "SELECT match_id, source, match_fingerprint, external_key, tournament_id, club_event, \
+         played_date, discipline, category, age_group, round_name, round_order, \
+         team_a_p1, team_a_p2, team_b_p1, team_b_p2, winner_side, raw_score, status, \
+         duration_minutes, CONVERT(NVARCHAR(32), updated_at, 126) \
+         FROM dbo.matches;",
+        vec![],
+        |r| {
+            Ok(MatchRecord {
+                match_id: col_i64(r, 0)?,
+                source: MatchSource::from_str(&col_str(r, 1)?).map_err(|e| anyhow!(e))?,
+                match_fingerprint: col_str(r, 2)?,
+                external_key: col_opt_str(r, 3)?,
+                tournament_id: col_opt_i64(r, 4)?,
+                club_event: col_opt_str(r, 5)?,
+                played_date: col_date(r, 6)?,
+                discipline: Discipline::from_str(&col_str(r, 7)?).map_err(|e| anyhow!(e))?,
+                category: col_opt_str(r, 8)?,
+                age_group: col_opt_str(r, 9)?,
+                round_name: col_opt_str(r, 10)?,
+                round_order: col_i32(r, 11)?,
+                team_a_p1: col_i64(r, 12)?,
+                team_a_p2: col_opt_i64(r, 13)?,
+                team_b_p1: col_i64(r, 14)?,
+                team_b_p2: col_opt_i64(r, 15)?,
+                winner_side: WinnerSide::from_str(&col_str(r, 16)?).map_err(|e| anyhow!(e))?,
+                raw_score: col_opt_str(r, 17)?,
+                status: MatchStatus::from_str(&col_str(r, 18)?).map_err(|e| anyhow!(e))?,
+                duration_minutes: col_opt_i32(r, 19)?,
+                updated_at: col_opt_datetime(r, 20)?.unwrap_or_else(chrono::Utc::now),
+            })
+        },
+    )
+    .await
+}
+
+#[derive(Debug, Clone)]
+pub struct ActiveUsabMatchRef {
+    pub match_id: i64,
+    pub tournament_id: i64,
+    pub match_fingerprint: String,
+    pub team_a_p1: i64,
+    pub team_a_p2: Option<i64>,
+    pub team_b_p1: i64,
+    pub team_b_p2: Option<i64>,
+}
+
+impl ActiveUsabMatchRef {
+    pub fn all_player_ids(&self) -> Vec<i64> {
+        let mut ids = vec![self.team_a_p1];
+        if let Some(a2) = self.team_a_p2 {
+            ids.push(a2);
+        }
+        ids.push(self.team_b_p1);
+        if let Some(b2) = self.team_b_p2 {
+            ids.push(b2);
+        }
+        ids
+    }
+}
+
+/// Narrow projection of active USAB matches for Step 5 nullification detection (avoids loading
+/// full `MatchRecord` rows into RAM during daily sync).
+pub async fn load_active_usab_matches_for_nullification(
+    conn: &mut DbConn,
+) -> Result<Vec<ActiveUsabMatchRef>> {
+    conn.query_map(
+        "SELECT match_id, tournament_id, match_fingerprint, team_a_p1, team_a_p2, team_b_p1, team_b_p2 \
+         FROM dbo.matches \
+         WHERE source = N'usab' AND status <> N'nullified' AND tournament_id IS NOT NULL;",
+        vec![],
+        |r| {
+            Ok(ActiveUsabMatchRef {
+                match_id: col_i64(r, 0)?,
+                tournament_id: col_i64(r, 1)?,
+                match_fingerprint: col_str(r, 2)?,
+                team_a_p1: col_i64(r, 3)?,
+                team_a_p2: col_opt_i64(r, 4)?,
+                team_b_p1: col_i64(r, 5)?,
+                team_b_p2: col_opt_i64(r, 6)?,
+            })
+        },
+    )
+    .await
+}
+
+/// Compact map of existing USAB matches `(match_fingerprint -> (winner_side, raw_score, status))`
+/// so sync Step 4 can skip redundant `SELECT` round-trips for unchanged historical matches.
+pub async fn load_existing_usab_match_states(
+    conn: &mut DbConn,
+) -> Result<HashMap<String, (WinnerSide, Option<String>, MatchStatus)>> {
     let rows = conn
-        .query(
-            "SELECT match_id, source, match_fingerprint, external_key, tournament_id, club_event, \
-             played_date, discipline, category, age_group, round_name, round_order, \
-             team_a_p1, team_a_p2, team_b_p1, team_b_p2, winner_side, raw_score, status, \
-             duration_minutes, CONVERT(NVARCHAR(32), updated_at, 126) \
-             FROM dbo.matches \
-             ORDER BY played_date ASC, source ASC, ISNULL(tournament_id, 0) ASC, round_order ASC, match_id ASC;",
+        .query_map(
+            "SELECT match_fingerprint, winner_side, raw_score, status \
+             FROM dbo.matches WHERE source = N'usab';",
             vec![],
+            |r| {
+                Ok((
+                    col_str(r, 0)?,
+                    (
+                        WinnerSide::from_str(&col_str(r, 1)?).map_err(|e| anyhow!(e))?,
+                        col_opt_str(r, 2)?,
+                        MatchStatus::from_str(&col_str(r, 3)?).map_err(|e| anyhow!(e))?,
+                    ),
+                ))
+            },
         )
         .await?;
+    Ok(rows.into_iter().collect())
+}
 
-    let mut out = Vec::with_capacity(rows.len());
-    for r in rows {
-        out.push(MatchRecord {
-            match_id: col_i64(&r, 0)?,
-            source: MatchSource::from_str(&col_str(&r, 1)?).map_err(|e| anyhow!(e))?,
-            match_fingerprint: col_str(&r, 2)?,
-            external_key: col_opt_str(&r, 3)?,
-            tournament_id: col_opt_i64(&r, 4)?,
-            club_event: col_opt_str(&r, 5)?,
-            played_date: col_date(&r, 6)?,
-            discipline: Discipline::from_str(&col_str(&r, 7)?).map_err(|e| anyhow!(e))?,
-            category: col_opt_str(&r, 8)?,
-            age_group: col_opt_str(&r, 9)?,
-            round_name: col_opt_str(&r, 10)?,
-            round_order: col_i32(&r, 11)?,
-            team_a_p1: col_i64(&r, 12)?,
-            team_a_p2: col_opt_i64(&r, 13)?,
-            team_b_p1: col_i64(&r, 14)?,
-            team_b_p2: col_opt_i64(&r, 15)?,
-            winner_side: WinnerSide::from_str(&col_str(&r, 16)?).map_err(|e| anyhow!(e))?,
-            raw_score: col_opt_str(&r, 17)?,
-            status: MatchStatus::from_str(&col_str(&r, 18)?).map_err(|e| anyhow!(e))?,
-            duration_minutes: col_opt_i32(&r, 19)?,
-            updated_at: col_opt_datetime(&r, 20)?.unwrap_or_else(chrono::Utc::now),
-        });
-    }
-    Ok(out)
+/// Acquire a session-scoped SQL Server application lock (`sp_getapplock`) to prevent concurrent
+/// startup recompute and daily sync jobs from colliding across overlapping container revisions.
+pub async fn try_acquire_app_lock(
+    conn: &mut DbConn,
+    resource: &str,
+    timeout_ms: i32,
+) -> Result<bool> {
+    let rows = conn
+        .query(
+            "DECLARE @rc INT; \
+             EXEC @rc = sp_getapplock \
+                 @Resource = @res, \
+                 @LockMode = N'Exclusive', \
+                 @LockOwner = N'Session', \
+                 @LockTimeout = @timeout_ms; \
+             SELECT @rc;",
+            vec![p_str("@res", resource), p_i32("@timeout_ms", timeout_ms)],
+        )
+        .await?;
+    let rc = rows
+        .first()
+        .map(|r| col_i32(r, 0))
+        .transpose()?
+        .unwrap_or(-999);
+    // >= 0 means lock granted (0 = immediate, 1 = granted after wait)
+    Ok(rc >= 0)
+}
+
+/// Release a previously acquired session-scoped SQL Server application lock.
+pub async fn release_app_lock(conn: &mut DbConn, resource: &str) -> Result<()> {
+    conn.exec(
+        "EXEC sp_releaseapplock @Resource = @res, @LockOwner = N'Session';",
+        vec![p_str("@res", resource)],
+    )
+    .await
 }
 
 /// Upsert a match by `(source, match_fingerprint)`.
@@ -634,7 +811,20 @@ pub async fn upsert_match(conn: &mut DbConn, input: &UpsertMatchInput) -> Result
             })
             .to_string();
 
-            conn.exec(
+            let update_sql = if input.source == MatchSource::Club {
+                "UPDATE dbo.matches SET \
+                 club_event = @club_ev, \
+                 played_date = CAST(@pdate AS DATE), \
+                 discipline = @disc, \
+                 round_name = @rname, \
+                 team_a_p1 = @a1, team_a_p2 = @a2, team_b_p1 = @b1, team_b_p2 = @b2, \
+                 winner_side = @winner, raw_score = @score, status = @status, \
+                 duration_minutes = COALESCE(@dur, duration_minutes), \
+                 updated_at = SYSUTCDATETIME() \
+                 WHERE match_id = @mid; \
+                 INSERT INTO dbo.match_audit_log (match_id, change_type, old_payload_json, new_payload_json) \
+                 VALUES (@mid, N'score_or_status_changed', @old_json, @new_json);"
+            } else {
                 "UPDATE dbo.matches SET \
                  club_event = COALESCE(@club_ev, club_event), \
                  played_date = CAST(@pdate AS DATE), \
@@ -646,7 +836,11 @@ pub async fn upsert_match(conn: &mut DbConn, input: &UpsertMatchInput) -> Result
                  updated_at = SYSUTCDATETIME() \
                  WHERE match_id = @mid; \
                  INSERT INTO dbo.match_audit_log (match_id, change_type, old_payload_json, new_payload_json) \
-                 VALUES (@mid, N'score_or_status_changed', @old_json, @new_json);",
+                 VALUES (@mid, N'score_or_status_changed', @old_json, @new_json);"
+            };
+
+            conn.exec(
+                update_sql,
                 vec![
                     p_opt_str("@club_ev", input.club_event.as_deref()),
                     p_str("@pdate", &date_str),
@@ -830,90 +1024,99 @@ pub async fn replace_ratings_and_history(
         )
         .await?;
 
-        const RATING_BATCH: usize = 200;
-        for chunk in ratings.chunks(RATING_BATCH) {
-            let mut sql = String::from(
-                "INSERT INTO dbo.player_ratings \
-                 (rating_set, discipline, player_id, mu, sigma, ordinal, matches_played, wins, \
-                  losses, last_match_date, last_delta_ordinal, is_provisional, rank_overall) VALUES ",
-            );
-            for (idx, r) in chunk.iter().enumerate() {
-                if !r.mu.is_finite()
-                    || !r.sigma.is_finite()
-                    || !r.ordinal.is_finite()
-                    || !r.last_delta_ordinal.is_finite()
-                {
-                    return Err(anyhow!(
-                        "non-finite rating float for player_id={}",
-                        r.player_id
+        // Pack up to 1,000 rows per T-SQL VALUES clause and up to 5 INSERT statements (5,000 rows)
+        // per network round-trip to keep Azure SQL Serverless recompute persistence fast.
+        const VALUES_LIMIT: usize = 1000;
+        const RATING_EXEC_BATCH: usize = 3000;
+        for exec_chunk in ratings.chunks(RATING_EXEC_BATCH) {
+            let mut sql = String::with_capacity(exec_chunk.len() * 140);
+            for chunk in exec_chunk.chunks(VALUES_LIMIT) {
+                sql.push_str(
+                    "INSERT INTO dbo.player_ratings \
+                     (rating_set, discipline, player_id, mu, sigma, ordinal, matches_played, wins, \
+                      losses, last_match_date, last_delta_ordinal, is_provisional, rank_overall) VALUES ",
+                );
+                for (idx, r) in chunk.iter().enumerate() {
+                    if !r.mu.is_finite()
+                        || !r.sigma.is_finite()
+                        || !r.ordinal.is_finite()
+                        || !r.last_delta_ordinal.is_finite()
+                    {
+                        return Err(anyhow!(
+                            "non-finite rating float for player_id={}",
+                            r.player_id
+                        ));
+                    }
+                    if idx > 0 {
+                        sql.push(',');
+                    }
+                    let date_sql = match r.last_match_date {
+                        Some(d) => format!("'{}'", d.format("%Y-%m-%d")),
+                        None => "NULL".to_string(),
+                    };
+                    sql.push_str(&format!(
+                        "({},{},{},{:.12},{:.12},{:.12},{},{},{},{},{:.12},{},{})",
+                        sql_nvarchar_literal(r.rating_set.as_str()),
+                        sql_nvarchar_literal(r.discipline.as_str()),
+                        r.player_id,
+                        r.mu,
+                        r.sigma,
+                        r.ordinal,
+                        r.matches_played,
+                        r.wins,
+                        r.losses,
+                        date_sql,
+                        r.last_delta_ordinal,
+                        if r.is_provisional { 1 } else { 0 },
+                        r.rank_overall,
                     ));
                 }
-                if idx > 0 {
-                    sql.push(',');
-                }
-                let date_sql = match r.last_match_date {
-                    Some(d) => format!("'{}'", d.format("%Y-%m-%d")),
-                    None => "NULL".to_string(),
-                };
-                sql.push_str(&format!(
-                    "({},{},{},{:.12},{:.12},{:.12},{},{},{},{},{:.12},{},{})",
-                    sql_nvarchar_literal(r.rating_set.as_str()),
-                    sql_nvarchar_literal(r.discipline.as_str()),
-                    r.player_id,
-                    r.mu,
-                    r.sigma,
-                    r.ordinal,
-                    r.matches_played,
-                    r.wins,
-                    r.losses,
-                    date_sql,
-                    r.last_delta_ordinal,
-                    if r.is_provisional { 1 } else { 0 },
-                    r.rank_overall,
-                ));
+                sql.push(';');
             }
-            sql.push(';');
             conn.exec(sql, vec![])
                 .await
                 .context("failed inserting player_ratings batch")?;
         }
 
-        const HISTORY_BATCH: usize = 250;
-        for chunk in history.chunks(HISTORY_BATCH) {
-            let mut sql = String::from(
-                "INSERT INTO dbo.rating_history \
-                 (rating_set, discipline, player_id, match_id, played_date, \
-                  mu_after, sigma_after, ordinal_after, delta_ordinal) VALUES ",
-            );
-            for (idx, h) in chunk.iter().enumerate() {
-                if !h.mu_after.is_finite()
-                    || !h.sigma_after.is_finite()
-                    || !h.ordinal_after.is_finite()
-                    || !h.delta_ordinal.is_finite()
-                {
-                    return Err(anyhow!(
-                        "non-finite history float for player_id={} match_id={}",
+        const HISTORY_EXEC_BATCH: usize = 5000;
+        for exec_chunk in history.chunks(HISTORY_EXEC_BATCH) {
+            let mut sql = String::with_capacity(exec_chunk.len() * 120);
+            for chunk in exec_chunk.chunks(VALUES_LIMIT) {
+                sql.push_str(
+                    "INSERT INTO dbo.rating_history \
+                     (rating_set, discipline, player_id, match_id, played_date, \
+                      mu_after, sigma_after, ordinal_after, delta_ordinal) VALUES ",
+                );
+                for (idx, h) in chunk.iter().enumerate() {
+                    if !h.mu_after.is_finite()
+                        || !h.sigma_after.is_finite()
+                        || !h.ordinal_after.is_finite()
+                        || !h.delta_ordinal.is_finite()
+                    {
+                        return Err(anyhow!(
+                            "non-finite history float for player_id={} match_id={}",
+                            h.player_id,
+                            h.match_id
+                        ));
+                    }
+                    if idx > 0 {
+                        sql.push(',');
+                    }
+                    sql.push_str(&format!(
+                        "({},{},{},{},'{}',{:.12},{:.12},{:.12},{:.12})",
+                        sql_nvarchar_literal(h.rating_set.as_str()),
+                        sql_nvarchar_literal(h.discipline.as_str()),
                         h.player_id,
-                        h.match_id
+                        h.match_id,
+                        h.played_date.format("%Y-%m-%d"),
+                        h.mu_after,
+                        h.sigma_after,
+                        h.ordinal_after,
+                        h.delta_ordinal,
                     ));
                 }
-                if idx > 0 {
-                    sql.push(',');
-                }
-                sql.push_str(&format!(
-                    "({},{},{},{},'{}',{:.12},{:.12},{:.12},{:.12})",
-                    sql_nvarchar_literal(h.rating_set.as_str()),
-                    sql_nvarchar_literal(h.discipline.as_str()),
-                    h.player_id,
-                    h.match_id,
-                    h.played_date.format("%Y-%m-%d"),
-                    h.mu_after,
-                    h.sigma_after,
-                    h.ordinal_after,
-                    h.delta_ordinal,
-                ));
+                sql.push(';');
             }
-            sql.push(';');
             conn.exec(sql, vec![])
                 .await
                 .context("failed inserting rating_history batch")?;
@@ -933,55 +1136,51 @@ pub async fn replace_ratings_and_history(
 }
 
 pub async fn load_all_ratings(conn: &mut DbConn) -> Result<Vec<PlayerRating>> {
-    let rows = conn
-        .query(
-            "SELECT rating_set, discipline, player_id, mu, sigma, ordinal, matches_played, \
-             wins, losses, last_match_date, last_delta_ordinal, is_provisional, rank_overall \
-             FROM dbo.player_ratings \
-             ORDER BY rating_set ASC, discipline ASC, rank_overall ASC;",
-            vec![],
-        )
-        .await?;
-
-    let mut out = Vec::with_capacity(rows.len());
-    for r in rows {
-        out.push(PlayerRating {
-            rating_set: RatingSet::from_str(&col_str(&r, 0)?).map_err(|e| anyhow!(e))?,
-            discipline: Discipline::from_str(&col_str(&r, 1)?).map_err(|e| anyhow!(e))?,
-            player_id: col_i64(&r, 2)?,
-            mu: col_f64(&r, 3)?,
-            sigma: col_f64(&r, 4)?,
-            ordinal: col_f64(&r, 5)?,
-            matches_played: col_i32(&r, 6)?,
-            wins: col_i32(&r, 7)?,
-            losses: col_i32(&r, 8)?,
-            last_match_date: col_opt_date(&r, 9)?,
-            last_delta_ordinal: col_f64(&r, 10)?,
-            is_provisional: col_bool(&r, 11)?,
-            rank_overall: col_i32(&r, 12)?,
-        });
-    }
-    Ok(out)
+    conn.query_map(
+        "SELECT rating_set, discipline, player_id, mu, sigma, ordinal, matches_played, \
+         wins, losses, last_match_date, last_delta_ordinal, is_provisional, rank_overall \
+         FROM dbo.player_ratings;",
+        vec![],
+        |r| {
+            Ok(PlayerRating {
+                rating_set: RatingSet::from_str(&col_str(r, 0)?).map_err(|e| anyhow!(e))?,
+                discipline: Discipline::from_str(&col_str(r, 1)?).map_err(|e| anyhow!(e))?,
+                player_id: col_i64(r, 2)?,
+                mu: col_f64(r, 3)?,
+                sigma: col_f64(r, 4)?,
+                ordinal: col_f64(r, 5)?,
+                matches_played: col_i32(r, 6)?,
+                wins: col_i32(r, 7)?,
+                losses: col_i32(r, 8)?,
+                last_match_date: col_opt_date(r, 9)?,
+                last_delta_ordinal: col_f64(r, 10)?,
+                is_provisional: col_bool(r, 11)?,
+                rank_overall: col_i32(r, 12)?,
+            })
+        },
+    )
+    .await
 }
 
 pub async fn load_all_rating_history(conn: &mut DbConn) -> Result<Vec<RatingHistoryPoint>> {
+    // Stream without SQL `ORDER BY` (avoids sorting ~427k+ rows in Azure SQL tempdb;
+    // `RankingsCache::from_snapshot` sorts each player's history in exact deterministic replay order).
     conn.query_map(
         "SELECT rating_set, discipline, player_id, match_id, played_date, \
          mu_after, sigma_after, ordinal_after, delta_ordinal \
-         FROM dbo.rating_history \
-         ORDER BY played_date ASC, match_id ASC;",
+         FROM dbo.rating_history;",
         vec![],
         |r| {
             Ok(RatingHistoryPoint {
-                rating_set: RatingSet::from_str(&col_str(&r, 0)?).map_err(|e| anyhow!(e))?,
-                discipline: Discipline::from_str(&col_str(&r, 1)?).map_err(|e| anyhow!(e))?,
-                player_id: col_i64(&r, 2)?,
-                match_id: col_i64(&r, 3)?,
-                played_date: col_date(&r, 4)?,
-                mu_after: col_f64(&r, 5)?,
-                sigma_after: col_f64(&r, 6)?,
-                ordinal_after: col_f64(&r, 7)?,
-                delta_ordinal: col_f64(&r, 8)?,
+                rating_set: RatingSet::from_str(&col_str(r, 0)?).map_err(|e| anyhow!(e))?,
+                discipline: Discipline::from_str(&col_str(r, 1)?).map_err(|e| anyhow!(e))?,
+                player_id: col_i64(r, 2)?,
+                match_id: col_i64(r, 3)?,
+                played_date: col_date(r, 4)?,
+                mu_after: col_f64(r, 5)?,
+                sigma_after: col_f64(r, 6)?,
+                ordinal_after: col_f64(r, 7)?,
+                delta_ordinal: col_f64(r, 8)?,
             })
         },
     )

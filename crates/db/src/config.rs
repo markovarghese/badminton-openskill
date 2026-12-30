@@ -3,10 +3,11 @@ use mssql_tds::connection::client_context::ClientContext;
 use mssql_tds::connection::tds_client::TdsClient;
 use mssql_tds::connection_provider::tds_connection_provider::TdsConnectionProvider;
 use mssql_tds::core::EncryptionSetting;
+use std::fmt;
 use std::time::{Duration, Instant};
 use tracing::{info, warn};
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct DbConfig {
     pub data_source: String,
     pub database: String,
@@ -15,6 +16,20 @@ pub struct DbConfig {
     pub encrypt: EncryptionSetting,
     pub trust_server_certificate: bool,
     pub wake_retry_budget: Duration,
+}
+
+impl fmt::Debug for DbConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DbConfig")
+            .field("data_source", &self.data_source)
+            .field("database", &self.database)
+            .field("user", &self.user)
+            .field("password", &"[REDACTED]")
+            .field("encrypt", &self.encrypt)
+            .field("trust_server_certificate", &self.trust_server_certificate)
+            .field("wake_retry_budget", &self.wake_retry_budget)
+            .finish()
+    }
 }
 
 impl DbConfig {
@@ -230,37 +245,63 @@ fn parse_encrypt(val: &str) -> Result<EncryptionSetting> {
 fn split_connection_string_parts(raw: &str) -> Vec<String> {
     let mut parts = Vec::new();
     let mut cur = String::new();
+    let mut chars = raw.chars().peekable();
     let mut quote: Option<char> = None;
-    let mut brace_depth = 0usize;
+    let mut in_braces = false;
+    let mut at_value_start = false;
 
-    for ch in raw.chars() {
-        match quote {
-            Some(q) => {
-                cur.push(ch);
-                if ch == q {
-                    quote = None;
+    while let Some(ch) = chars.next() {
+        if let Some(q) = quote {
+            cur.push(ch);
+            if ch == q {
+                quote = None;
+            }
+            continue;
+        }
+        if in_braces {
+            cur.push(ch);
+            if ch == '}' {
+                if chars.peek() == Some(&'}') {
+                    // ODBC escaped `}}` inside `{...}`
+                    cur.push(chars.next().unwrap());
+                } else {
+                    in_braces = false;
                 }
             }
-            None if brace_depth > 0 => {
+            continue;
+        }
+
+        if at_value_start {
+            if ch.is_whitespace() {
                 cur.push(ch);
-                if ch == '}' {
-                    brace_depth -= 1;
-                }
+                continue;
             }
-            None => match ch {
-                ';' => {
-                    parts.push(std::mem::take(&mut cur));
-                }
+            at_value_start = false;
+            match ch {
                 '"' | '\'' => {
                     quote = Some(ch);
                     cur.push(ch);
+                    continue;
                 }
                 '{' => {
-                    brace_depth += 1;
+                    in_braces = true;
                     cur.push(ch);
+                    continue;
                 }
-                _ => cur.push(ch),
-            },
+                _ => {}
+            }
+        }
+
+        match ch {
+            ';' => {
+                parts.push(std::mem::take(&mut cur));
+                at_value_start = false;
+            }
+            '=' => {
+                cur.push(ch);
+                at_value_start = true;
+            }
+            _ => cur.push(ch),
         }
     }
     if !cur.is_empty() {
@@ -293,7 +334,6 @@ fn is_transient_wake_error(msg: &str) -> bool {
     lower.contains("40613")
         || lower.contains("40627")
         || lower.contains("40540")
-        || lower.contains("40615")
         || lower.contains("49918")
         || lower.contains("49919")
         || lower.contains("49920")
@@ -364,5 +404,22 @@ mod tests {
         .unwrap();
         assert_eq!(c.password, "Ab;cd;12!");
         assert_eq!(c.encrypt, EncryptionSetting::Strict);
+
+        // ODBC brace-escaped password with `}}` and `;`
+        let c_odbc = DbConfig::parse_connection_string(
+            "Server=tcp:db.example.com,1433;Initial Catalog=app;User ID=admin;Password={ab}};cd};Encrypt=On;",
+        )
+        .unwrap();
+        assert_eq!(c_odbc.password, "ab};cd");
+
+        // Debug output must redact password
+        let dbg = format!("{c:?}");
+        assert!(dbg.contains("[REDACTED]"));
+        assert!(!dbg.contains("Ab;cd;12!"));
+
+        // Firewall error 40615 must NOT be treated as transient serverless wake-up
+        assert!(!is_transient_wake_error(
+            "SQL error 40615: Cannot open server requested by the login. Client with IP address is not allowed"
+        ));
     }
 }

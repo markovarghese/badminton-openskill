@@ -4,14 +4,14 @@ use anyhow::Result;
 use chrono::{NaiveDate, Utc};
 use db::{
     DbConfig, DbConn, UpsertMatchInput, UpsertUsabPlayerInput, ensure_usab_player_stub,
-    load_all_matches, load_all_players, load_all_tournaments, load_sync_state, nullify_match,
-    update_sync_state, upsert_international_player, upsert_match, upsert_tournament,
-    upsert_usab_player,
+    load_active_usab_matches_for_nullification, load_all_players, load_all_tournaments,
+    load_existing_usab_match_states, load_sync_state, nullify_match, update_sync_state,
+    upsert_international_player, upsert_match, upsert_tournament, upsert_usab_player,
 };
 use domain::{
-    Discipline, MatchSource, MatchStatus, OpenSkillConfig, Tournament, canonicalize_teams,
-    compute_match_fingerprint, flip_score_string, make_international_key, parse_score,
-    round_to_order, strip_seeding_suffix,
+    Discipline, MatchSource, MatchStatus, OpenSkillConfig, Tournament, WinnerSide,
+    canonicalize_score_string, canonicalize_teams, compute_match_fingerprint,
+    make_international_key, normalize_name, parse_score, round_to_order, strip_seeding_suffix,
 };
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -159,6 +159,7 @@ pub async fn run_feathers_sync(
     let mut tournaments_checked = 0usize;
     let mut tournaments_changed = 0usize;
     let mut tournament_fetch_errors = 0usize;
+    let mut cleanly_fetched_tournaments: HashSet<i64> = HashSet::new();
     // Defer persisting new wl_checksum_sha256 until all affected domestic players succeed in Step 4.
     let mut pending_tournament_checksums: Vec<(Tournament, Vec<String>)> = Vec::new();
     // Map tournament_id -> (normalized_name -> country) so international doubles partners resolve
@@ -184,6 +185,7 @@ pub async fn run_feathers_sync(
             }
         };
         tournaments_checked += 1;
+        cleanly_fetched_tournaments.insert(detail.id);
 
         let checksum = compute_tournament_wl_checksum(&detail);
         let prev_checksum = existing_tournaments
@@ -199,7 +201,7 @@ pub async fn run_feathers_sync(
                 } else {
                     let c = p.country.trim();
                     if !c.is_empty() && !c.eq_ignore_ascii_case("USA") {
-                        let clean = strip_seeding_suffix(&p.name).to_ascii_lowercase();
+                        let clean = normalize_name(&p.name);
                         if !clean.is_empty() {
                             intl_map.insert(clean, c.to_ascii_uppercase());
                         }
@@ -219,7 +221,12 @@ pub async fn run_feathers_sync(
         let (city, state) = detail
             .venues
             .first()
-            .map(|v| (v.city.clone(), v.state.clone()))
+            .map(|v| {
+                (
+                    v.city.clone().or_else(|| summary.city.clone()),
+                    v.state.clone().or_else(|| summary.state.clone()),
+                )
+            })
             .unwrap_or_else(|| (summary.city.clone(), summary.state.clone()));
 
         let tourney_row = Tournament {
@@ -256,12 +263,37 @@ pub async fn run_feathers_sync(
         }
     }
 
+    // Seed player/international caches once from DB so rolling sweep + Step 4 avoid redundant lookups
+    let all_existing_players = load_all_players(&mut conn).await?;
+    let mut db_intl_country_fallback: HashMap<String, String> = HashMap::new();
+    let mut usab_pid_cache: HashMap<String, i64> = HashMap::new();
+    let mut intl_pid_cache: HashMap<String, i64> = HashMap::new();
+    for p in &all_existing_players {
+        if let Some(ref uid) = p.usab_id {
+            usab_pid_cache.insert(uid.clone(), p.player_id);
+        }
+        if let Some(ref ikey) = p.international_key {
+            intl_pid_cache.insert(ikey.clone(), p.player_id);
+        }
+        if p.is_international
+            && let Some(ref c) = p.country
+            && !c.eq_ignore_ascii_case("INTL")
+            && !c.eq_ignore_ascii_case("USA")
+        {
+            let norm = normalize_name(&p.name);
+            if !norm.is_empty() {
+                db_intl_country_fallback
+                    .entry(norm)
+                    .or_insert_with(|| c.to_ascii_uppercase());
+            }
+        }
+    }
+
     // Step 3: Add rolling sweep of active USAB players to catch score-only edits
     let mut rolling_cursor = sync_state.rolling_cursor_player_id.unwrap_or(0);
     if opts.rolling_sweep_limit > 0 && opts.limit_players.is_none() {
-        let all_players = load_all_players(&mut conn).await?;
-        let active_usab: Vec<_> = all_players
-            .into_iter()
+        let active_usab: Vec<_> = all_existing_players
+            .iter()
             .filter(|p| !p.is_international && !p.is_inactive && p.usab_id.is_some())
             .collect();
 
@@ -272,9 +304,10 @@ pub async fn run_feathers_sync(
                 break;
             }
             if let Some(ref uid) = p.usab_id {
-                affected_usab_ids.insert(uid.clone());
                 rolling_cursor = p.player_id;
-                picked += 1;
+                if affected_usab_ids.insert(uid.clone()) {
+                    picked += 1;
+                }
             }
         }
         if picked < opts.rolling_sweep_limit {
@@ -283,13 +316,15 @@ pub async fn run_feathers_sync(
                     break;
                 }
                 if let Some(ref uid) = p.usab_id {
-                    affected_usab_ids.insert(uid.clone());
                     rolling_cursor = p.player_id;
-                    picked += 1;
+                    if affected_usab_ids.insert(uid.clone()) {
+                        picked += 1;
+                    }
                 }
             }
         }
     }
+    drop(all_existing_players);
 
     let mut target_players: Vec<String> = affected_usab_ids.into_iter().collect();
     if let Some(limit_p) = opts.limit_players {
@@ -304,8 +339,7 @@ pub async fn run_feathers_sync(
     let mut matches_changed = 0usize;
     let mut refreshed_player_ids: HashSet<i64> = HashSet::new();
     let mut seen_fps_by_tournament: HashMap<i64, HashSet<String>> = HashMap::new();
-    let mut usab_pid_cache: HashMap<String, i64> = HashMap::new();
-    let mut intl_pid_cache: HashMap<String, i64> = HashMap::new();
+    let mut existing_usab_match_states = load_existing_usab_match_states(&mut conn).await?;
     let mut known_tournaments: HashSet<i64> = load_all_tournaments(&mut conn)
         .await?
         .into_iter()
@@ -388,8 +422,10 @@ pub async fn run_feathers_sync(
                         &profile.usab_id,
                         m,
                         intl_country_by_tournament.get(&pt.tournament_id),
+                        &db_intl_country_fallback,
                         &mut usab_pid_cache,
                         &mut intl_pid_cache,
+                        &mut existing_usab_match_states,
                     )
                     .await?
                     {
@@ -407,26 +443,28 @@ pub async fn run_feathers_sync(
         }
     }
 
+    // Drop match state cache before Step 5 / recompute to minimize peak RAM on 0.5 GiB containers
+    drop(existing_usab_match_states);
+
     // Step 5: Soft-nullification detection for vanished upstream matches
-    // If a previously synced USAB match in a touched tournament has ALL its domestic USAB
-    // participants refreshed in this sync pass AND did not appear on ANY of their profiles,
-    // mark status = 'nullified' (soft delete + audit log).
+    // Only run on full (non-limited) syncs and only for tournaments fetched cleanly in Step 2,
+    // so partial fetches or missing international country maps never cause false nullifications.
     let mut matches_nullified = 0usize;
-    if !refreshed_player_ids.is_empty() {
+    if !refreshed_player_ids.is_empty()
+        && opts.limit_players.is_none()
+        && opts.limit_tournaments.is_none()
+    {
         let player_is_intl: HashMap<i64, bool> = load_all_players(&mut conn)
             .await?
             .into_iter()
             .map(|p| (p.player_id, p.is_international))
             .collect();
-        let existing_matches = load_all_matches(&mut conn).await?;
+        let existing_matches = load_active_usab_matches_for_nullification(&mut conn).await?;
 
         for m in existing_matches {
-            if m.source != MatchSource::Usab || m.status == MatchStatus::Nullified {
+            if !cleanly_fetched_tournaments.contains(&m.tournament_id) {
                 continue;
             }
-            let Some(tid) = m.tournament_id else {
-                continue;
-            };
             let domestic_participants: Vec<i64> = m
                 .all_player_ids()
                 .into_iter()
@@ -442,7 +480,7 @@ pub async fn run_feathers_sync(
                 continue;
             }
             let was_seen = seen_fps_by_tournament
-                .get(&tid)
+                .get(&m.tournament_id)
                 .is_some_and(|fps| fps.contains(&m.match_fingerprint));
             if !was_seen {
                 nullify_match(
@@ -487,7 +525,9 @@ pub async fn run_feathers_sync(
         );
     }
     final_state.last_sync_completed_at = Some(Utc::now());
-    final_state.rolling_cursor_player_id = Some(rolling_cursor);
+    if player_fetch_errors == 0 {
+        final_state.rolling_cursor_player_id = Some(rolling_cursor);
+    }
     update_sync_state(&mut conn, &final_state).await?;
 
     info!(
@@ -524,8 +564,10 @@ async fn ingest_player_match(
     self_usab_id: &str,
     m: &FeathersPlayerMatch,
     tourney_intl_countries: Option<&HashMap<String, String>>,
+    db_intl_country_fallback: &HashMap<String, String>,
     usab_pid_cache: &mut HashMap<String, i64>,
     intl_pid_cache: &mut HashMap<String, i64>,
+    existing_usab_match_states: &mut HashMap<String, (WinnerSide, Option<String>, MatchStatus)>,
 ) -> Result<Option<(String, bool)>> {
     let result_upper = m.result.trim().to_ascii_uppercase();
     let self_won = match result_upper.as_str() {
@@ -556,9 +598,15 @@ async fn ingest_player_match(
             };
             (format!("usab:{partner_id}"), pid)
         } else {
-            let clean = strip_seeding_suffix(partner_name);
+            let clean = if partner_name.is_empty() {
+                format!("International {partner_id}")
+            } else {
+                strip_seeding_suffix(partner_name)
+            };
+            let norm = normalize_name(&clean);
             let country = tourney_intl_countries
-                .and_then(|map| map.get(&clean.to_ascii_lowercase()))
+                .and_then(|map| map.get(&norm))
+                .or_else(|| db_intl_country_fallback.get(&norm))
                 .cloned()
                 .unwrap_or_else(|| "INTL".to_string());
             let key = make_international_key(&clean, &country);
@@ -580,17 +628,25 @@ async fn ingest_player_match(
         self_side.push((pkey, ppid));
     }
 
-    // Resolve opponent side (split combined "A / B" string cleanly if opponent_names is missing)
-    let split_fallback_opps: Vec<&str> = if m.opponent.trim().is_empty() {
+    // Resolve opponent side (split combined "A / B" string cleanly without breaking seeding brackets like "[3/4]")
+    let split_fallback_opps: Vec<String> = if m.opponent.trim().is_empty() {
         Vec::new()
     } else if discipline == Discipline::Doubles {
-        m.opponent
-            .split('/')
-            .map(|s| s.trim())
-            .filter(|s| !s.is_empty())
-            .collect()
+        if m.opponent.contains(" / ") {
+            m.opponent
+                .split(" / ")
+                .map(strip_seeding_suffix)
+                .filter(|s| !s.is_empty())
+                .collect()
+        } else {
+            strip_seeding_suffix(&m.opponent)
+                .split('/')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect()
+        }
     } else {
-        vec![m.opponent.trim()]
+        vec![strip_seeding_suffix(&m.opponent)]
     };
 
     let opp_count = m
@@ -614,7 +670,7 @@ async fn ingest_player_match(
             .get(idx)
             .map(|s| s.trim())
             .filter(|s| !s.is_empty())
-            .or_else(|| split_fallback_opps.get(idx).copied())
+            .or_else(|| split_fallback_opps.get(idx).map(String::as_str))
             .unwrap_or("");
         let ocountry = m
             .opponent_countries
@@ -637,11 +693,13 @@ async fn ingest_player_match(
             } else {
                 strip_seeding_suffix(oname)
             };
+            let norm = normalize_name(&clean_name);
             let country = if !ocountry.is_empty() && !ocountry.eq_ignore_ascii_case("USA") {
                 ocountry.to_ascii_uppercase()
             } else {
                 tourney_intl_countries
-                    .and_then(|map| map.get(&clean_name.to_ascii_lowercase()))
+                    .and_then(|map| map.get(&norm))
+                    .or_else(|| db_intl_country_fallback.get(&norm))
                     .cloned()
                     .unwrap_or_else(|| "INTL".to_string())
             };
@@ -688,12 +746,8 @@ async fn ingest_player_match(
         played_date,
     );
 
-    // Orient score to winner-first
-    let oriented_score = if self_won {
-        m.score.trim().to_string()
-    } else {
-        flip_score_string(&m.score)
-    };
+    // Canonicalize & orient score winner-first identically from both winner and loser perspectives
+    let oriented_score = canonicalize_score_string(&m.score, !self_won);
 
     let status = match parse_score(&oriented_score) {
         Ok(parsed) => parsed.inferred_status(),
@@ -707,6 +761,21 @@ async fn ingest_player_match(
             }
         }
     };
+
+    let raw_score_opt = if oriented_score.is_empty() {
+        None
+    } else {
+        Some(oriented_score)
+    };
+
+    // Fast path: skip DB round-trip when this match already exists with identical winner/score/status
+    if let Some((prev_w, prev_sc, prev_st)) = existing_usab_match_states.get(&fp)
+        && *prev_w == winner_side
+        && *prev_sc == raw_score_opt
+        && *prev_st == status
+    {
+        return Ok(Some((fp, false)));
+    }
 
     let a1 = key_to_pid[&team_a_keys[0]];
     let a2 = team_a_keys.get(1).map(|k| key_to_pid[k]);
@@ -740,17 +809,14 @@ async fn ingest_player_match(
             team_b_p1: b1,
             team_b_p2: b2,
             winner_side,
-            raw_score: if oriented_score.is_empty() {
-                None
-            } else {
-                Some(oriented_score)
-            },
+            raw_score: raw_score_opt.clone(),
             status,
             duration_minutes: m.duration_minutes,
         },
     )
     .await?;
 
+    existing_usab_match_states.insert(fp.clone(), (winner_side, raw_score_opt, status));
     Ok(Some((fp, changed)))
 }
 

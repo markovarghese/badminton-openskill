@@ -73,15 +73,15 @@ enum Commands {
         #[arg(long, default_value = "usab")]
         set: String,
         #[arg(long, default_value_t = 5)]
-        warmup: i32,
+        warmup: u32,
         #[arg(long)]
         eval_from: Option<NaiveDate>,
         #[arg(long)]
         eval_to: Option<NaiveDate>,
         /// Score margin threshold (omit or pass --no-margin for pure W/L)
-        #[arg(long)]
+        #[arg(long, conflicts_with = "no_margin")]
         margin: Option<f64>,
-        #[arg(long)]
+        #[arg(long, conflicts_with = "margin")]
         no_margin: bool,
         #[arg(long)]
         tau: Option<f64>,
@@ -108,7 +108,7 @@ enum Commands {
         #[arg(long, default_value = "usab")]
         set: String,
         #[arg(long, default_value_t = 5)]
-        warmup: i32,
+        warmup: u32,
         #[arg(long, default_value = "2021-01-01")]
         val_from: NaiveDate,
         #[arg(long, default_value = "2024-12-31")]
@@ -126,7 +126,7 @@ enum Commands {
         #[arg(long, default_value = "usab")]
         set: String,
         #[arg(long, default_value_t = 5)]
-        warmup: i32,
+        warmup: u32,
         /// Output machine-readable JSON
         #[arg(long)]
         json: bool,
@@ -257,6 +257,18 @@ async fn main() -> Result<()> {
             test_to,
             json,
         } => {
+            if val_from > val_to {
+                return Err(anyhow!(
+                    "--val-from ({val_from}) must be <= --val-to ({val_to})"
+                ));
+            }
+            if let Some(tt) = test_to
+                && test_from > tt
+            {
+                return Err(anyhow!(
+                    "--test-from ({test_from}) must be <= --test-to ({tt})"
+                ));
+            }
             let rating_set = RatingSet::from_str(&set).map_err(|e| anyhow!(e))?;
             let db_cfg = DbConfig::from_env()?;
             let mut conn = DbConn::connect(&db_cfg).await?;
@@ -266,7 +278,7 @@ async fn main() -> Result<()> {
                 &inputs.matches,
                 &inputs.overrides,
                 rating_set,
-                warmup,
+                warmup as i32,
                 val_from,
                 val_to,
                 test_from,
@@ -290,7 +302,7 @@ async fn main() -> Result<()> {
                 &inputs.overrides,
                 &cfg,
                 rating_set,
-                warmup,
+                warmup as i32,
             );
             if json {
                 println!("{}", serde_json::to_string_pretty(&report)?);
@@ -314,11 +326,21 @@ async fn main() -> Result<()> {
             sweep,
             json,
         } => {
+            if let (Some(f), Some(t)) = (eval_from, eval_to)
+                && f > t
+            {
+                return Err(anyhow!("--eval-from ({f}) must be <= --eval-to ({t})"));
+            }
             let rating_set = RatingSet::from_str(&set).map_err(|e| anyhow!(e))?;
             if sweep {
                 let val_from = NaiveDate::from_ymd_opt(2021, 1, 1).unwrap();
                 let val_to = NaiveDate::from_ymd_opt(2024, 12, 31).unwrap();
                 let test_from = NaiveDate::from_ymd_opt(2025, 1, 1).unwrap();
+                if let Some(tt) = eval_to
+                    && test_from > tt
+                {
+                    return Err(anyhow!("--eval-to ({tt}) must be >= {test_from}"));
+                }
                 let db_cfg = DbConfig::from_env()?;
                 let mut conn = DbConn::connect(&db_cfg).await?;
                 let inputs = load_replay_inputs(&mut conn).await?;
@@ -327,7 +349,7 @@ async fn main() -> Result<()> {
                     &inputs.matches,
                     &inputs.overrides,
                     rating_set,
-                    warmup,
+                    warmup as i32,
                     val_from,
                     val_to,
                     test_from,
@@ -379,7 +401,7 @@ async fn main() -> Result<()> {
 
             let eval_opts = EvaluateOptions {
                 rating_set,
-                warmup_matches: warmup,
+                warmup_matches: warmup as i32,
                 eval_from,
                 eval_to,
             };

@@ -3,7 +3,7 @@ use chrono::NaiveDate;
 use domain::{
     Discipline, MatchOverride, MatchRecord, MatchSource, MatchStatus, OpenSkillConfig,
     OverrideAction, Player, PlayerRating, RatingHistoryPoint, RatingSet, WinnerSide,
-    compute_avg_margin, parse_score,
+    compute_avg_margin, normalize_club_score_for_winner, parse_score,
 };
 use std::collections::HashMap;
 
@@ -24,60 +24,66 @@ struct PlayerLadderState {
     last_delta_ordinal: f64,
 }
 
-/// Apply `match_overrides` onto a slice of matches in memory without mutating the source slice.
-pub fn apply_overrides(matches: &[MatchRecord], overrides: &[MatchOverride]) -> Vec<MatchRecord> {
+/// Apply `match_overrides` onto a mutable slice of matches in place (zero extra match-vec clone).
+pub fn apply_overrides_in_place(matches: &mut [MatchRecord], overrides: &[MatchOverride]) {
     if overrides.is_empty() {
-        return matches.to_vec();
+        return;
     }
     let mut by_key: HashMap<(MatchSource, &str), &MatchOverride> = HashMap::new();
     for ov in overrides {
         by_key.insert((ov.target_source, ov.target_key.as_str()), ov);
     }
 
-    matches
-        .iter()
-        .cloned()
-        .map(|mut m| {
-            let ov = by_key
-                .get(&(m.source, m.match_fingerprint.as_str()))
-                .copied()
-                .or_else(|| {
-                    m.external_key
-                        .as_deref()
-                        .and_then(|k| by_key.get(&(m.source, k)).copied())
-                });
+    for m in matches.iter_mut() {
+        let ov = by_key
+            .get(&(m.source, m.match_fingerprint.as_str()))
+            .copied()
+            .or_else(|| {
+                m.external_key
+                    .as_deref()
+                    .and_then(|k| by_key.get(&(m.source, k)).copied())
+            });
 
-            if let Some(ov) = ov {
-                match ov.action {
-                    OverrideAction::Nullify => {
-                        m.status = MatchStatus::Nullified;
+        if let Some(ov) = ov {
+            match ov.action {
+                OverrideAction::Nullify => {
+                    m.status = MatchStatus::Nullified;
+                }
+                OverrideAction::Restore => {
+                    if m.status == MatchStatus::Nullified {
+                        m.status = m
+                            .raw_score
+                            .as_deref()
+                            .and_then(|s| parse_score(s).ok())
+                            .map(|p| p.inferred_status())
+                            .unwrap_or(MatchStatus::Completed);
                     }
-                    OverrideAction::Restore => {
-                        if m.status == MatchStatus::Nullified {
-                            m.status = m
-                                .raw_score
-                                .as_deref()
-                                .and_then(|s| parse_score(s).ok())
-                                .map(|p| p.inferred_status())
-                                .unwrap_or(MatchStatus::Completed);
-                        }
+                }
+                OverrideAction::OverrideScore => {
+                    if let Some(w) = ov.new_winner {
+                        m.winner_side = w;
                     }
-                    OverrideAction::OverrideScore => {
-                        if let Some(w) = ov.new_winner {
-                            m.winner_side = w;
-                        }
-                        if let Some(ref sc) = ov.new_scores {
-                            m.raw_score = Some(sc.clone());
-                            if let Ok(parsed) = parse_score(sc) {
-                                m.status = parsed.inferred_status();
-                            }
+                    if let Some(ref sc) = ov.new_scores {
+                        let normalized =
+                            normalize_club_score_for_winner(sc, m.winner_side == WinnerSide::B);
+                        m.raw_score = Some(normalized.clone());
+                        if m.status != MatchStatus::Nullified
+                            && let Ok(parsed) = parse_score(&normalized)
+                        {
+                            m.status = parsed.inferred_status();
                         }
                     }
                 }
             }
-            m
-        })
-        .collect()
+        }
+    }
+}
+
+/// Apply `match_overrides` onto a slice of matches in memory without mutating the source slice.
+pub fn apply_overrides(matches: &[MatchRecord], overrides: &[MatchOverride]) -> Vec<MatchRecord> {
+    let mut cloned = matches.to_vec();
+    apply_overrides_in_place(&mut cloned, overrides);
+    cloned
 }
 
 /// Sort matches in the exact DB-independent deterministic chronological replay order:
@@ -128,14 +134,14 @@ pub fn match_openskill_scores(m: &MatchRecord) -> Option<[f64; 2]> {
     }
 }
 
-/// Run a deterministic full chronological replay across all 4 ladders:
-/// `(usab, singles)`, `(usab, doubles)`, `(club, singles)`, `(club, doubles)`.
-pub fn replay_all(
+/// Low-memory replay that mutates `matches` in place (avoiding cloning ~77k `MatchRecord`s)
+/// and returns only `(ratings, history)` for persistence/hydration.
+pub fn replay_ratings_in_place(
     players: &[Player],
-    matches: &[MatchRecord],
+    matches: &mut [MatchRecord],
     overrides: &[MatchOverride],
     config: &OpenSkillConfig,
-) -> ReplayOutput {
+) -> (Vec<PlayerRating>, Vec<RatingHistoryPoint>) {
     let intl_map: HashMap<i64, bool> = players
         .iter()
         .map(|p| (p.player_id, p.is_international))
@@ -145,11 +151,11 @@ pub fn replay_all(
         .map(|p| (p.player_id, p.stable_key()))
         .collect();
 
-    let mut effective_matches = apply_overrides(matches, overrides);
-    sort_matches_deterministically(&mut effective_matches);
+    apply_overrides_in_place(matches, overrides);
+    sort_matches_deterministically(matches);
 
     let mut ratings = Vec::new();
-    let mut history = Vec::new();
+    let mut history = Vec::with_capacity(matches.len().saturating_mul(6));
 
     for rating_set in [RatingSet::Usab, RatingSet::Club] {
         for discipline in [Discipline::Singles, Discipline::Doubles] {
@@ -158,13 +164,28 @@ pub fn replay_all(
                 discipline,
                 &intl_map,
                 &stable_key_map,
-                &effective_matches,
+                matches,
                 config,
             );
             ratings.append(&mut ladder_ratings);
             history.append(&mut ladder_history);
         }
     }
+
+    (ratings, history)
+}
+
+/// Run a deterministic full chronological replay across all 4 ladders:
+/// `(usab, singles)`, `(usab, doubles)`, `(club, singles)`, `(club, doubles)`.
+pub fn replay_all(
+    players: &[Player],
+    matches: &[MatchRecord],
+    overrides: &[MatchOverride],
+    config: &OpenSkillConfig,
+) -> ReplayOutput {
+    let mut effective_matches = matches.to_vec();
+    let (ratings, history) =
+        replay_ratings_in_place(players, &mut effective_matches, overrides, config);
 
     ReplayOutput {
         ratings,
@@ -222,8 +243,11 @@ fn replay_ladder(
             continue;
         }
 
-        // Guard against malformed doubles missing partner or upstream self-matches with duplicate player_id
+        // Guard against malformed team arity or upstream self-matches with duplicate player_id
         if discipline == Discipline::Doubles && (m.team_a_p2.is_none() || m.team_b_p2.is_none()) {
+            continue;
+        }
+        if discipline == Discipline::Singles && (m.team_a_p2.is_some() || m.team_b_p2.is_some()) {
             continue;
         }
         if has_duplicate_participants(m) {

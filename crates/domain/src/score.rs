@@ -146,7 +146,10 @@ fn normalize_marker_token(token: &str) -> String {
 
 fn strip_status_markers(raw: &str) -> String {
     let mut out = Vec::new();
-    for token in raw.split_whitespace() {
+    for token in raw.split(|c: char| c.is_whitespace() || c == ',' || c == ';') {
+        if token.is_empty() {
+            continue;
+        }
         let low = normalize_marker_token(token);
         if matches!(
             low.as_str(),
@@ -194,6 +197,48 @@ fn parse_game_pair(token: &str) -> Result<(u32, u32), ScoreParseError> {
     Ok((a, b))
 }
 
+/// Canonicalize a score string into a deterministic format (`"21-15, 21-12"`,
+/// `"21-15, 5-2 Ret."`, `"Walkover"`), optionally flipping every game pair (`a-b` -> `b-a`)
+/// so both winner and loser perspectives produce identical canonical strings.
+pub fn canonicalize_score_string(raw: &str, flip: bool) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    match parse_score(trimmed) {
+        Ok(ParsedScore::Walkover) => "Walkover".to_string(),
+        Ok(ParsedScore::Completed(games)) => games
+            .into_iter()
+            .map(|g| {
+                if flip {
+                    format!("{}-{}", g.loser_pts, g.winner_pts)
+                } else {
+                    format!("{}-{}", g.winner_pts, g.loser_pts)
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(", "),
+        Ok(ParsedScore::Retired(games)) => {
+            let formatted: Vec<String> = games
+                .into_iter()
+                .map(|g| {
+                    if flip {
+                        format!("{}-{}", g.loser_pts, g.winner_pts)
+                    } else {
+                        format!("{}-{}", g.winner_pts, g.loser_pts)
+                    }
+                })
+                .collect();
+            if formatted.is_empty() {
+                "Ret.".to_string()
+            } else {
+                format!("{} Ret.", formatted.join(", "))
+            }
+        }
+        _ => trimmed.to_string(),
+    }
+}
+
 /// Flip each `a-b` pair in a score string to `b-a` (used when reading a match from
 /// the losing player's perspective so canonical `raw_score` is always winner-first).
 pub fn flip_score_string(raw: &str) -> String {
@@ -203,23 +248,8 @@ pub fn flip_score_string(raw: &str) -> String {
     }
     match parse_score(trimmed) {
         Ok(ParsedScore::Walkover) => trimmed.to_string(),
-        Ok(ParsedScore::Completed(games)) => games
-            .into_iter()
-            .map(|g| format!("{}-{}", g.loser_pts, g.winner_pts))
-            .collect::<Vec<_>>()
-            .join(", "),
-        Ok(ParsedScore::Retired(games)) => {
-            let flipped: Vec<String> = games
-                .into_iter()
-                .map(|g| format!("{}-{}", g.loser_pts, g.winner_pts))
-                .collect();
-            if flipped.is_empty() {
-                "Ret.".to_string()
-            } else {
-                format!("{} Ret.", flipped.join(", "))
-            }
-        }
-        _ => trimmed.to_string(),
+        Ok(_) => canonicalize_score_string(trimmed, true),
+        Err(_) => trimmed.to_string(),
     }
 }
 
@@ -470,6 +500,30 @@ mod tests {
         assert_eq!(
             normalize_club_score_for_winner("15-21, 2-5 Ret.", true),
             "21-15, 5-2 Ret."
+        );
+        // Comma- and semicolon-attached Ret. markers must parse cleanly
+        assert_eq!(
+            parse_score("21-15,Ret.").unwrap(),
+            ParsedScore::Retired(vec![GameScore {
+                winner_pts: 21,
+                loser_pts: 15,
+            }])
+        );
+        assert_eq!(
+            parse_score("21-15;Retired").unwrap(),
+            ParsedScore::Retired(vec![GameScore {
+                winner_pts: 21,
+                loser_pts: 15,
+            }])
+        );
+        // Winner & loser canonicalization must produce bit-for-bit identical strings
+        assert_eq!(
+            canonicalize_score_string("21-15, 5-2 Retired", false),
+            canonicalize_score_string("15-21, 2-5 Injury", true)
+        );
+        assert_eq!(
+            canonicalize_score_string("21–15,21–12", false),
+            canonicalize_score_string("15-21, 12-21", true)
         );
     }
 

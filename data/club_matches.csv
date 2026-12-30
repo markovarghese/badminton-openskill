@@ -1,11 +1,1 @@
 match_key,played_date,club_event,discipline,team_a_p1,team_a_p2,team_b_p1,team_b_p2,winner,scores,status,notes
-club_2026_01,2026-11-15,Metro Friday Ladder,singles,club:alex_chen,,club:david_kim,,A,"21-16, 21-18",completed,Weekly ladder
-club_2026_02,2026-11-15,Metro Friday Ladder,singles,club:priya_nair,,club:sofia_patel,,A,"21-14, 18-21, 21-15",completed,Weekly ladder
-club_2026_03,2026-11-22,Metro Friday Ladder,singles,club:david_kim,,club:priya_nair,,B,"19-21, 21-17, 17-21",completed,Cross-gender ladder
-club_2026_04,2026-11-22,Metro Friday Ladder,doubles,club:alex_chen,club:priya_nair,club:david_kim,club:sofia_patel,A,"21-15, 21-12",completed,Mixed club doubles
-club_2026_05,2026-11-29,Metro Friday Ladder,singles,club:alex_chen,,club:priya_nair,,A,"21-19, 14-21, 21-18",completed,Close 3-setter
-club_2026_06,2026-12-06,Metro Friday Ladder,doubles,club:alex_chen,club:david_kim,club:priya_nair,club:sofia_patel,B,"21-19, 19-21, 18-21",completed,Open club doubles
-club_2026_07,2026-12-13,Metro Friday Ladder,singles,club:sofia_patel,,club:david_kim,,A,"21-18, 9-4 Ret.",retired,Ankle tweak in G2
-club_2026_08,2026-12-13,Metro Friday Ladder,singles,club:alex_chen,,club:sofia_patel,,A,Walkover,walkover,Schedule conflict
-club_2026_09,2026-12-21,Holiday Interclub,singles,usab:535119,,club:maya_lin,,A,"21-13, 21-15",completed,USAB-linked club match
-club_2026_10,2026-12-22,Holiday Interclub,singles,club:alex_chen,,usab:535119,,A,"21-17, 21-19",completed,Cross-graph bridge match

@@ -47,14 +47,18 @@ impl PlayerRef {
         let trimmed = raw.trim();
         if let Some(id) = trimmed.strip_prefix("usab:") {
             let id = id.trim();
-            if id.is_empty() {
-                return Err("empty usab player reference".to_string());
+            if id.is_empty() || id.len() > 32 || !id.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(format!(
+                    "invalid usab player reference '{trimmed}' (expected numeric usab:<digits>, <= 32 chars)"
+                ));
             }
             Ok(PlayerRef::Usab(id.to_string()))
         } else if let Some(key) = trimmed.strip_prefix("club:") {
             let key = key.trim();
-            if key.is_empty() {
-                return Err("empty club player reference".to_string());
+            if !is_valid_club_player_key(key) {
+                return Err(format!(
+                    "invalid club player reference '{trimmed}' (key must be 1..=64 ASCII [a-zA-Z0-9_-] chars)"
+                ));
             }
             Ok(PlayerRef::Club(key.to_string()))
         } else {
@@ -63,6 +67,36 @@ impl PlayerRef {
             ))
         }
     }
+}
+
+fn is_valid_club_player_key(key: &str) -> bool {
+    !key.is_empty()
+        && key.len() <= 64
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+fn is_valid_usab_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 32 && id.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn is_valid_sha256_hex(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn normalize_lf_bytes(bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\r' && i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
+            i += 1;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    out
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -153,11 +187,12 @@ pub fn load_and_validate_csv_dir(dir: &Path) -> Result<CsvBundle, Vec<CsvValidat
     for (name, path) in &files {
         match fs::read(path) {
             Ok(bytes) => {
+                let norm = normalize_lf_bytes(&bytes);
                 hasher.update(name.as_bytes());
                 hasher.update(b"\0");
-                hasher.update(&bytes);
+                hasher.update(&norm);
                 hasher.update(b"\0");
-                raw_contents.push(Some(bytes));
+                raw_contents.push(Some(norm));
             }
             Err(e) => {
                 errors.push(CsvValidationError::new(
@@ -209,6 +244,15 @@ pub fn load_and_validate_csv_dir(dir: &Path) -> Result<CsvBundle, Vec<CsvValidat
                 line,
                 "club_player_key cannot be empty",
             ));
+        } else if !is_valid_club_player_key(&raw.club_player_key) {
+            errors.push(CsvValidationError::new(
+                "club_players.csv",
+                line,
+                format!(
+                    "club_player_key '{}' must be 1..=64 ASCII [a-zA-Z0-9_-] characters",
+                    raw.club_player_key
+                ),
+            ));
         } else if !seen_club_keys.insert(raw.club_player_key.clone()) {
             errors.push(CsvValidationError::new(
                 "club_players.csv",
@@ -222,6 +266,12 @@ pub fn load_and_validate_csv_dir(dir: &Path) -> Result<CsvBundle, Vec<CsvValidat
                 "club_players.csv",
                 line,
                 "name cannot be empty",
+            ));
+        } else if raw.name.chars().count() > 200 {
+            errors.push(CsvValidationError::new(
+                "club_players.csv",
+                line,
+                "name exceeds maximum length of 200 characters",
             ));
         }
 
@@ -258,6 +308,16 @@ pub fn load_and_validate_csv_dir(dir: &Path) -> Result<CsvBundle, Vec<CsvValidat
         };
 
         let usab_id = if raw.usab_id.is_empty() {
+            None
+        } else if !is_valid_usab_id(&raw.usab_id) {
+            errors.push(CsvValidationError::new(
+                "club_players.csv",
+                line,
+                format!(
+                    "invalid usab_id '{}' (expected numeric digits only, <= 32 chars; omit 'usab:' prefix)",
+                    raw.usab_id
+                ),
+            ));
             None
         } else {
             if !seen_usab_ids.insert(raw.usab_id.clone()) {
@@ -309,11 +369,39 @@ pub fn load_and_validate_csv_dir(dir: &Path) -> Result<CsvBundle, Vec<CsvValidat
                 line,
                 "match_key cannot be empty",
             ));
+        } else if raw.match_key.chars().count() > 128 {
+            errors.push(CsvValidationError::new(
+                "club_matches.csv",
+                line,
+                "match_key exceeds maximum length of 128 characters",
+            ));
         } else if !seen_match_keys.insert(raw.match_key.clone()) {
             errors.push(CsvValidationError::new(
                 "club_matches.csv",
                 line,
                 format!("duplicate match_key '{}'", raw.match_key),
+            ));
+        }
+
+        if raw.club_event.chars().count() > 200 {
+            errors.push(CsvValidationError::new(
+                "club_matches.csv",
+                line,
+                "club_event exceeds maximum length of 200 characters",
+            ));
+        }
+        if raw.scores.chars().count() > 128 {
+            errors.push(CsvValidationError::new(
+                "club_matches.csv",
+                line,
+                "scores exceeds maximum length of 128 characters",
+            ));
+        }
+        if raw.notes.chars().count() > 128 {
+            errors.push(CsvValidationError::new(
+                "club_matches.csv",
+                line,
+                "notes exceeds maximum length of 128 characters",
             ));
         }
 
@@ -468,6 +556,7 @@ pub fn load_and_validate_csv_dir(dir: &Path) -> Result<CsvBundle, Vec<CsvValidat
                         && matches!(inferred, MatchStatus::Walkover | MatchStatus::Retired))
                         || (status == MatchStatus::Walkover
                             && matches!(inferred, MatchStatus::Completed | MatchStatus::Retired))
+                        || (status == MatchStatus::Retired && inferred == MatchStatus::Walkover)
                     {
                         errors.push(CsvValidationError::new(
                             "club_matches.csv",
@@ -477,6 +566,23 @@ pub fn load_and_validate_csv_dir(dir: &Path) -> Result<CsvBundle, Vec<CsvValidat
                                 status, raw.scores, inferred
                             ),
                         ));
+                    }
+                    if status == MatchStatus::Completed
+                        && winner == WinnerSide::A
+                        && let Some(games) = parsed.completed_games()
+                    {
+                        let a_games = games.iter().filter(|g| g.winner_pts > g.loser_pts).count();
+                        let b_games = games.iter().filter(|g| g.loser_pts > g.winner_pts).count();
+                        if b_games > a_games {
+                            errors.push(CsvValidationError::new(
+                                "club_matches.csv",
+                                line,
+                                format!(
+                                    "winner is 'A' but scores '{}' show side B won more games ({b_games}-{a_games})",
+                                    raw.scores
+                                ),
+                            ));
+                        }
                     }
                 }
             }
@@ -538,6 +644,37 @@ pub fn load_and_validate_csv_dir(dir: &Path) -> Result<CsvBundle, Vec<CsvValidat
             ));
             continue;
         }
+        if raw.target_key.chars().count() > 128 {
+            errors.push(CsvValidationError::new(
+                "match_overrides.csv",
+                line,
+                "target_key exceeds maximum length of 128 characters",
+            ));
+        }
+        if target_source == MatchSource::Usab && !is_valid_sha256_hex(&raw.target_key) {
+            errors.push(CsvValidationError::new(
+                "match_overrides.csv",
+                line,
+                format!(
+                    "usab override target_key '{}' must be a 64-character SHA-256 match_fingerprint",
+                    raw.target_key
+                ),
+            ));
+        }
+        if raw.new_scores.chars().count() > 128 {
+            errors.push(CsvValidationError::new(
+                "match_overrides.csv",
+                line,
+                "new_scores exceeds maximum length of 128 characters",
+            ));
+        }
+        if raw.reason.chars().count() > 500 {
+            errors.push(CsvValidationError::new(
+                "match_overrides.csv",
+                line,
+                "reason exceeds maximum length of 500 characters",
+            ));
+        }
 
         if !seen_override_targets.insert((target_source, raw.target_key.clone())) {
             errors.push(CsvValidationError::new(
@@ -596,6 +733,15 @@ pub fn load_and_validate_csv_dir(dir: &Path) -> Result<CsvBundle, Vec<CsvValidat
                 "override_score requires new_winner and/or new_scores",
             ));
         }
+        if matches!(action, OverrideAction::Nullify | OverrideAction::Restore)
+            && (new_winner.is_some() || new_scores.is_some())
+        {
+            errors.push(CsvValidationError::new(
+                "match_overrides.csv",
+                line,
+                format!("action '{action}' must leave new_winner and new_scores empty"),
+            ));
+        }
 
         match_overrides.push(MatchOverrideCsvRow {
             target_source,
@@ -646,10 +792,45 @@ mod tests {
             .join("data");
         let bundle =
             load_and_validate_csv_dir(&repo_data).expect("repo data/*.csv should be valid");
-        assert!(bundle.club_players.len() >= 5);
-        assert!(bundle.club_matches.len() >= 5);
         assert!(!bundle.bundle_sha256.is_empty());
-        // club_2026_03 had winner=B and Team A-B score "19-21, 21-17, 17-21" -> normalized winner-first
+    }
+
+    #[test]
+    fn validates_full_club_fixture_and_normalizes_team_b_scores() {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::write(
+            tmp.path().join("club_players.csv"),
+            "club_player_key,name,gender,club,state,est_birth_year,usab_id\n\
+             alex_chen,Alex Chen,M,Metro Badminton,TX,1994,\n\
+             priya_nair,Priya Nair,F,Metro Badminton,TX,1998,\n\
+             david_kim,David Kim,M,Metro Badminton,TX,1991,\n\
+             sofia_patel,Sofia Patel,F,Metro Badminton,TX,2001,\n\
+             maya_lin,Maya Lin,F,Metro Badminton,TX,2005,\n\
+             arjun_club,Arjun Kasu,M,Fortius,GA,2016,535119\n",
+        )
+        .unwrap();
+        fs::write(
+            tmp.path().join("club_matches.csv"),
+            "match_key,played_date,club_event,discipline,team_a_p1,team_a_p2,team_b_p1,team_b_p2,winner,scores,status,notes\n\
+             club_2026_01,2026-11-15,Metro Friday Ladder,singles,club:alex_chen,,club:david_kim,,A,\"21-16, 21-18\",completed,Weekly ladder\n\
+             club_2026_03,2026-11-22,Metro Friday Ladder,singles,club:david_kim,,club:priya_nair,,B,\"19-21, 21-17, 17-21\",completed,Cross-gender ladder\n\
+             club_2026_04,2026-11-22,Metro Friday Ladder,doubles,club:alex_chen,club:priya_nair,club:david_kim,club:sofia_patel,A,\"21-15, 21-12\",completed,Mixed club doubles\n\
+             club_2026_07,2026-12-13,Metro Friday Ladder,singles,club:sofia_patel,,club:david_kim,,A,\"21-18, 9-4 Ret.\",retired,Ankle tweak in G2\n\
+             club_2026_08,2026-12-13,Metro Friday Ladder,singles,club:alex_chen,,club:sofia_patel,,A,Walkover,walkover,Schedule conflict\n\
+             club_2026_09,2026-12-21,Holiday Interclub,singles,usab:535119,,club:maya_lin,,A,\"21-13, 21-15\",completed,USAB-linked club match\n",
+        )
+        .unwrap();
+        fs::write(
+            tmp.path().join("match_overrides.csv"),
+            "target_source,target_key,action,new_winner,new_scores,reason\n\
+             club,club_2026_01,override_score,A,\"21-16, 21-18\",Confirmed scoresheet\n",
+        )
+        .unwrap();
+
+        let bundle = load_and_validate_csv_dir(tmp.path()).expect("fixture should be valid");
+        assert_eq!(bundle.club_players.len(), 6);
+        assert_eq!(bundle.club_matches.len(), 6);
+        assert_eq!(bundle.match_overrides.len(), 1);
         let m3 = bundle
             .club_matches
             .iter()

@@ -3,7 +3,7 @@ use db::{
     DbConn, load_replay_inputs, load_sync_state, replace_ratings_and_history, update_sync_state,
 };
 use domain::OpenSkillConfig;
-use ratings::replay_all;
+use ratings::replay_ratings_in_place;
 use std::time::Instant;
 use tracing::info;
 
@@ -22,27 +22,33 @@ pub async fn recompute_ratings_in_db(
     conn: &mut DbConn,
     config: &OpenSkillConfig,
 ) -> Result<RecomputeStats> {
-    let inputs = load_replay_inputs(conn).await?;
+    let mut inputs = load_replay_inputs(conn).await?;
     let players_count = inputs.players.len();
     let matches_count = inputs.matches.len();
     let cfg_owned = config.clone();
 
-    // Offload CPU-bound replay so async HTTP/health tasks on 0.25 vCPU never stall.
-    let (out, duration_ms) = tokio::task::spawn_blocking(move || {
+    // Offload CPU-bound in-place replay so async HTTP/health tasks on 0.25 vCPU never stall,
+    // and drop `inputs` inside the blocking task before persisting to keep peak RAM low.
+    let (ratings, history, duration_ms) = tokio::task::spawn_blocking(move || {
         let start = Instant::now();
-        let out = replay_all(
+        let (ratings, history) = replay_ratings_in_place(
             &inputs.players,
-            &inputs.matches,
+            &mut inputs.matches,
             &inputs.overrides,
             &cfg_owned,
         );
         let duration_ms = start.elapsed().as_millis() as i64;
-        (out, duration_ms)
+        drop(inputs);
+        (ratings, history, duration_ms)
     })
     .await
     .context("OpenSkill replay task panicked")?;
 
-    replace_ratings_and_history(conn, &out.ratings, &out.history).await?;
+    let ratings_count = ratings.len();
+    let history_count = history.len();
+    replace_ratings_and_history(conn, &ratings, &history).await?;
+    drop(ratings);
+    drop(history);
 
     let config_hash = config.config_hash_sha256();
     let mut sync_state = load_sync_state(conn).await?;
@@ -53,8 +59,8 @@ pub async fn recompute_ratings_in_db(
     info!(
         players = players_count,
         matches = matches_count,
-        ratings = out.ratings.len(),
-        history = out.history.len(),
+        ratings = ratings_count,
+        history = history_count,
         duration_ms,
         config_hash = %config_hash,
         "completed deterministic OpenSkill recompute"
@@ -63,8 +69,8 @@ pub async fn recompute_ratings_in_db(
     Ok(RecomputeStats {
         players_count,
         matches_count,
-        ratings_count: out.ratings.len(),
-        history_count: out.history.len(),
+        ratings_count,
+        history_count,
         duration_ms,
     })
 }

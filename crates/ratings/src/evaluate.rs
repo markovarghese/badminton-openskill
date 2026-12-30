@@ -805,12 +805,18 @@ pub fn run_tuning_sweep(
     let stock_val_ece = stock_baseline.validation.overall.ece;
     let stock_test_ece = stock_baseline.test.overall.ece;
 
-    let winner = all_valid_candidates.iter().copied().find(|cand| {
+    // Strictly select the single best validation candidate first (never peeking at #2/#3 on test),
+    // then verify ONLY that candidate against the held-out test gate.
+    let val_selected = all_valid_candidates.iter().copied().find(|cand| {
         let val_gain = stock_val_ll - cand.validation.overall.log_loss;
-        let test_gain = stock_test_ll - cand.test.overall.log_loss;
         let val_ece_ok = cand.validation.overall.ece <= stock_val_ece + 1e-9;
+        val_gain >= MIN_LOG_LOSS_GAIN && val_ece_ok
+    });
+
+    let winner = val_selected.filter(|cand| {
+        let test_gain = stock_test_ll - cand.test.overall.log_loss;
         let test_ece_ok = cand.test.overall.ece <= stock_test_ece + 1e-9;
-        val_gain >= MIN_LOG_LOSS_GAIN && test_gain >= MIN_LOG_LOSS_GAIN && val_ece_ok && test_ece_ok
+        test_gain >= MIN_LOG_LOSS_GAIN && test_ece_ok
     });
 
     let decision = if let Some(w) = winner {

@@ -118,7 +118,8 @@ pub async fn run_migrations(cfg: &DbConfig) -> Result<usize> {
 }
 
 fn sha256_hex(text: &str) -> String {
+    let normalized = text.replace("\r\n", "\n");
     let mut hasher = Sha256::new();
-    hasher.update(text.as_bytes());
+    hasher.update(normalized.as_bytes());
     hex::encode(hasher.finalize())
 }
