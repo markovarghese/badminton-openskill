@@ -1,0 +1,10 @@
+.git
+.github
+target
+**/target
+frontend/node_modules
+frontend/dist
+.env
+.env.local
+docs
+infra

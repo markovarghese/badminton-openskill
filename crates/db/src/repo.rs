@@ -1,0 +1,990 @@
+use crate::client::{
+    col_bool, col_date, col_f64, col_i32, col_i64, col_opt_date, col_opt_datetime, col_opt_i32,
+    col_opt_i64, col_opt_str, col_str, p_bool, p_i32, p_i64, p_opt_i32, p_opt_i64, p_opt_str,
+    p_str, sql_nvarchar_literal, DbConn,
+};
+use anyhow::{anyhow, Context, Result};
+use chrono::NaiveDate;
+use domain::{
+    ClubPlayerCsvRow, Discipline, MatchOverride, MatchOverrideCsvRow, MatchRecord, MatchSource,
+    MatchStatus, OverrideAction, Player, PlayerRating, RatingHistoryPoint, RatingSet, SyncState,
+    Tournament, WinnerSide,
+};
+use serde_json::json;
+use std::collections::BTreeSet;
+use std::str::FromStr;
+
+#[derive(Debug, Clone)]
+pub struct UpsertUsabPlayerInput {
+    pub usab_id: String,
+    pub name: String,
+    pub gender: Option<String>,
+    pub clubs: Vec<String>,
+    pub states: Vec<String>,
+    pub est_birth_year: Option<i32>,
+    pub is_inactive: bool,
+    pub is_alumni: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct UpsertMatchInput {
+    pub source: MatchSource,
+    pub match_fingerprint: String,
+    pub external_key: Option<String>,
+    pub tournament_id: Option<i64>,
+    pub club_event: Option<String>,
+    pub played_date: NaiveDate,
+    pub discipline: Discipline,
+    pub category: Option<String>,
+    pub age_group: Option<String>,
+    pub round_name: Option<String>,
+    pub round_order: i32,
+    pub team_a_p1: i64,
+    pub team_a_p2: Option<i64>,
+    pub team_b_p1: i64,
+    pub team_b_p2: Option<i64>,
+    pub winner_side: WinnerSide,
+    pub raw_score: Option<String>,
+    pub status: MatchStatus,
+    pub duration_minutes: Option<i32>,
+}
+
+#[derive(Debug, Clone)]
+pub struct DatabaseSnapshot {
+    pub players: Vec<Player>,
+    pub tournaments: Vec<Tournament>,
+    pub matches: Vec<MatchRecord>,
+    pub overrides: Vec<MatchOverride>,
+    pub ratings: Vec<PlayerRating>,
+    pub history: Vec<RatingHistoryPoint>,
+    pub sync_state: SyncState,
+}
+
+pub async fn load_all_players(conn: &mut DbConn) -> Result<Vec<Player>> {
+    let rows = conn
+        .query(
+            "SELECT player_id, usab_id, club_player_key, international_key, name, gender, \
+             clubs_json, states_json, est_birth_year, country, is_international, is_inactive, \
+             is_alumni, CONVERT(NVARCHAR(32), last_synced_at, 126) \
+             FROM dbo.players ORDER BY player_id ASC;",
+            vec![],
+        )
+        .await?;
+
+    let mut out = Vec::with_capacity(rows.len());
+    for r in rows {
+        let clubs_json = col_str(&r, 6)?;
+        let states_json = col_str(&r, 7)?;
+        out.push(Player {
+            player_id: col_i64(&r, 0)?,
+            usab_id: col_opt_str(&r, 1)?,
+            club_player_key: col_opt_str(&r, 2)?,
+            international_key: col_opt_str(&r, 3)?,
+            name: col_str(&r, 4)?,
+            gender: col_opt_str(&r, 5)?,
+            clubs: serde_json::from_str(&clubs_json).unwrap_or_default(),
+            states: serde_json::from_str(&states_json).unwrap_or_default(),
+            est_birth_year: col_opt_i32(&r, 8)?,
+            country: col_opt_str(&r, 9)?,
+            is_international: col_bool(&r, 10)?,
+            is_inactive: col_bool(&r, 11)?,
+            is_alumni: col_bool(&r, 12)?,
+            last_synced_at: col_opt_datetime(&r, 13)?,
+        });
+    }
+    Ok(out)
+}
+
+pub async fn upsert_usab_player(conn: &mut DbConn, input: &UpsertUsabPlayerInput) -> Result<i64> {
+    let clubs_json = serde_json::to_string(&input.clubs)?;
+    let states_json = serde_json::to_string(&input.states)?;
+
+    let existing = conn
+        .query(
+            "SELECT player_id, clubs_json, states_json FROM dbo.players WHERE usab_id = @usab_id;",
+            vec![p_str("@usab_id", &input.usab_id)],
+        )
+        .await?;
+
+    if let Some(row) = existing.first() {
+        let player_id = col_i64(row, 0)?;
+        let old_clubs: Vec<String> = serde_json::from_str(&col_str(row, 1)?).unwrap_or_default();
+        let old_states: Vec<String> = serde_json::from_str(&col_str(row, 2)?).unwrap_or_default();
+        let merged_clubs = merge_string_lists(&old_clubs, &input.clubs);
+        let merged_states = merge_string_lists(&old_states, &input.states);
+
+        conn.exec(
+            "UPDATE dbo.players SET \
+             name = @name, \
+             gender = COALESCE(@gender, gender), \
+             clubs_json = @clubs_json, \
+             states_json = @states_json, \
+             est_birth_year = COALESCE(@est_birth_year, est_birth_year), \
+             country = COALESCE(country, N'USA'), \
+             is_inactive = @is_inactive, \
+             is_alumni = @is_alumni, \
+             last_synced_at = SYSUTCDATETIME() \
+             WHERE player_id = @player_id;",
+            vec![
+                p_str("@name", &input.name),
+                p_opt_str("@gender", input.gender.as_deref()),
+                p_str("@clubs_json", serde_json::to_string(&merged_clubs)?),
+                p_str("@states_json", serde_json::to_string(&merged_states)?),
+                p_opt_i32("@est_birth_year", input.est_birth_year),
+                p_bool("@is_inactive", input.is_inactive),
+                p_bool("@is_alumni", input.is_alumni),
+                p_i64("@player_id", player_id),
+            ],
+        )
+        .await?;
+        Ok(player_id)
+    } else {
+        let rows = conn
+            .query(
+                "INSERT INTO dbo.players \
+                 (usab_id, name, gender, clubs_json, states_json, est_birth_year, country, \
+                  is_international, is_inactive, is_alumni, last_synced_at) \
+                 OUTPUT INSERTED.player_id \
+                 VALUES (@usab_id, @name, @gender, @clubs_json, @states_json, @est_birth_year, \
+                         N'USA', 0, @is_inactive, @is_alumni, SYSUTCDATETIME());",
+                vec![
+                    p_str("@usab_id", &input.usab_id),
+                    p_str("@name", &input.name),
+                    p_opt_str("@gender", input.gender.as_deref()),
+                    p_str("@clubs_json", clubs_json),
+                    p_str("@states_json", states_json),
+                    p_opt_i32("@est_birth_year", input.est_birth_year),
+                    p_bool("@is_inactive", input.is_inactive),
+                    p_bool("@is_alumni", input.is_alumni),
+                ],
+            )
+            .await?;
+        col_i64(&rows[0], 0)
+    }
+}
+
+/// Ensure a stub USAB player exists when referenced by an opponent/partner ID or club CSV
+/// before their full profile has been synced.
+pub async fn ensure_usab_player_stub(
+    conn: &mut DbConn,
+    usab_id: &str,
+    fallback_name: &str,
+) -> Result<i64> {
+    let existing = conn
+        .query(
+            "SELECT player_id FROM dbo.players WHERE usab_id = @usab_id;",
+            vec![p_str("@usab_id", usab_id)],
+        )
+        .await?;
+    if let Some(row) = existing.first() {
+        return col_i64(row, 0);
+    }
+
+    let clean_name = if fallback_name.trim().is_empty() {
+        format!("USAB #{usab_id}")
+    } else {
+        domain::strip_seeding_suffix(fallback_name)
+    };
+
+    let rows = conn
+        .query(
+            "INSERT INTO dbo.players (usab_id, name, country, is_international) \
+             OUTPUT INSERTED.player_id \
+             VALUES (@usab_id, @name, N'USA', 0);",
+            vec![p_str("@usab_id", usab_id), p_str("@name", clean_name)],
+        )
+        .await?;
+    col_i64(&rows[0], 0)
+}
+
+/// Upsert a non-USAB international opponent (e.g. PanAm) keyed deterministically by
+/// `(normalized_name, country)`.
+pub async fn upsert_international_player(
+    conn: &mut DbConn,
+    raw_name: &str,
+    country: &str,
+    gender: Option<&str>,
+) -> Result<i64> {
+    let clean_name = domain::strip_seeding_suffix(raw_name);
+    let iso_country = country.trim().to_ascii_uppercase();
+    let intl_key = domain::make_international_key(&clean_name, &iso_country);
+
+    let existing = conn
+        .query(
+            "SELECT player_id FROM dbo.players WHERE international_key = @intl_key;",
+            vec![p_str("@intl_key", &intl_key)],
+        )
+        .await?;
+    if let Some(row) = existing.first() {
+        return col_i64(row, 0);
+    }
+
+    let rows = conn
+        .query(
+            "INSERT INTO dbo.players \
+             (international_key, name, gender, country, is_international) \
+             OUTPUT INSERTED.player_id \
+             VALUES (@intl_key, @name, @gender, @country, 1);",
+            vec![
+                p_str("@intl_key", intl_key),
+                p_str("@name", clean_name),
+                p_opt_str("@gender", gender),
+                p_str("@country", iso_country),
+            ],
+        )
+        .await?;
+    col_i64(&rows[0], 0)
+}
+
+/// Upsert a player from `data/club_players.csv`, automatically linking and merging
+/// an existing club-only record into an existing USAB record if `usab_id` is added later.
+pub async fn upsert_club_player(conn: &mut DbConn, row: &ClubPlayerCsvRow) -> Result<i64> {
+    let by_club = conn
+        .query(
+            "SELECT player_id, usab_id, clubs_json, states_json \
+             FROM dbo.players WHERE club_player_key = @key;",
+            vec![p_str("@key", &row.club_player_key)],
+        )
+        .await?;
+
+    let by_usab = if let Some(ref uid) = row.usab_id {
+        conn.query(
+            "SELECT player_id, club_player_key, clubs_json, states_json \
+             FROM dbo.players WHERE usab_id = @usab_id;",
+            vec![p_str("@usab_id", uid)],
+        )
+        .await?
+    } else {
+        Vec::new()
+    };
+
+    let club_list: Vec<String> = row.club.iter().cloned().collect();
+    let state_list: Vec<String> = row.state.iter().cloned().collect();
+
+    match (by_club.first(), by_usab.first()) {
+        // Case 1: Both a club-only player and a USAB player exist as separate rows -> MERGE into USAB row!
+        (Some(club_r), Some(usab_r)) => {
+            let club_pid = col_i64(club_r, 0)?;
+            let usab_pid = col_i64(usab_r, 0)?;
+            if club_pid != usab_pid {
+                let c_clubs: Vec<String> =
+                    serde_json::from_str(&col_str(club_r, 2)?).unwrap_or_default();
+                let u_clubs: Vec<String> =
+                    serde_json::from_str(&col_str(usab_r, 2)?).unwrap_or_default();
+                let c_states: Vec<String> =
+                    serde_json::from_str(&col_str(club_r, 3)?).unwrap_or_default();
+                let u_states: Vec<String> =
+                    serde_json::from_str(&col_str(usab_r, 3)?).unwrap_or_default();
+
+                let merged_clubs =
+                    merge_string_lists(&merge_string_lists(&u_clubs, &c_clubs), &club_list);
+                let merged_states =
+                    merge_string_lists(&merge_string_lists(&u_states, &c_states), &state_list);
+
+                conn.begin_tx().await?;
+                let res: Result<()> = async {
+                    // Re-point match FKs from club_pid -> usab_pid
+                    for col in ["team_a_p1", "team_a_p2", "team_b_p1", "team_b_p2"] {
+                        let sql = format!(
+                            "UPDATE dbo.matches SET {col} = @usab_pid WHERE {col} = @club_pid;"
+                        );
+                        conn.exec(
+                            sql,
+                            vec![p_i64("@usab_pid", usab_pid), p_i64("@club_pid", club_pid)],
+                        )
+                        .await?;
+                    }
+                    // Remove old derived rows & duplicate player row
+                    conn.exec(
+                        "DELETE FROM dbo.rating_history WHERE player_id = @club_pid; \
+                         DELETE FROM dbo.player_ratings WHERE player_id = @club_pid; \
+                         DELETE FROM dbo.players WHERE player_id = @club_pid;",
+                        vec![p_i64("@club_pid", club_pid)],
+                    )
+                    .await?;
+                    // Attach club_player_key & merged metadata to usab_pid
+                    conn.exec(
+                        "UPDATE dbo.players SET \
+                         club_player_key = @key, \
+                         clubs_json = @clubs, \
+                         states_json = @states, \
+                         gender = COALESCE(gender, @gender), \
+                         est_birth_year = COALESCE(est_birth_year, @birth_year) \
+                         WHERE player_id = @usab_pid;",
+                        vec![
+                            p_str("@key", &row.club_player_key),
+                            p_str("@clubs", serde_json::to_string(&merged_clubs)?),
+                            p_str("@states", serde_json::to_string(&merged_states)?),
+                            p_opt_str("@gender", row.gender.as_deref()),
+                            p_opt_i32("@birth_year", row.est_birth_year),
+                            p_i64("@usab_pid", usab_pid),
+                        ],
+                    )
+                    .await?;
+                    Ok(())
+                }
+                .await;
+
+                match res {
+                    Ok(()) => conn.commit_tx().await?,
+                    Err(e) => {
+                        let _ = conn.rollback_tx().await;
+                        return Err(e);
+                    }
+                }
+                return Ok(usab_pid);
+            }
+
+            // Already the same unified row: update metadata
+            let u_clubs: Vec<String> =
+                serde_json::from_str(&col_str(usab_r, 2)?).unwrap_or_default();
+            let u_states: Vec<String> =
+                serde_json::from_str(&col_str(usab_r, 3)?).unwrap_or_default();
+            conn.exec(
+                "UPDATE dbo.players SET \
+                 clubs_json = @clubs, states_json = @states, \
+                 gender = COALESCE(gender, @gender), \
+                 est_birth_year = COALESCE(est_birth_year, @birth_year) \
+                 WHERE player_id = @pid;",
+                vec![
+                    p_str(
+                        "@clubs",
+                        serde_json::to_string(&merge_string_lists(&u_clubs, &club_list))?,
+                    ),
+                    p_str(
+                        "@states",
+                        serde_json::to_string(&merge_string_lists(&u_states, &state_list))?,
+                    ),
+                    p_opt_str("@gender", row.gender.as_deref()),
+                    p_opt_i32("@birth_year", row.est_birth_year),
+                    p_i64("@pid", usab_pid),
+                ],
+            )
+            .await?;
+            Ok(usab_pid)
+        }
+        // Case 2: USAB row exists, club_player_key not yet attached -> attach club_player_key
+        (None, Some(usab_r)) => {
+            let usab_pid = col_i64(usab_r, 0)?;
+            let u_clubs: Vec<String> =
+                serde_json::from_str(&col_str(usab_r, 2)?).unwrap_or_default();
+            let u_states: Vec<String> =
+                serde_json::from_str(&col_str(usab_r, 3)?).unwrap_or_default();
+            conn.exec(
+                "UPDATE dbo.players SET \
+                 club_player_key = @key, \
+                 clubs_json = @clubs, states_json = @states, \
+                 gender = COALESCE(gender, @gender), \
+                 est_birth_year = COALESCE(est_birth_year, @birth_year) \
+                 WHERE player_id = @pid;",
+                vec![
+                    p_str("@key", &row.club_player_key),
+                    p_str(
+                        "@clubs",
+                        serde_json::to_string(&merge_string_lists(&u_clubs, &club_list))?,
+                    ),
+                    p_str(
+                        "@states",
+                        serde_json::to_string(&merge_string_lists(&u_states, &state_list))?,
+                    ),
+                    p_opt_str("@gender", row.gender.as_deref()),
+                    p_opt_i32("@birth_year", row.est_birth_year),
+                    p_i64("@pid", usab_pid),
+                ],
+            )
+            .await?;
+            Ok(usab_pid)
+        }
+        // Case 3: Club row exists, no separate USAB row -> update (and attach usab_id if newly provided)
+        (Some(club_r), None) => {
+            let club_pid = col_i64(club_r, 0)?;
+            let c_clubs: Vec<String> =
+                serde_json::from_str(&col_str(club_r, 2)?).unwrap_or_default();
+            let c_states: Vec<String> =
+                serde_json::from_str(&col_str(club_r, 3)?).unwrap_or_default();
+            conn.exec(
+                "UPDATE dbo.players SET \
+                 name = @name, \
+                 usab_id = COALESCE(@usab_id, usab_id), \
+                 gender = COALESCE(@gender, gender), \
+                 clubs_json = @clubs, \
+                 states_json = @states, \
+                 est_birth_year = COALESCE(@birth_year, est_birth_year) \
+                 WHERE player_id = @pid;",
+                vec![
+                    p_str("@name", &row.name),
+                    p_opt_str("@usab_id", row.usab_id.as_deref()),
+                    p_opt_str("@gender", row.gender.as_deref()),
+                    p_str(
+                        "@clubs",
+                        serde_json::to_string(&merge_string_lists(&c_clubs, &club_list))?,
+                    ),
+                    p_str(
+                        "@states",
+                        serde_json::to_string(&merge_string_lists(&c_states, &state_list))?,
+                    ),
+                    p_opt_i32("@birth_year", row.est_birth_year),
+                    p_i64("@pid", club_pid),
+                ],
+            )
+            .await?;
+            Ok(club_pid)
+        }
+        // Case 4: Brand new club player
+        (None, None) => {
+            let rows = conn
+                .query(
+                    "INSERT INTO dbo.players \
+                     (usab_id, club_player_key, name, gender, clubs_json, states_json, \
+                      est_birth_year, country, is_international) \
+                     OUTPUT INSERTED.player_id \
+                     VALUES (@usab_id, @key, @name, @gender, @clubs, @states, @birth_year, N'USA', 0);",
+                    vec![
+                        p_opt_str("@usab_id", row.usab_id.as_deref()),
+                        p_str("@key", &row.club_player_key),
+                        p_str("@name", &row.name),
+                        p_opt_str("@gender", row.gender.as_deref()),
+                        p_str("@clubs", serde_json::to_string(&club_list)?),
+                        p_str("@states", serde_json::to_string(&state_list)?),
+                        p_opt_i32("@birth_year", row.est_birth_year),
+                    ],
+                )
+                .await?;
+            col_i64(&rows[0], 0)
+        }
+    }
+}
+
+pub async fn load_all_tournaments(conn: &mut DbConn) -> Result<Vec<Tournament>> {
+    let rows = conn
+        .query(
+            "SELECT tournament_id, source, name, tournament_type, start_date, end_date, \
+             region, city, state, wl_checksum_sha256, CONVERT(NVARCHAR(32), last_synced_at, 126) \
+             FROM dbo.tournaments ORDER BY tournament_id ASC;",
+            vec![],
+        )
+        .await?;
+
+    let mut out = Vec::with_capacity(rows.len());
+    for r in rows {
+        out.push(Tournament {
+            tournament_id: col_i64(&r, 0)?,
+            source: MatchSource::from_str(&col_str(&r, 1)?).map_err(|e| anyhow!(e))?,
+            name: col_str(&r, 2)?,
+            tournament_type: col_opt_str(&r, 3)?,
+            start_date: col_opt_date(&r, 4)?,
+            end_date: col_opt_date(&r, 5)?,
+            region: col_opt_str(&r, 6)?,
+            city: col_opt_str(&r, 7)?,
+            state: col_opt_str(&r, 8)?,
+            wl_checksum_sha256: col_opt_str(&r, 9)?,
+            last_synced_at: col_opt_datetime(&r, 10)?,
+        });
+    }
+    Ok(out)
+}
+
+pub async fn upsert_tournament(conn: &mut DbConn, t: &Tournament) -> Result<()> {
+    let start_str = t.start_date.map(|d| d.format("%Y-%m-%d").to_string());
+    let end_str = t.end_date.map(|d| d.format("%Y-%m-%d").to_string());
+
+    conn.exec(
+        "IF EXISTS (SELECT 1 FROM dbo.tournaments WHERE tournament_id = @tid) \
+         UPDATE dbo.tournaments SET \
+             source = @source, name = @name, tournament_type = @ttype, \
+             start_date = TRY_CAST(@start_date AS DATE), \
+             end_date = TRY_CAST(@end_date AS DATE), \
+             region = @region, city = @city, state = @state, \
+             wl_checksum_sha256 = COALESCE(@checksum, wl_checksum_sha256), \
+             last_synced_at = SYSUTCDATETIME() \
+         WHERE tournament_id = @tid; \
+         ELSE \
+         INSERT INTO dbo.tournaments \
+             (tournament_id, source, name, tournament_type, start_date, end_date, \
+              region, city, state, wl_checksum_sha256, last_synced_at) \
+         VALUES (@tid, @source, @name, @ttype, TRY_CAST(@start_date AS DATE), \
+                 TRY_CAST(@end_date AS DATE), @region, @city, @state, @checksum, SYSUTCDATETIME());",
+        vec![
+            p_i64("@tid", t.tournament_id),
+            p_str("@source", t.source.as_str()),
+            p_str("@name", &t.name),
+            p_opt_str("@ttype", t.tournament_type.as_deref()),
+            p_opt_str("@start_date", start_str.as_deref()),
+            p_opt_str("@end_date", end_str.as_deref()),
+            p_opt_str("@region", t.region.as_deref()),
+            p_opt_str("@city", t.city.as_deref()),
+            p_opt_str("@state", t.state.as_deref()),
+            p_opt_str("@checksum", t.wl_checksum_sha256.as_deref()),
+        ],
+    )
+    .await
+}
+
+pub async fn load_all_matches(conn: &mut DbConn) -> Result<Vec<MatchRecord>> {
+    let rows = conn
+        .query(
+            "SELECT match_id, source, match_fingerprint, external_key, tournament_id, club_event, \
+             played_date, discipline, category, age_group, round_name, round_order, \
+             team_a_p1, team_a_p2, team_b_p1, team_b_p2, winner_side, raw_score, status, \
+             duration_minutes, CONVERT(NVARCHAR(32), updated_at, 126) \
+             FROM dbo.matches \
+             ORDER BY played_date ASC, source ASC, ISNULL(tournament_id, 0) ASC, round_order ASC, match_id ASC;",
+            vec![],
+        )
+        .await?;
+
+    let mut out = Vec::with_capacity(rows.len());
+    for r in rows {
+        out.push(MatchRecord {
+            match_id: col_i64(&r, 0)?,
+            source: MatchSource::from_str(&col_str(&r, 1)?).map_err(|e| anyhow!(e))?,
+            match_fingerprint: col_str(&r, 2)?,
+            external_key: col_opt_str(&r, 3)?,
+            tournament_id: col_opt_i64(&r, 4)?,
+            club_event: col_opt_str(&r, 5)?,
+            played_date: col_date(&r, 6)?,
+            discipline: Discipline::from_str(&col_str(&r, 7)?).map_err(|e| anyhow!(e))?,
+            category: col_opt_str(&r, 8)?,
+            age_group: col_opt_str(&r, 9)?,
+            round_name: col_opt_str(&r, 10)?,
+            round_order: col_i32(&r, 11)?,
+            team_a_p1: col_i64(&r, 12)?,
+            team_a_p2: col_opt_i64(&r, 13)?,
+            team_b_p1: col_i64(&r, 14)?,
+            team_b_p2: col_opt_i64(&r, 15)?,
+            winner_side: WinnerSide::from_str(&col_str(&r, 16)?).map_err(|e| anyhow!(e))?,
+            raw_score: col_opt_str(&r, 17)?,
+            status: MatchStatus::from_str(&col_str(&r, 18)?).map_err(|e| anyhow!(e))?,
+            duration_minutes: col_opt_i32(&r, 19)?,
+            updated_at: col_opt_datetime(&r, 20)?.unwrap_or_else(chrono::Utc::now),
+        });
+    }
+    Ok(out)
+}
+
+/// Upsert a match by `(source, match_fingerprint)`.
+/// If an existing match's `winner_side`, `raw_score`, or `status` changed, updates it
+/// and appends an audit entry to `dbo.match_audit_log`.
+pub async fn upsert_match(conn: &mut DbConn, input: &UpsertMatchInput) -> Result<(i64, bool)> {
+    let date_str = input.played_date.format("%Y-%m-%d").to_string();
+
+    let existing = conn
+        .query(
+            "SELECT match_id, winner_side, raw_score, status \
+             FROM dbo.matches \
+             WHERE source = @source AND match_fingerprint = @fp;",
+            vec![
+                p_str("@source", input.source.as_str()),
+                p_str("@fp", &input.match_fingerprint),
+            ],
+        )
+        .await?;
+
+    if let Some(row) = existing.first() {
+        let match_id = col_i64(row, 0)?;
+        let old_winner = col_str(row, 1)?;
+        let old_score = col_opt_str(row, 2)?;
+        let old_status = col_str(row, 3)?;
+
+        let changed = old_winner != input.winner_side.as_str()
+            || old_score != input.raw_score
+            || old_status != input.status.as_str();
+
+        if changed {
+            let old_payload = json!({
+                "winner_side": old_winner,
+                "raw_score": old_score,
+                "status": old_status,
+            })
+            .to_string();
+            let new_payload = json!({
+                "winner_side": input.winner_side.as_str(),
+                "raw_score": input.raw_score,
+                "status": input.status.as_str(),
+            })
+            .to_string();
+
+            conn.exec(
+                "UPDATE dbo.matches SET \
+                 winner_side = @winner, raw_score = @score, status = @status, \
+                 duration_minutes = COALESCE(@dur, duration_minutes), \
+                 updated_at = SYSUTCDATETIME() \
+                 WHERE match_id = @mid; \
+                 INSERT INTO dbo.match_audit_log (match_id, change_type, old_payload_json, new_payload_json) \
+                 VALUES (@mid, N'score_or_status_changed', @old_json, @new_json);",
+                vec![
+                    p_str("@winner", input.winner_side.as_str()),
+                    p_opt_str("@score", input.raw_score.as_deref()),
+                    p_str("@status", input.status.as_str()),
+                    p_opt_i32("@dur", input.duration_minutes),
+                    p_i64("@mid", match_id),
+                    p_str("@old_json", old_payload),
+                    p_str("@new_json", new_payload),
+                ],
+            )
+            .await?;
+        }
+        Ok((match_id, changed))
+    } else {
+        let rows = conn
+            .query(
+                "INSERT INTO dbo.matches \
+                 (source, match_fingerprint, external_key, tournament_id, club_event, played_date, \
+                  discipline, category, age_group, round_name, round_order, \
+                  team_a_p1, team_a_p2, team_b_p1, team_b_p2, winner_side, raw_score, status, duration_minutes) \
+                 OUTPUT INSERTED.match_id \
+                 VALUES (@source, @fp, @ext, @tid, @club_ev, CAST(@pdate AS DATE), \
+                         @disc, @cat, @age, @rname, @rord, \
+                         @a1, @a2, @b1, @b2, @winner, @score, @status, @dur);",
+                vec![
+                    p_str("@source", input.source.as_str()),
+                    p_str("@fp", &input.match_fingerprint),
+                    p_opt_str("@ext", input.external_key.as_deref()),
+                    p_opt_i64("@tid", input.tournament_id),
+                    p_opt_str("@club_ev", input.club_event.as_deref()),
+                    p_str("@pdate", date_str),
+                    p_str("@disc", input.discipline.as_str()),
+                    p_opt_str("@cat", input.category.as_deref()),
+                    p_opt_str("@age", input.age_group.as_deref()),
+                    p_opt_str("@rname", input.round_name.as_deref()),
+                    p_i32("@rord", input.round_order),
+                    p_i64("@a1", input.team_a_p1),
+                    p_opt_i64("@a2", input.team_a_p2),
+                    p_i64("@b1", input.team_b_p1),
+                    p_opt_i64("@b2", input.team_b_p2),
+                    p_str("@winner", input.winner_side.as_str()),
+                    p_opt_str("@score", input.raw_score.as_deref()),
+                    p_str("@status", input.status.as_str()),
+                    p_opt_i32("@dur", input.duration_minutes),
+                ],
+            )
+            .await?;
+        Ok((col_i64(&rows[0], 0)?, true))
+    }
+}
+
+/// Soft-nullify a match (never hard delete) and log to `dbo.match_audit_log`.
+pub async fn nullify_match(conn: &mut DbConn, match_id: i64, reason: &str) -> Result<()> {
+    let payload = json!({ "status": "nullified", "reason": reason }).to_string();
+    conn.exec(
+        "UPDATE dbo.matches SET status = N'nullified', updated_at = SYSUTCDATETIME() \
+         WHERE match_id = @mid AND status <> N'nullified'; \
+         INSERT INTO dbo.match_audit_log (match_id, change_type, old_payload_json, new_payload_json) \
+         VALUES (@mid, N'nullified_upstream', NULL, @new_json);",
+        vec![p_i64("@mid", match_id), p_str("@new_json", payload)],
+    )
+    .await
+}
+
+pub async fn load_audit_log_count(conn: &mut DbConn) -> Result<i64> {
+    let rows = conn
+        .query("SELECT COUNT_BIG(*) FROM dbo.match_audit_log;", vec![])
+        .await?;
+    col_i64(&rows[0], 0)
+}
+
+pub async fn load_all_overrides(conn: &mut DbConn) -> Result<Vec<MatchOverride>> {
+    let rows = conn
+        .query(
+            "SELECT override_id, target_source, target_key, action, new_winner, new_scores, reason \
+             FROM dbo.match_overrides ORDER BY override_id ASC;",
+            vec![],
+        )
+        .await?;
+
+    let mut out = Vec::with_capacity(rows.len());
+    for r in rows {
+        let nw = col_opt_str(&r, 4)?
+            .map(|s| WinnerSide::from_str(&s))
+            .transpose()
+            .map_err(|e| anyhow!(e))?;
+        out.push(MatchOverride {
+            override_id: col_i64(&r, 0)?,
+            target_source: MatchSource::from_str(&col_str(&r, 1)?).map_err(|e| anyhow!(e))?,
+            target_key: col_str(&r, 2)?,
+            action: OverrideAction::from_str(&col_str(&r, 3)?).map_err(|e| anyhow!(e))?,
+            new_winner: nw,
+            new_scores: col_opt_str(&r, 5)?,
+            reason: col_opt_str(&r, 6)?,
+        });
+    }
+    Ok(out)
+}
+
+pub async fn replace_overrides(conn: &mut DbConn, rows: &[MatchOverrideCsvRow]) -> Result<()> {
+    conn.begin_tx().await?;
+    let res: Result<()> = async {
+        conn.exec("DELETE FROM dbo.match_overrides;", vec![])
+            .await?;
+        for ov in rows {
+            conn.exec(
+                "INSERT INTO dbo.match_overrides \
+                 (target_source, target_key, action, new_winner, new_scores, reason) \
+                 VALUES (@src, @key, @act, @nw, @ns, @reason);",
+                vec![
+                    p_str("@src", ov.target_source.as_str()),
+                    p_str("@key", &ov.target_key),
+                    p_str("@act", ov.action.as_str()),
+                    p_opt_str("@nw", ov.new_winner.map(|w| w.as_str())),
+                    p_opt_str("@ns", ov.new_scores.as_deref()),
+                    p_opt_str("@reason", ov.reason.as_deref()),
+                ],
+            )
+            .await?;
+        }
+        Ok(())
+    }
+    .await;
+
+    match res {
+        Ok(()) => conn.commit_tx().await,
+        Err(e) => {
+            let _ = conn.rollback_tx().await;
+            Err(e)
+        }
+    }
+}
+
+/// Atomically replace `dbo.player_ratings` and `dbo.rating_history` using batched multi-row
+/// T-SQL `INSERT` statements (fast even for ~500k history rows).
+pub async fn replace_ratings_and_history(
+    conn: &mut DbConn,
+    ratings: &[PlayerRating],
+    history: &[RatingHistoryPoint],
+) -> Result<()> {
+    conn.begin_tx().await?;
+    let res: Result<()> = async {
+        conn.exec(
+            "DELETE FROM dbo.rating_history; DELETE FROM dbo.player_ratings;",
+            vec![],
+        )
+        .await?;
+
+        const RATING_BATCH: usize = 200;
+        for chunk in ratings.chunks(RATING_BATCH) {
+            let mut sql = String::from(
+                "INSERT INTO dbo.player_ratings \
+                 (rating_set, discipline, player_id, mu, sigma, ordinal, matches_played, wins, \
+                  losses, last_match_date, last_delta_ordinal, is_provisional, rank_overall) VALUES ",
+            );
+            for (idx, r) in chunk.iter().enumerate() {
+                if idx > 0 {
+                    sql.push(',');
+                }
+                let date_sql = match r.last_match_date {
+                    Some(d) => format!("'{}'", d.format("%Y-%m-%d")),
+                    None => "NULL".to_string(),
+                };
+                sql.push_str(&format!(
+                    "({},{},{},{:.12},{:.12},{:.12},{},{},{},{},{:.12},{},{})",
+                    sql_nvarchar_literal(r.rating_set.as_str()),
+                    sql_nvarchar_literal(r.discipline.as_str()),
+                    r.player_id,
+                    r.mu,
+                    r.sigma,
+                    r.ordinal,
+                    r.matches_played,
+                    r.wins,
+                    r.losses,
+                    date_sql,
+                    r.last_delta_ordinal,
+                    if r.is_provisional { 1 } else { 0 },
+                    r.rank_overall,
+                ));
+            }
+            sql.push(';');
+            conn.exec(sql, vec![])
+                .await
+                .context("failed inserting player_ratings batch")?;
+        }
+
+        const HISTORY_BATCH: usize = 250;
+        for chunk in history.chunks(HISTORY_BATCH) {
+            let mut sql = String::from(
+                "INSERT INTO dbo.rating_history \
+                 (rating_set, discipline, player_id, match_id, played_date, \
+                  mu_after, sigma_after, ordinal_after, delta_ordinal) VALUES ",
+            );
+            for (idx, h) in chunk.iter().enumerate() {
+                if idx > 0 {
+                    sql.push(',');
+                }
+                sql.push_str(&format!(
+                    "({},{},{},{},'{}',{:.12},{:.12},{:.12},{:.12})",
+                    sql_nvarchar_literal(h.rating_set.as_str()),
+                    sql_nvarchar_literal(h.discipline.as_str()),
+                    h.player_id,
+                    h.match_id,
+                    h.played_date.format("%Y-%m-%d"),
+                    h.mu_after,
+                    h.sigma_after,
+                    h.ordinal_after,
+                    h.delta_ordinal,
+                ));
+            }
+            sql.push(';');
+            conn.exec(sql, vec![])
+                .await
+                .context("failed inserting rating_history batch")?;
+        }
+
+        Ok(())
+    }
+    .await;
+
+    match res {
+        Ok(()) => conn.commit_tx().await,
+        Err(e) => {
+            let _ = conn.rollback_tx().await;
+            Err(e)
+        }
+    }
+}
+
+pub async fn load_all_ratings(conn: &mut DbConn) -> Result<Vec<PlayerRating>> {
+    let rows = conn
+        .query(
+            "SELECT rating_set, discipline, player_id, mu, sigma, ordinal, matches_played, \
+             wins, losses, last_match_date, last_delta_ordinal, is_provisional, rank_overall \
+             FROM dbo.player_ratings \
+             ORDER BY rating_set ASC, discipline ASC, rank_overall ASC;",
+            vec![],
+        )
+        .await?;
+
+    let mut out = Vec::with_capacity(rows.len());
+    for r in rows {
+        out.push(PlayerRating {
+            rating_set: RatingSet::from_str(&col_str(&r, 0)?).map_err(|e| anyhow!(e))?,
+            discipline: Discipline::from_str(&col_str(&r, 1)?).map_err(|e| anyhow!(e))?,
+            player_id: col_i64(&r, 2)?,
+            mu: col_f64(&r, 3)?,
+            sigma: col_f64(&r, 4)?,
+            ordinal: col_f64(&r, 5)?,
+            matches_played: col_i32(&r, 6)?,
+            wins: col_i32(&r, 7)?,
+            losses: col_i32(&r, 8)?,
+            last_match_date: col_opt_date(&r, 9)?,
+            last_delta_ordinal: col_f64(&r, 10)?,
+            is_provisional: col_bool(&r, 11)?,
+            rank_overall: col_i32(&r, 12)?,
+        });
+    }
+    Ok(out)
+}
+
+pub async fn load_all_rating_history(conn: &mut DbConn) -> Result<Vec<RatingHistoryPoint>> {
+    let rows = conn
+        .query(
+            "SELECT rating_set, discipline, player_id, match_id, played_date, \
+             mu_after, sigma_after, ordinal_after, delta_ordinal \
+             FROM dbo.rating_history \
+             ORDER BY played_date ASC, match_id ASC;",
+            vec![],
+        )
+        .await?;
+
+    let mut out = Vec::with_capacity(rows.len());
+    for r in rows {
+        out.push(RatingHistoryPoint {
+            rating_set: RatingSet::from_str(&col_str(&r, 0)?).map_err(|e| anyhow!(e))?,
+            discipline: Discipline::from_str(&col_str(&r, 1)?).map_err(|e| anyhow!(e))?,
+            player_id: col_i64(&r, 2)?,
+            match_id: col_i64(&r, 3)?,
+            played_date: col_date(&r, 4)?,
+            mu_after: col_f64(&r, 5)?,
+            sigma_after: col_f64(&r, 6)?,
+            ordinal_after: col_f64(&r, 7)?,
+            delta_ordinal: col_f64(&r, 8)?,
+        });
+    }
+    Ok(out)
+}
+
+pub async fn load_sync_state(conn: &mut DbConn) -> Result<SyncState> {
+    let rows = conn
+        .query(
+            "SELECT feathers_db_mtime, csv_bundle_hash, \
+             CONVERT(NVARCHAR(32), last_sync_started_at, 126), \
+             CONVERT(NVARCHAR(32), last_sync_completed_at, 126), \
+             last_recompute_duration_ms, rolling_cursor_player_id \
+             FROM dbo.sync_state WHERE id = 1;",
+            vec![],
+        )
+        .await?;
+
+    let Some(r) = rows.first() else {
+        return Ok(SyncState::default());
+    };
+
+    Ok(SyncState {
+        feathers_db_mtime: col_opt_str(r, 0)?,
+        csv_bundle_hash: col_opt_str(r, 1)?,
+        last_sync_started_at: col_opt_datetime(r, 2)?,
+        last_sync_completed_at: col_opt_datetime(r, 3)?,
+        last_recompute_duration_ms: col_opt_i64(r, 4)?,
+        rolling_cursor_player_id: col_opt_i64(r, 5)?,
+    })
+}
+
+pub async fn update_sync_state(conn: &mut DbConn, state: &SyncState) -> Result<()> {
+    let started = state
+        .last_sync_started_at
+        .map(|dt| dt.format("%Y-%m-%dT%H:%M:%S%.3f").to_string());
+    let completed = state
+        .last_sync_completed_at
+        .map(|dt| dt.format("%Y-%m-%dT%H:%M:%S%.3f").to_string());
+
+    conn.exec(
+        "UPDATE dbo.sync_state SET \
+         feathers_db_mtime = @mtime, \
+         csv_bundle_hash = @csv_hash, \
+         last_sync_started_at = TRY_CAST(@started AS DATETIME2(3)), \
+         last_sync_completed_at = TRY_CAST(@completed AS DATETIME2(3)), \
+         last_recompute_duration_ms = @dur_ms, \
+         rolling_cursor_player_id = @cursor \
+         WHERE id = 1;",
+        vec![
+            p_opt_str("@mtime", state.feathers_db_mtime.as_deref()),
+            p_opt_str("@csv_hash", state.csv_bundle_hash.as_deref()),
+            p_opt_str("@started", started.as_deref()),
+            p_opt_str("@completed", completed.as_deref()),
+            p_opt_i64("@dur_ms", state.last_recompute_duration_ms),
+            p_opt_i64("@cursor", state.rolling_cursor_player_id),
+        ],
+    )
+    .await
+}
+
+/// Load a complete database snapshot for hydrating the in-memory `RankingsCache`
+/// using a single short-lived connection.
+pub async fn load_snapshot(conn: &mut DbConn) -> Result<DatabaseSnapshot> {
+    let players = load_all_players(conn).await?;
+    let tournaments = load_all_tournaments(conn).await?;
+    let matches = load_all_matches(conn).await?;
+    let overrides = load_all_overrides(conn).await?;
+    let ratings = load_all_ratings(conn).await?;
+    let history = load_all_rating_history(conn).await?;
+    let sync_state = load_sync_state(conn).await?;
+
+    Ok(DatabaseSnapshot {
+        players,
+        tournaments,
+        matches,
+        overrides,
+        ratings,
+        history,
+        sync_state,
+    })
+}
+
+fn merge_string_lists(existing: &[String], incoming: &[String]) -> Vec<String> {
+    let mut set = BTreeSet::new();
+    for s in existing.iter().chain(incoming.iter()) {
+        let trimmed = s.trim();
+        if !trimmed.is_empty() {
+            set.insert(trimmed.to_string());
+        }
+    }
+    set.into_iter().collect()
+}

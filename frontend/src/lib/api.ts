@@ -1,0 +1,300 @@
+export type RatingSet = 'usab' | 'club';
+export type Discipline = 'singles' | 'doubles';
+
+export interface OpenSkillParams {
+  mu: number;
+  sigma: number;
+  beta: number;
+  tau: number;
+  kappa: number;
+  limit_sigma: boolean;
+  pairwise_margin: boolean;
+  margin: number | null;
+  ordinal_z: number;
+  ordinal_alpha: number;
+  ordinal_target: number;
+  international_mu: number;
+  international_sigma: number;
+  provisional_min_matches: number;
+}
+
+export interface MetaResponse {
+  app_version: string;
+  git_sha: string;
+  openskill: OpenSkillParams;
+  facets: {
+    clubs: string[];
+    states: string[];
+    age_groups: string[];
+  };
+  feathers_db_mtime: string | null;
+  csv_bundle_hash: string | null;
+  last_sync_started_at: string | null;
+  last_sync_completed_at: string | null;
+  last_recompute_duration_ms: number | null;
+  cache_loaded_at: string;
+  players_count: number;
+  matches_count: number;
+}
+
+export interface RankingRow {
+  rank_overall: number;
+  filtered_rank: number;
+  player_id: number;
+  player_key: string;
+  player_url: string;
+  usab_id: string | null;
+  feathers_url: string | null;
+  name: string;
+  gender: string | null;
+  clubs: string[];
+  states: string[];
+  age_group: string;
+  country: string | null;
+  is_international: boolean;
+  is_provisional: boolean;
+  ordinal: number;
+  mu: number;
+  sigma: number;
+  matches_played: number;
+  wins: number;
+  losses: number;
+  last_delta_ordinal: number;
+  last_match_date: string | null;
+}
+
+export interface RankingsResponse {
+  set: RatingSet;
+  discipline: Discipline;
+  total: number;
+  page: number;
+  page_size: number;
+  items: RankingRow[];
+}
+
+export interface RatingCard {
+  ordinal: number;
+  mu: number;
+  sigma: number;
+  matches_played: number;
+  wins: number;
+  losses: number;
+  is_provisional: boolean;
+  rank_overall: number;
+  last_delta_ordinal: number;
+  last_match_date: string | null;
+}
+
+export interface HistoryPoint {
+  match_id: number;
+  played_date: string;
+  mu_after: number;
+  sigma_after: number;
+  ordinal_after: number;
+  delta_ordinal: number;
+}
+
+export interface PlayerRefSummary {
+  player_id: number;
+  player_key: string;
+  player_url: string;
+  name: string;
+  usab_id: string | null;
+  country: string | null;
+  is_international: boolean;
+}
+
+export interface PlayerMatch {
+  match_id: number;
+  played_date: string;
+  source: 'usab' | 'club';
+  discipline: Discipline;
+  event_name: string;
+  category: string | null;
+  age_group: string | null;
+  round_name: string | null;
+  status: 'completed' | 'retired' | 'walkover' | 'nullified';
+  won: boolean;
+  raw_score: string | null;
+  partner: PlayerRefSummary | null;
+  opponents: PlayerRefSummary[];
+  delta_ordinal_usab: number | null;
+  delta_ordinal_club: number | null;
+}
+
+export interface PlayerDetailResponse {
+  player_id: number;
+  player_key: string;
+  player_url: string;
+  usab_id: string | null;
+  feathers_url: string | null;
+  name: string;
+  gender: string | null;
+  clubs: string[];
+  states: string[];
+  est_birth_year: number | null;
+  age_group: string;
+  country: string | null;
+  is_international: boolean;
+  ratings: {
+    usab_singles: RatingCard | null;
+    usab_doubles: RatingCard | null;
+    club_singles: RatingCard | null;
+    club_doubles: RatingCard | null;
+  };
+  history: {
+    usab_singles: HistoryPoint[];
+    usab_doubles: HistoryPoint[];
+    club_singles: HistoryPoint[];
+    club_doubles: HistoryPoint[];
+  };
+  matches: PlayerMatch[];
+}
+
+export interface PlayerSearchItem {
+  player_id: number;
+  player_key: string;
+  player_url: string;
+  usab_id: string | null;
+  name: string;
+  clubs: string[];
+  states: string[];
+  country: string | null;
+  is_international: boolean;
+  ordinal: number;
+  mu: number;
+  sigma: number;
+  matches_played: number;
+  is_provisional: boolean;
+}
+
+export interface PredictPlayerBreakdown {
+  player_id: number;
+  player_key: string;
+  player_url: string;
+  name: string;
+  usab_id: string | null;
+  feathers_url: string | null;
+  ordinal: number;
+  mu: number;
+  sigma: number;
+  matches_played: number;
+  is_provisional: boolean;
+  is_international: boolean;
+}
+
+export interface PredictResponse {
+  set: RatingSet;
+  discipline: Discipline;
+  team_a_win_prob: number;
+  team_b_win_prob: number;
+  draw_quality: number;
+  team_a_players: PredictPlayerBreakdown[];
+  team_b_players: PredictPlayerBreakdown[];
+}
+
+async function fetchJson<T>(url: string, init?: RequestInit): Promise<T> {
+  const resp = await fetch(url, init);
+  if (!resp.ok) {
+    let msg = `HTTP ${resp.status}`;
+    try {
+      const body = await resp.json();
+      if (body && typeof body.error === 'string') msg = body.error;
+    } catch {
+      // ignore json parse failure
+    }
+    throw new Error(msg);
+  }
+  return (await resp.json()) as T;
+}
+
+export function getMeta(): Promise<MetaResponse> {
+  return fetchJson<MetaResponse>('/api/meta');
+}
+
+export function getRankings(params: {
+  set: RatingSet;
+  discipline: Discipline;
+  gender?: string;
+  age_group?: string;
+  club?: string;
+  state?: string;
+  include_provisional: boolean;
+  include_international: boolean;
+  q?: string;
+  page: number;
+  page_size: number;
+}): Promise<RankingsResponse> {
+  const qs = new URLSearchParams();
+  qs.set('set', params.set);
+  qs.set('discipline', params.discipline);
+  if (params.gender && params.gender !== 'all') qs.set('gender', params.gender);
+  if (params.age_group && params.age_group !== 'all') qs.set('age_group', params.age_group);
+  if (params.club && params.club !== 'all') qs.set('club', params.club);
+  if (params.state && params.state !== 'all') qs.set('state', params.state);
+  qs.set('include_provisional', String(params.include_provisional));
+  qs.set('include_international', String(params.include_international));
+  if (params.q && params.q.trim()) qs.set('q', params.q.trim());
+  qs.set('page', String(params.page));
+  qs.set('page_size', String(params.page_size));
+  return fetchJson<RankingsResponse>(`/api/rankings?${qs.toString()}`);
+}
+
+export function getPlayerDetail(keyOrId: string | number): Promise<PlayerDetailResponse> {
+  const raw = String(keyOrId);
+  if (raw.startsWith('usab:')) {
+    return fetchJson<PlayerDetailResponse>(`/api/players/usab/${encodeURIComponent(raw.slice(5))}`);
+  }
+  if (raw.startsWith('club:')) {
+    return fetchJson<PlayerDetailResponse>(`/api/players/club/${encodeURIComponent(raw.slice(5))}`);
+  }
+  if (raw.startsWith('intl:')) {
+    const rest = raw.slice(5);
+    const colon = rest.indexOf(':');
+    if (colon > 0) {
+      const country = rest.slice(0, colon);
+      const slug = rest.slice(colon + 1);
+      return fetchJson<PlayerDetailResponse>(
+        `/api/players/intl/${encodeURIComponent(country)}/${encodeURIComponent(slug)}`
+      );
+    }
+  }
+  return fetchJson<PlayerDetailResponse>(`/api/players/${encodeURIComponent(raw)}`);
+}
+
+export function searchPlayers(
+  q: string,
+  set: RatingSet,
+  discipline: Discipline,
+  limit = 12
+): Promise<PlayerSearchItem[]> {
+  const qs = new URLSearchParams({
+    q,
+    set,
+    discipline,
+    limit: String(limit),
+  });
+  return fetchJson<PlayerSearchItem[]>(`/api/players/search?${qs.toString()}`);
+}
+
+export function predictMatchup(body: {
+  set: RatingSet;
+  discipline: Discipline;
+  team_a: number[];
+  team_b: number[];
+}): Promise<PredictResponse> {
+  return fetchJson<PredictResponse>('/api/predict', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+}
+
+export function fmtOrdinal(n: number): string {
+  return n.toFixed(1);
+}
+
+export function fmtDelta(n: number): string {
+  const sign = n > 0 ? '+' : '';
+  return `${sign}${n.toFixed(1)}`;
+}

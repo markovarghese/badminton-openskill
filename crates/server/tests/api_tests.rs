@@ -1,0 +1,399 @@
+use axum::body::{to_bytes, Body};
+use axum::http::{Request, StatusCode};
+use chrono::{NaiveDate, Utc};
+use db::DatabaseSnapshot;
+use domain::{
+    Discipline, MatchRecord, MatchSource, MatchStatus, OpenSkillConfig, Player, SyncState,
+    Tournament, WinnerSide,
+};
+use ratings::replay_all;
+use serde_json::{json, Value};
+use server::{build_router, AppState, RankingsCache};
+use std::path::Path;
+use std::sync::Arc;
+use tokio::sync::RwLock;
+use tower::ServiceExt;
+
+fn sample_app_state() -> AppState {
+    let cfg = OpenSkillConfig::default();
+    let players = vec![
+        Player {
+            player_id: 1,
+            usab_id: Some("535119".into()),
+            club_player_key: Some("arjun".into()),
+            international_key: None,
+            name: "Arjun Kasu".into(),
+            gender: Some("M".into()),
+            clubs: vec!["Fortius".into()],
+            states: vec!["GA".into()],
+            est_birth_year: Some(2016),
+            country: Some("USA".into()),
+            is_international: false,
+            is_inactive: false,
+            is_alumni: false,
+            last_synced_at: None,
+        },
+        Player {
+            player_id: 2,
+            usab_id: None,
+            club_player_key: Some("alex".into()),
+            international_key: None,
+            name: "Alex Chen".into(),
+            gender: Some("M".into()),
+            clubs: vec!["Metro".into()],
+            states: vec!["TX".into()],
+            est_birth_year: Some(1994),
+            country: Some("USA".into()),
+            is_international: false,
+            is_inactive: false,
+            is_alumni: false,
+            last_synced_at: None,
+        },
+        Player {
+            player_id: 3,
+            usab_id: None,
+            club_player_key: None,
+            international_key: Some("intl:CAN:felix lin".into()),
+            name: "Felix Lin".into(),
+            gender: Some("M".into()),
+            clubs: vec![],
+            states: vec![],
+            est_birth_year: Some(2013),
+            country: Some("CAN".into()),
+            is_international: true,
+            is_inactive: false,
+            is_alumni: false,
+            last_synced_at: None,
+        },
+        Player {
+            player_id: 4,
+            usab_id: Some("408717".into()),
+            club_player_key: None,
+            international_key: None,
+            name: "Michael Sun".into(),
+            gender: Some("M".into()),
+            clubs: vec!["Synergy".into()],
+            states: vec!["NC".into()],
+            est_birth_year: Some(2014),
+            country: Some("USA".into()),
+            is_international: false,
+            is_inactive: false,
+            is_alumni: false,
+            last_synced_at: None,
+        },
+    ];
+
+    let matches = vec![
+        MatchRecord {
+            match_id: 1,
+            source: MatchSource::Usab,
+            match_fingerprint: "fp1".into(),
+            external_key: None,
+            tournament_id: Some(26028),
+            club_event: None,
+            played_date: NaiveDate::from_ymd_opt(2026, 7, 23).unwrap(),
+            discipline: Discipline::Singles,
+            category: Some("BS".into()),
+            age_group: Some("U13".into()),
+            round_name: Some("Final".into()),
+            round_order: 80,
+            team_a_p1: 1,
+            team_a_p2: None,
+            team_b_p1: 3,
+            team_b_p2: None,
+            winner_side: WinnerSide::A,
+            raw_score: Some("21-15, 21-14".into()),
+            status: MatchStatus::Completed,
+            duration_minutes: Some(24),
+            updated_at: Utc::now(),
+        },
+        MatchRecord {
+            match_id: 2,
+            source: MatchSource::Club,
+            match_fingerprint: "fp2".into(),
+            external_key: Some("c1".into()),
+            tournament_id: None,
+            club_event: Some("Friday Ladder".into()),
+            played_date: NaiveDate::from_ymd_opt(2026, 8, 1).unwrap(),
+            discipline: Discipline::Singles,
+            category: None,
+            age_group: None,
+            round_name: None,
+            round_order: 0,
+            team_a_p1: 2,
+            team_a_p2: None,
+            team_b_p1: 1,
+            team_b_p2: None,
+            winner_side: WinnerSide::A,
+            raw_score: Some("21-18, 21-17".into()),
+            status: MatchStatus::Completed,
+            duration_minutes: None,
+            updated_at: Utc::now(),
+        },
+    ];
+
+    let tournaments = vec![Tournament {
+        tournament_id: 26028,
+        source: MatchSource::Usab,
+        name: "2026 Pan Am Junior".into(),
+        tournament_type: Some("PANAM".into()),
+        start_date: Some(NaiveDate::from_ymd_opt(2026, 7, 22).unwrap()),
+        end_date: Some(NaiveDate::from_ymd_opt(2026, 7, 26).unwrap()),
+        region: None,
+        city: Some("Joao Pessoa".into()),
+        state: Some("Brazil".into()),
+        wl_checksum_sha256: None,
+        last_synced_at: None,
+    }];
+
+    let replay = replay_all(&players, &matches, &[], &cfg);
+    let cache = RankingsCache::from_snapshot(
+        DatabaseSnapshot {
+            players,
+            tournaments,
+            matches,
+            overrides: vec![],
+            ratings: replay.ratings,
+            history: replay.history,
+            sync_state: SyncState::default(),
+        },
+        cfg,
+    );
+
+    AppState {
+        cache: Arc::new(RwLock::new(Arc::new(cache))),
+        app_version: "0.1.0".into(),
+        git_sha: "testsha".into(),
+    }
+}
+
+async fn get_json(app: &axum::Router, uri: &str) -> (StatusCode, Value) {
+    let resp = app
+        .clone()
+        .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    let status = resp.status();
+    let bytes = to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
+    let val = serde_json::from_slice(&bytes).unwrap();
+    (status, val)
+}
+
+#[tokio::test]
+async fn serves_all_read_only_api_endpoints_from_in_memory_cache() {
+    let app = build_router(sample_app_state(), Path::new("./nonexistent-dist"));
+
+    // 1. /api/health
+    let (st, health) = get_json(&app, "/api/health").await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(health["status"], "ok");
+    assert_eq!(health["app_version"], "0.1.0");
+    assert_eq!(health["players_count"], 4);
+
+    // 2. /api/meta
+    let (st, meta) = get_json(&app, "/api/meta").await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(meta["openskill"]["limit_sigma"], true);
+
+    // 3. /api/rankings with international filter
+    let (st, r_all) = get_json(&app, "/api/rankings?set=usab&discipline=singles").await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(r_all["total"], 2);
+
+    let (st, r_no_intl) = get_json(
+        &app,
+        "/api/rankings?set=usab&discipline=singles&include_international=false",
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(r_no_intl["total"], 1);
+    assert_eq!(
+        r_no_intl["items"][0]["feathers_url"],
+        "https://www.16feathers.org/#player/535119"
+    );
+
+    // 4. /api/players/1 and natural-key routes (/usab/, /club/, /intl/)
+    let (st, detail) = get_json(&app, "/api/players/1").await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(detail["name"], "Arjun Kasu");
+    assert_eq!(detail["player_key"], "usab:535119");
+    assert_eq!(detail["player_url"], "/players/usab/535119");
+    assert_eq!(detail["matches"].as_array().unwrap().len(), 2);
+
+    let (st, by_usab) = get_json(&app, "/api/players/usab/535119").await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(by_usab["player_id"], 1);
+
+    let (st, by_club) = get_json(&app, "/api/players/club/alex").await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(by_club["player_id"], 2);
+    assert_eq!(by_club["player_url"], "/players/club/alex");
+
+    let (st, by_intl) = get_json(&app, "/api/players/intl/can/felix-lin").await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(by_intl["player_id"], 3);
+    assert_eq!(by_intl["player_url"], "/players/intl/can/felix-lin");
+
+    // 5. /api/players/search
+    let (st, search) = get_json(
+        &app,
+        "/api/players/search?q=arjun&set=club&discipline=singles",
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(search.as_array().unwrap().len(), 1);
+
+    // 6. POST /api/predict (1v1 and 2v2)
+    let pred_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/predict")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "set": "club",
+                        "discipline": "doubles",
+                        "team_a": [1, 2],
+                        "team_b": [3, 4]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(pred_resp.status(), StatusCode::OK);
+    let bytes = to_bytes(pred_resp.into_body(), 1024 * 1024).await.unwrap();
+    let pred: Value = serde_json::from_slice(&bytes).unwrap();
+    let p_a = pred["team_a_win_prob"].as_f64().unwrap();
+    let p_b = pred["team_b_win_prob"].as_f64().unwrap();
+    assert!((p_a + p_b - 1.0).abs() < 1e-9);
+    assert!(pred["draw_quality"].as_f64().unwrap() > 0.0);
+}
+
+#[tokio::test]
+async fn history_order_matches_replay_round_order_even_when_later_round_has_lower_match_id() {
+    let cfg = OpenSkillConfig::default();
+    let players = vec![
+        Player {
+            player_id: 1,
+            usab_id: Some("100".into()),
+            club_player_key: None,
+            international_key: None,
+            name: "Player One".into(),
+            gender: Some("F".into()),
+            clubs: vec![],
+            states: vec![],
+            est_birth_year: Some(2016),
+            country: Some("USA".into()),
+            is_international: false,
+            is_inactive: false,
+            is_alumni: false,
+            last_synced_at: None,
+        },
+        Player {
+            player_id: 2,
+            usab_id: Some("200".into()),
+            club_player_key: None,
+            international_key: None,
+            name: "Player Two".into(),
+            gender: Some("F".into()),
+            clubs: vec![],
+            states: vec![],
+            est_birth_year: Some(2016),
+            country: Some("USA".into()),
+            is_international: false,
+            is_inactive: false,
+            is_alumni: false,
+            last_synced_at: None,
+        },
+    ];
+
+    let d = NaiveDate::from_ymd_opt(2025, 3, 22).unwrap();
+    // Consolation round (round_order 150) has LOWER match_id (10) than Main Draw Round of 16 (round_order 50, match_id 20)
+    let matches = vec![
+        MatchRecord {
+            match_id: 10,
+            source: MatchSource::Usab,
+            match_fingerprint: "cons".into(),
+            external_key: None,
+            tournament_id: Some(1),
+            club_event: None,
+            played_date: d,
+            discipline: Discipline::Singles,
+            category: Some("GS".into()),
+            age_group: Some("U11".into()),
+            round_name: Some("Consolation round of 16".into()),
+            round_order: 150,
+            team_a_p1: 1,
+            team_a_p2: None,
+            team_b_p1: 2,
+            team_b_p2: None,
+            winner_side: WinnerSide::B,
+            raw_score: Some("21-9".into()),
+            status: MatchStatus::Completed,
+            duration_minutes: None,
+            updated_at: Utc::now(),
+        },
+        MatchRecord {
+            match_id: 20,
+            source: MatchSource::Usab,
+            match_fingerprint: "main".into(),
+            external_key: None,
+            tournament_id: Some(1),
+            club_event: None,
+            played_date: d,
+            discipline: Discipline::Singles,
+            category: Some("GS".into()),
+            age_group: Some("U11".into()),
+            round_name: Some("Round of 16".into()),
+            round_order: 50,
+            team_a_p1: 1,
+            team_a_p2: None,
+            team_b_p1: 2,
+            team_b_p2: None,
+            winner_side: WinnerSide::B,
+            raw_score: Some("21-9, 21-13".into()),
+            status: MatchStatus::Completed,
+            duration_minutes: None,
+            updated_at: Utc::now(),
+        },
+    ];
+
+    let replay = replay_all(&players, &matches, &[], &cfg);
+    let cache = RankingsCache::from_snapshot(
+        DatabaseSnapshot {
+            players,
+            tournaments: vec![],
+            matches,
+            overrides: vec![],
+            ratings: replay.ratings,
+            history: replay.history,
+            sync_state: SyncState::default(),
+        },
+        cfg,
+    );
+    let state = AppState {
+        cache: Arc::new(RwLock::new(Arc::new(cache))),
+        app_version: "0.1.0".into(),
+        git_sha: "test".into(),
+    };
+    let app = build_router(state, Path::new("./nonexistent-dist"));
+    let (st, detail) = get_json(&app, "/api/players/1").await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Chart history (oldest-first): Round of 16 (match_id 20) MUST come before Consolation (match_id 10)
+    let hist = detail["history"]["usab_singles"].as_array().unwrap();
+    assert_eq!(hist[0]["match_id"], 20);
+    assert_eq!(hist[1]["match_id"], 10);
+    assert!(
+        hist[0]["ordinal_after"].as_f64().unwrap() > hist[1]["ordinal_after"].as_f64().unwrap()
+    );
+
+    // Match history table (newest-first): exact reverse of chart history
+    let mlist = detail["matches"].as_array().unwrap();
+    assert_eq!(mlist[0]["match_id"], 10);
+    assert_eq!(mlist[1]["match_id"], 20);
+}

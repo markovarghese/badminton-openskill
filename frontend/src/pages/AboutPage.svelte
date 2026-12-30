@@ -1,0 +1,153 @@
+<script lang="ts">
+  import type { MetaResponse } from '../lib/api';
+
+  interface Props {
+    meta: MetaResponse | null;
+  }
+
+  let { meta }: Props = $props();
+</script>
+
+<div class="page-header">
+  <div>
+    <h1 class="page-title">Methodology &amp; System Status</h1>
+    <p class="page-subtitle">
+      How OpenSkill v5.2.0 Plackett-Luce ratings are computed, calibrated, and synced with 16feathers.org.
+    </p>
+  </div>
+</div>
+
+<div class="grid-2" style="margin-bottom: 18px;">
+  <div class="card">
+    <h2 class="sec-h">OpenSkill v5.2.0 (Plackett-Luce)</h2>
+    <p>
+      Every player is modeled by a Gaussian skill estimate <strong>μ</strong> (mean skill) and
+      <strong>σ</strong> (uncertainty). New domestic players begin at
+      <code>μ = {meta?.openskill.mu ?? 25.0}</code>,
+      <code>σ = {(meta?.openskill.sigma ?? 8.333).toFixed(3)}</code>.
+    </p>
+    <p>
+      Before each rated match, small dynamics noise
+      <code>τ = {(meta?.openskill.tau ?? 0.0833).toFixed(4)}</code> is added to σ so ratings stay
+      responsive over time, and <code>limitSigma = {String(meta?.openskill.limit_sigma ?? true)}</code>
+      ensures winning a match never lowers a player's leaderboard ordinal.
+    </p>
+    <p>
+      <strong>Display Ordinal:</strong>
+      <code>1500 + 20 × (μ − 3σ)</code>. A newcomer starts at <code>1500.0</code>, and an average
+      settled player sits near <code>2000</code>.
+    </p>
+  </div>
+
+  <div class="card">
+    <h2 class="sec-h">Score-Margin Weighting &amp; Edge Cases</h2>
+    <ul class="clean-list">
+      <li>
+        <strong>Normalized Game Margins:</strong> Each game computes
+        <code>gᵢ = (wᵢ − lᵢ) / max(wᵢ, lᵢ)</code> across 15-pt, 21-pt, and deuce games, averaged and
+        clamped to <code>[0, 1]</code> so a best-of-3 winner with fewer total points is never inverted.
+      </li>
+      <li>
+        <strong>Dominance Threshold:</strong> Close wins (≤ ~25% point margin, e.g., 21–16) apply a
+        standard <code>1.0×</code> update. Dominant wins beyond <code>margin = {meta?.openskill.margin ?? 2.5}</code>
+        amplify μ logarithmically while keeping σ unaffected.
+      </li>
+      <li>
+        <strong>Walkovers &amp; Nullified:</strong> Persisted with badges for full auditability and
+        skipped in rating updates.
+      </li>
+      <li>
+        <strong>Retirements:</strong> Rated as pure Win/Loss without margin amplification.
+      </li>
+      <li>
+        <strong>International / PanAm Prior:</strong> Non-USAB international opponents start at
+        <code>μ = {meta?.openskill.international_mu ?? 32.0}</code>,
+        <code>σ = {meta?.openskill.international_sigma ?? 6.0}</code> so USAB juniors receive fair
+        rating credit against international rosters.
+      </li>
+    </ul>
+  </div>
+</div>
+
+<div class="grid-2">
+  <div class="card">
+    <h2 class="sec-h">Data Sources &amp; Attribution</h2>
+    <p>
+      USAB junior tournament match data is politely synced from
+      <a href="https://www.16feathers.org" target="_blank" rel="noopener noreferrer">16feathers.org ↗</a>.
+      Player pages link directly back to <code>16feathers.org/#player/&lt;usab_id&gt;</code> for full
+      USAB bios, tournament placements, and medals.
+    </p>
+    <p>
+      Club matches and score overrides live in version-controlled <code>data/*.csv</code> files validated
+      in CI. All age groups and genders are pooled per discipline (<code>Singles</code> and
+      <code>Doubles</code>) across two ladders: <strong>USAB</strong> and <strong>Club (Combined)</strong>.
+    </p>
+  </div>
+
+  <div class="card">
+    <h2 class="sec-h">Live Runtime &amp; Sync Status</h2>
+    {#if meta}
+      <dl class="status-grid">
+        <dt>App Version</dt>
+        <dd class="mono">v{meta.app_version} ({meta.git_sha})</dd>
+
+        <dt>In-Memory Cache</dt>
+        <dd class="mono">{meta.players_count.toLocaleString()} players · {meta.matches_count.toLocaleString()} matches</dd>
+
+        <dt>16feathers db-mtime</dt>
+        <dd class="mono">{meta.feathers_db_mtime ?? 'Not synced yet'}</dd>
+
+        <dt>Last Sync Completed</dt>
+        <dd class="mono">{meta.last_sync_completed_at ?? '—'}</dd>
+
+        <dt>Last Recompute Time</dt>
+        <dd class="mono">
+          {meta.last_recompute_duration_ms !== null ? `${meta.last_recompute_duration_ms} ms` : '—'}
+        </dd>
+
+        <dt>CSV Bundle SHA-256</dt>
+        <dd class="mono">{meta.csv_bundle_hash ? meta.csv_bundle_hash.slice(0, 16) + '…' : '—'}</dd>
+      </dl>
+    {:else}
+      <p style="color: var(--text-subtle);">Loading system metadata...</p>
+    {/if}
+  </div>
+</div>
+
+<style>
+  .sec-h {
+    margin: 0 0 10px;
+    font-size: 1.08rem;
+  }
+  p {
+    margin: 0 0 10px;
+    color: var(--text-muted);
+    font-size: 0.93rem;
+  }
+  .clean-list {
+    margin: 0;
+    padding-left: 18px;
+    color: var(--text-muted);
+    font-size: 0.92rem;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .status-grid {
+    display: grid;
+    grid-template-columns: 160px 1fr;
+    gap: 8px 12px;
+    margin: 0;
+    font-size: 0.88rem;
+  }
+  dt {
+    color: var(--text-subtle);
+    font-weight: 600;
+  }
+  dd {
+    margin: 0;
+    color: var(--text);
+    word-break: break-all;
+  }
+</style>

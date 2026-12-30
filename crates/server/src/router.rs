@@ -1,0 +1,231 @@
+use crate::api::{
+    health_handler, meta_handler, player_detail_by_club_handler, player_detail_by_intl_handler,
+    player_detail_by_usab_handler, player_detail_handler, player_search_handler, predict_handler,
+    rankings_handler, AppState,
+};
+use crate::cache::RankingsCache;
+use anyhow::Result;
+use axum::routing::{get, post};
+use axum::Router;
+use db::{load_snapshot, run_migrations, DbConfig, DbConn};
+use domain::OpenSkillConfig;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+use sync::{reconcile_csv_dir, run_feathers_sync, FeathersClient, SyncOptions};
+use tokio::sync::RwLock;
+use tower_http::compression::CompressionLayer;
+use tower_http::cors::CorsLayer;
+use tower_http::services::{ServeDir, ServeFile};
+use tower_http::trace::TraceLayer;
+use tracing::{error, info, warn};
+
+#[derive(Debug, Clone)]
+pub struct ServerConfig {
+    pub host: String,
+    pub port: u16,
+    pub data_dir: PathBuf,
+    pub frontend_dist_dir: PathBuf,
+    pub enable_daily_sync: bool,
+    pub sync_interval_hours: u64,
+    pub feathers_base_url: String,
+    pub app_version: String,
+    pub git_sha: String,
+}
+
+impl ServerConfig {
+    pub fn from_env() -> Self {
+        Self {
+            host: std::env::var("HOST").unwrap_or_else(|_| "0.0.0.0".to_string()),
+            port: std::env::var("PORT")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(8080),
+            data_dir: PathBuf::from(
+                std::env::var("DATA_DIR").unwrap_or_else(|_| "./data".to_string()),
+            ),
+            frontend_dist_dir: PathBuf::from(
+                std::env::var("FRONTEND_DIST_DIR")
+                    .unwrap_or_else(|_| "./frontend/dist".to_string()),
+            ),
+            enable_daily_sync: std::env::var("ENABLE_DAILY_SYNC")
+                .map(|v| matches!(v.to_ascii_lowercase().as_str(), "true" | "1" | "yes"))
+                .unwrap_or(true),
+            sync_interval_hours: std::env::var("SYNC_INTERVAL_HOURS")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(24),
+            feathers_base_url: std::env::var("FEATHERS_BASE_URL")
+                .unwrap_or_else(|_| "https://www.16feathers.org".to_string()),
+            app_version: option_env!("APP_VERSION")
+                .unwrap_or(env!("CARGO_PKG_VERSION"))
+                .to_string(),
+            git_sha: option_env!("GIT_SHA").unwrap_or("dev").to_string(),
+        }
+    }
+}
+
+pub fn build_router(state: AppState, frontend_dist_dir: &Path) -> Router {
+    let api = Router::new()
+        .route("/health", get(health_handler))
+        .route("/meta", get(meta_handler))
+        .route("/rankings", get(rankings_handler))
+        .route("/players/search", get(player_search_handler))
+        .route(
+            "/players/usab/{usab_id}",
+            get(player_detail_by_usab_handler),
+        )
+        .route(
+            "/players/club/{club_key}",
+            get(player_detail_by_club_handler),
+        )
+        .route(
+            "/players/intl/{country}/{slug}",
+            get(player_detail_by_intl_handler),
+        )
+        .route("/players/{id}", get(player_detail_handler))
+        .route("/predict", post(predict_handler));
+
+    let mut router = Router::new()
+        .nest("/api", api)
+        .with_state(state)
+        .layer(CompressionLayer::new())
+        .layer(CorsLayer::permissive())
+        .layer(TraceLayer::new_for_http());
+
+    let index_html = frontend_dist_dir.join("index.html");
+    if frontend_dist_dir.exists() && index_html.exists() {
+        info!(dir = %frontend_dist_dir.display(), "serving SPA static assets");
+        let spa = ServeDir::new(frontend_dist_dir).not_found_service(ServeFile::new(index_html));
+        router = router.fallback_service(spa);
+    } else {
+        warn!(
+            dir = %frontend_dist_dir.display(),
+            "frontend dist directory not found; serving API-only mode"
+        );
+    }
+
+    router
+}
+
+/// Boot the server:
+/// 1. Open short-lived DB connection -> run migrations, reconcile `data/*.csv` if hash changed,
+///    load complete `RankingsCache` snapshot, and drop the DB connection immediately so Azure SQL
+///    Serverless can auto-pause.
+/// 2. Optionally spawn the daily background sync task (which checks `/api/db-mtime` *before*
+///    waking the DB).
+/// 3. Serve HTTP exclusively from `Arc<RankingsCache>` with zero DB queries on web traffic.
+pub async fn run_server(db_cfg: DbConfig, server_cfg: ServerConfig) -> Result<()> {
+    let openskill_cfg = OpenSkillConfig::default();
+
+    // Short-lived startup DB hydration scope
+    let initial_cache = {
+        run_migrations(&db_cfg).await?;
+        let mut conn = DbConn::connect(&db_cfg).await?;
+        if server_cfg.data_dir.exists() {
+            match reconcile_csv_dir(&mut conn, &server_cfg.data_dir, false, &openskill_cfg).await {
+                Ok(res) if res.changed => {
+                    info!(
+                        club_players = res.club_players_upserted,
+                        club_matches = res.club_matches_upserted,
+                        "startup CSV reconciliation applied"
+                    );
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    error!(error = %e, "startup CSV reconciliation failed");
+                    return Err(e);
+                }
+            }
+        }
+        let snap = load_snapshot(&mut conn).await?;
+        // conn dropped here -> zero idle DB connections held!
+        Arc::new(RankingsCache::from_snapshot(snap, openskill_cfg.clone()))
+    };
+
+    info!(
+        players = initial_cache.players.len(),
+        matches = initial_cache.matches_by_id.len(),
+        "hydrated in-memory RankingsCache; database connection closed"
+    );
+
+    let state = AppState {
+        cache: Arc::new(RwLock::new(initial_cache)),
+        app_version: server_cfg.app_version.clone(),
+        git_sha: server_cfg.git_sha.clone(),
+    };
+
+    if server_cfg.enable_daily_sync {
+        spawn_daily_sync_task(state.clone(), db_cfg, server_cfg.clone(), openskill_cfg);
+    }
+
+    let app = build_router(state, &server_cfg.frontend_dist_dir);
+    let addr: SocketAddr = format!("{}:{}", server_cfg.host, server_cfg.port).parse()?;
+    info!(%addr, version = %server_cfg.app_version, "listening for HTTP traffic");
+
+    let listener = tokio::net::TcpListener::bind(addr).await?;
+    axum::serve(listener, app).await?;
+    Ok(())
+}
+
+fn spawn_daily_sync_task(
+    state: AppState,
+    db_cfg: DbConfig,
+    server_cfg: ServerConfig,
+    openskill_cfg: OpenSkillConfig,
+) {
+    let interval = Duration::from_secs(server_cfg.sync_interval_hours.max(1) * 3600);
+    tokio::spawn(async move {
+        let client = match FeathersClient::polite(&server_cfg.feathers_base_url) {
+            Ok(c) => c,
+            Err(e) => {
+                error!(error = %e, "failed to initialize 16feathers client for daily sync");
+                return;
+            }
+        };
+
+        let mut ticker = tokio::time::interval(interval);
+        // First tick is immediate; skip it so startup stays fast and wait one full interval
+        ticker.tick().await;
+
+        loop {
+            ticker.tick().await;
+            let known_mtime = state.snapshot().await.sync_state.feathers_db_mtime.clone();
+            let opts = SyncOptions {
+                known_db_mtime: known_mtime,
+                ..Default::default()
+            };
+            match run_feathers_sync(&db_cfg, &client, &opts, &openskill_cfg).await {
+                Ok(rep) if rep.skipped_unchanged => {
+                    info!(db_mtime = %rep.db_mtime, "daily sync check: unchanged");
+                }
+                Ok(rep) => {
+                    info!(
+                        players_synced = rep.players_synced,
+                        matches_upserted = rep.matches_upserted,
+                        "daily sync updated DB; reloading RankingsCache"
+                    );
+                    match DbConn::connect(&db_cfg).await {
+                        Ok(mut conn) => match load_snapshot(&mut conn).await {
+                            Ok(snap) => {
+                                state
+                                    .swap_cache(Arc::new(RankingsCache::from_snapshot(
+                                        snap,
+                                        openskill_cfg.clone(),
+                                    )))
+                                    .await;
+                                info!("atomically swapped RankingsCache after daily sync");
+                            }
+                            Err(e) => error!(error = %e, "failed reloading snapshot after sync"),
+                        },
+                        Err(e) => error!(error = %e, "failed reconnecting DB after sync"),
+                    }
+                }
+                Err(e) => {
+                    warn!(error = %e, "daily 16feathers sync failed; will retry on next cycle");
+                }
+            }
+        }
+    });
+}

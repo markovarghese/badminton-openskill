@@ -1,0 +1,48 @@
+services:
+  mssql:
+    image: mcr.microsoft.com/mssql/server:2022-latest
+    container_name: badminton-openskill-mssql
+    environment:
+      ACCEPT_EULA: "Y"
+      MSSQL_PID: "Developer"
+      MSSQL_SA_PASSWORD: "${MSSQL_SA_PASSWORD:-LocalDev!Strong123}"
+    ports:
+      - "1433:1433"
+    volumes:
+      - mssql_data:/var/opt/mssql
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "/opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -P \"$${MSSQL_SA_PASSWORD}\" -C -Q 'SELECT 1' || /opt/mssql-tools/bin/sqlcmd -S localhost -U sa -P \"$${MSSQL_SA_PASSWORD}\" -Q 'SELECT 1'"
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 15
+      start_period: 15s
+
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        APP_VERSION: "0.1.0"
+        GIT_SHA: "local"
+    container_name: badminton-openskill-app
+    profiles: ["app"]
+    depends_on:
+      mssql:
+        condition: service_healthy
+    environment:
+      MSSQL_CONNECTION_STRING: "tcp:mssql,1433;database=badminton_openskill;user=sa;password=${MSSQL_SA_PASSWORD:-LocalDev!Strong123};encrypt=on;trust_server_certificate=true"
+      PORT: "8080"
+      HOST: "0.0.0.0"
+      DATA_DIR: "/app/data"
+      FRONTEND_DIST_DIR: "/app/frontend/dist"
+      ENABLE_DAILY_SYNC: "false"
+      RUST_LOG: "info,mssql_tds=warn"
+    ports:
+      - "8080:8080"
+
+volumes:
+  mssql_data:

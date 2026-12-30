@@ -1,0 +1,658 @@
+use crate::feathers_client::{FeathersClient, FeathersPlayerMatch, FeathersTournamentDetail};
+use crate::recompute::recompute_ratings_in_db;
+use anyhow::Result;
+use chrono::{NaiveDate, Utc};
+use db::{
+    ensure_usab_player_stub, load_all_matches, load_all_players, load_all_tournaments,
+    load_sync_state, nullify_match, update_sync_state, upsert_international_player, upsert_match,
+    upsert_tournament, upsert_usab_player, DbConfig, DbConn, UpsertMatchInput,
+    UpsertUsabPlayerInput,
+};
+use domain::{
+    canonicalize_teams, compute_match_fingerprint, flip_score_string, make_international_key,
+    parse_score, round_to_order, strip_seeding_suffix, Discipline, MatchSource, MatchStatus,
+    OpenSkillConfig, Tournament,
+};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeSet, HashMap, HashSet};
+use tracing::{info, warn};
+
+#[derive(Debug, Clone)]
+pub struct SyncOptions {
+    pub force: bool,
+    pub limit_tournaments: Option<usize>,
+    pub limit_players: Option<usize>,
+    pub rolling_sweep_limit: usize,
+    pub known_db_mtime: Option<String>,
+}
+
+impl Default for SyncOptions {
+    fn default() -> Self {
+        Self {
+            force: false,
+            limit_tournaments: None,
+            limit_players: None,
+            rolling_sweep_limit: 150,
+            known_db_mtime: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct SyncReport {
+    pub skipped_unchanged: bool,
+    pub db_mtime: String,
+    pub tournaments_checked: usize,
+    pub tournaments_changed: usize,
+    pub players_synced: usize,
+    pub matches_upserted: usize,
+    pub matches_changed: usize,
+    pub matches_nullified: usize,
+}
+
+/// Compute a deterministic SHA-256 checksum over a tournament's `(category, age_group, player_id, wins, losses)` table.
+pub fn compute_tournament_wl_checksum(detail: &FeathersTournamentDetail) -> String {
+    let mut rows: Vec<String> = Vec::new();
+    for ev in &detail.events {
+        for p in &ev.players {
+            rows.push(format!(
+                "{}|{}|{}|{}|{}",
+                ev.category.trim().to_ascii_uppercase(),
+                ev.age_group.trim().to_ascii_uppercase(),
+                p.player_id.trim(),
+                p.wins,
+                p.losses
+            ));
+        }
+    }
+    rows.sort();
+    let mut hasher = Sha256::new();
+    for row in rows {
+        hasher.update(row.as_bytes());
+        hasher.update(b"\n");
+    }
+    hex::encode(hasher.finalize())
+}
+
+/// Determine whether a `(player_id, country)` pair represents a domestic USAB player
+/// (whose `/api/player/<id>` profile should be fetched) vs an international PanAm opponent.
+pub fn is_domestic_usab_id(player_id: &str, country: &str) -> bool {
+    let id = player_id.trim();
+    let c = country.trim().to_ascii_uppercase();
+    if id.is_empty() || id.starts_with("bwf_") || !id.chars().all(|ch| ch.is_ascii_digit()) {
+        return false;
+    }
+    c.is_empty() || c == "USA"
+}
+
+/// Run the full `16feathers.org` sync workflow.
+///
+/// Step 1 checks `/api/db-mtime` *before* connecting to SQL Server so Azure SQL Serverless
+/// remains auto-paused when nothing changed upstream.
+pub async fn run_feathers_sync(
+    db_cfg: &DbConfig,
+    client: &FeathersClient,
+    opts: &SyncOptions,
+    openskill_cfg: &OpenSkillConfig,
+) -> Result<SyncReport> {
+    let remote_mtime = client.fetch_db_mtime().await?;
+
+    // Fast no-DB-wakeup short-circuit when caller provided last known mtime from RankingsCache
+    if !opts.force && opts.known_db_mtime.as_deref() == Some(remote_mtime.as_str()) {
+        info!(db_mtime = %remote_mtime, "16feathers db-mtime unchanged (in-memory check); skipping without waking DB");
+        return Ok(SyncReport {
+            skipped_unchanged: true,
+            db_mtime: remote_mtime,
+            tournaments_checked: 0,
+            tournaments_changed: 0,
+            players_synced: 0,
+            matches_upserted: 0,
+            matches_changed: 0,
+            matches_nullified: 0,
+        });
+    }
+
+    let mut conn = DbConn::connect(db_cfg).await?;
+    let mut sync_state = load_sync_state(&mut conn).await?;
+
+    if !opts.force && sync_state.feathers_db_mtime.as_deref() == Some(remote_mtime.as_str()) {
+        info!(db_mtime = %remote_mtime, "16feathers db-mtime unchanged (DB check); skipping sync");
+        return Ok(SyncReport {
+            skipped_unchanged: true,
+            db_mtime: remote_mtime,
+            tournaments_checked: 0,
+            tournaments_changed: 0,
+            players_synced: 0,
+            matches_upserted: 0,
+            matches_changed: 0,
+            matches_nullified: 0,
+        });
+    }
+
+    sync_state.last_sync_started_at = Some(Utc::now());
+    update_sync_state(&mut conn, &sync_state).await?;
+
+    // Step 2: Fetch tournament catalog & diff per-tournament W/L checksums
+    let existing_tournaments: HashMap<i64, Tournament> = load_all_tournaments(&mut conn)
+        .await?
+        .into_iter()
+        .map(|t| (t.tournament_id, t))
+        .collect();
+
+    let catalog = client.fetch_tournaments().await?;
+    let mut summaries = Vec::new();
+    for list in catalog.by_year.into_values() {
+        summaries.extend(list);
+    }
+    // Sort newest first so `--limit-tournaments` / `--limit-players` smoke tests grab recent events
+    summaries.sort_by(|a, b| {
+        b.start_date
+            .cmp(&a.start_date)
+            .then_with(|| b.id.cmp(&a.id))
+    });
+
+    if let Some(limit_t) = opts.limit_tournaments {
+        summaries.truncate(limit_t);
+    }
+
+    let mut affected_usab_ids: BTreeSet<String> = BTreeSet::new();
+    let mut tournaments_checked = 0usize;
+    let mut tournaments_changed = 0usize;
+
+    for summary in &summaries {
+        // When smoke-testing with `--limit-players`, stop scanning tournaments once we have
+        // enough candidate players to avoid unnecessary requests.
+        if let Some(limit_p) = opts.limit_players {
+            if affected_usab_ids.len() >= limit_p && tournaments_checked >= 1 {
+                break;
+            }
+        }
+
+        let detail = match client.fetch_tournament(summary.id).await {
+            Ok(d) => d,
+            Err(e) => {
+                warn!(tournament_id = summary.id, error = %e, "failed fetching tournament detail; continuing");
+                continue;
+            }
+        };
+        tournaments_checked += 1;
+
+        let checksum = compute_tournament_wl_checksum(&detail);
+        let prev_checksum = existing_tournaments
+            .get(&detail.id)
+            .and_then(|t| t.wl_checksum_sha256.as_deref());
+
+        let is_changed = opts.force || prev_checksum != Some(checksum.as_str());
+        if is_changed {
+            tournaments_changed += 1;
+            for ev in &detail.events {
+                for p in &ev.players {
+                    if is_domestic_usab_id(&p.player_id, &p.country) {
+                        affected_usab_ids.insert(p.player_id.trim().to_string());
+                    }
+                }
+            }
+        }
+
+        let (city, state) = detail
+            .venues
+            .first()
+            .map(|v| (v.city.clone(), v.state.clone()))
+            .unwrap_or_else(|| (summary.city.clone(), summary.state.clone()));
+
+        upsert_tournament(
+            &mut conn,
+            &Tournament {
+                tournament_id: detail.id,
+                source: MatchSource::Usab,
+                name: detail.name,
+                tournament_type: detail
+                    .tournament_type
+                    .or_else(|| summary.tournament_type.clone()),
+                start_date: parse_opt_date(
+                    detail
+                        .start_date
+                        .as_deref()
+                        .or(summary.start_date.as_deref()),
+                ),
+                end_date: parse_opt_date(
+                    detail.end_date.as_deref().or(summary.end_date.as_deref()),
+                ),
+                region: detail.region.or_else(|| summary.region.clone()),
+                city,
+                state,
+                wl_checksum_sha256: Some(checksum),
+                last_synced_at: Some(Utc::now()),
+            },
+        )
+        .await?;
+    }
+
+    // Step 3: Add rolling sweep of oldest-refreshed active USAB players to catch score-only edits
+    let mut rolling_cursor = sync_state.rolling_cursor_player_id.unwrap_or(0);
+    if opts.rolling_sweep_limit > 0 && opts.limit_players.is_none() {
+        let all_players = load_all_players(&mut conn).await?;
+        let active_usab: Vec<_> = all_players
+            .into_iter()
+            .filter(|p| !p.is_international && !p.is_inactive && p.usab_id.is_some())
+            .collect();
+
+        let start_cursor = rolling_cursor;
+        let mut picked = 0usize;
+        for p in active_usab.iter().filter(|p| p.player_id > start_cursor) {
+            if picked >= opts.rolling_sweep_limit {
+                break;
+            }
+            if let Some(ref uid) = p.usab_id {
+                affected_usab_ids.insert(uid.clone());
+                rolling_cursor = p.player_id;
+                picked += 1;
+            }
+        }
+        if picked < opts.rolling_sweep_limit {
+            for p in active_usab.iter() {
+                if picked >= opts.rolling_sweep_limit {
+                    break;
+                }
+                if let Some(ref uid) = p.usab_id {
+                    affected_usab_ids.insert(uid.clone());
+                    rolling_cursor = p.player_id;
+                    picked += 1;
+                }
+            }
+        }
+    }
+
+    let mut target_players: Vec<String> = affected_usab_ids.into_iter().collect();
+    if let Some(limit_p) = opts.limit_players {
+        target_players.truncate(limit_p);
+    }
+
+    // Step 4: Fetch player profiles, deduplicate & upsert matches
+    let mut players_synced = 0usize;
+    let mut matches_upserted = 0usize;
+    let mut matches_changed = 0usize;
+    let mut refreshed_player_ids: HashSet<i64> = HashSet::new();
+    let mut seen_fps_by_tournament: HashMap<i64, HashSet<String>> = HashMap::new();
+    let mut known_tournaments: HashSet<i64> = load_all_tournaments(&mut conn)
+        .await?
+        .into_iter()
+        .map(|t| t.tournament_id)
+        .collect();
+
+    for usab_id in &target_players {
+        let profile = match client.fetch_player(usab_id).await {
+            Ok(p) => p,
+            Err(e) => {
+                warn!(usab_id = %usab_id, error = %e, "failed fetching player profile; skipping");
+                continue;
+            }
+        };
+
+        let self_pid = upsert_usab_player(
+            &mut conn,
+            &UpsertUsabPlayerInput {
+                usab_id: profile.usab_id.clone(),
+                name: strip_seeding_suffix(&profile.name),
+                gender: profile.gender.clone().filter(|g| !g.trim().is_empty()),
+                clubs: profile.clubs.clone(),
+                states: profile.states.clone(),
+                est_birth_year: profile.est_birth_year,
+                is_inactive: profile.inactive,
+                is_alumni: profile.alumni,
+            },
+        )
+        .await?;
+
+        refreshed_player_ids.insert(self_pid);
+        players_synced += 1;
+
+        for pt in &profile.tournaments {
+            // Ensure tournament row exists even for older tournaments not fetched during limited smoke tests
+            if !known_tournaments.contains(&pt.tournament_id) {
+                upsert_tournament(
+                    &mut conn,
+                    &Tournament {
+                        tournament_id: pt.tournament_id,
+                        source: MatchSource::Usab,
+                        name: if pt.name.is_empty() {
+                            format!("Tournament {}", pt.tournament_id)
+                        } else {
+                            pt.name.clone()
+                        },
+                        tournament_type: pt.tournament_type.clone(),
+                        start_date: parse_opt_date(pt.start_date.as_deref()),
+                        end_date: parse_opt_date(pt.start_date.as_deref()),
+                        region: None,
+                        city: pt.city.clone(),
+                        state: pt.state.clone(),
+                        wl_checksum_sha256: None,
+                        last_synced_at: Some(Utc::now()),
+                    },
+                )
+                .await?;
+                known_tournaments.insert(pt.tournament_id);
+            }
+
+            let tournament_default_date = parse_opt_date(pt.start_date.as_deref());
+
+            for ev in &pt.events {
+                let Some(discipline) = Discipline::from_category(&ev.category) else {
+                    continue;
+                };
+
+                for m in &ev.matches {
+                    if let Some((fp, changed)) = ingest_player_match(
+                        &mut conn,
+                        pt.tournament_id,
+                        tournament_default_date,
+                        &ev.category,
+                        &ev.age_group,
+                        discipline,
+                        self_pid,
+                        &profile.usab_id,
+                        m,
+                    )
+                    .await?
+                    {
+                        seen_fps_by_tournament
+                            .entry(pt.tournament_id)
+                            .or_default()
+                            .insert(fp);
+                        matches_upserted += 1;
+                        if changed {
+                            matches_changed += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Step 5: Soft-nullification detection for vanished upstream matches
+    // If a previously synced USAB match in a touched tournament has ALL its domestic USAB
+    // participants refreshed in this sync pass AND did not appear on ANY of their profiles,
+    // mark status = 'nullified' (soft delete + audit log).
+    let mut matches_nullified = 0usize;
+    if !refreshed_player_ids.is_empty() {
+        let player_is_intl: HashMap<i64, bool> = load_all_players(&mut conn)
+            .await?
+            .into_iter()
+            .map(|p| (p.player_id, p.is_international))
+            .collect();
+        let existing_matches = load_all_matches(&mut conn).await?;
+
+        for m in existing_matches {
+            if m.source != MatchSource::Usab || m.status == MatchStatus::Nullified {
+                continue;
+            }
+            let Some(tid) = m.tournament_id else {
+                continue;
+            };
+            let domestic_participants: Vec<i64> = m
+                .all_player_ids()
+                .into_iter()
+                .filter(|pid| !player_is_intl.get(pid).copied().unwrap_or(false))
+                .collect();
+            if domestic_participants.is_empty() {
+                continue;
+            }
+            let all_refreshed = domestic_participants
+                .iter()
+                .all(|pid| refreshed_player_ids.contains(pid));
+            if !all_refreshed {
+                continue;
+            }
+            let was_seen = seen_fps_by_tournament
+                .get(&tid)
+                .is_some_and(|fps| fps.contains(&m.match_fingerprint));
+            if !was_seen {
+                nullify_match(
+                    &mut conn,
+                    m.match_id,
+                    "removed from all participating players' 16feathers profiles",
+                )
+                .await?;
+                matches_nullified += 1;
+            }
+        }
+    }
+
+    // Step 6: Full deterministic recompute + update sync_state
+    recompute_ratings_in_db(&mut conn, openskill_cfg).await?;
+
+    let mut final_state = load_sync_state(&mut conn).await?;
+    // Only record feathers_db_mtime as fully synced when not running a truncated smoke test
+    if opts.limit_players.is_none() && opts.limit_tournaments.is_none() {
+        final_state.feathers_db_mtime = Some(remote_mtime.clone());
+    }
+    final_state.last_sync_completed_at = Some(Utc::now());
+    final_state.rolling_cursor_player_id = Some(rolling_cursor);
+    update_sync_state(&mut conn, &final_state).await?;
+
+    info!(
+        tournaments_checked,
+        tournaments_changed,
+        players_synced,
+        matches_upserted,
+        matches_changed,
+        matches_nullified,
+        "completed 16feathers sync pass"
+    );
+
+    Ok(SyncReport {
+        skipped_unchanged: false,
+        db_mtime: remote_mtime,
+        tournaments_checked,
+        tournaments_changed,
+        players_synced,
+        matches_upserted,
+        matches_changed,
+        matches_nullified,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn ingest_player_match(
+    conn: &mut DbConn,
+    tournament_id: i64,
+    fallback_date: Option<NaiveDate>,
+    category: &str,
+    age_group: &str,
+    discipline: Discipline,
+    self_pid: i64,
+    self_usab_id: &str,
+    m: &FeathersPlayerMatch,
+) -> Result<Option<(String, bool)>> {
+    let result_upper = m.result.trim().to_ascii_uppercase();
+    let self_won = match result_upper.as_str() {
+        "W" => true,
+        "L" => false,
+        _ => return Ok(None),
+    };
+
+    let played_date = parse_opt_date(Some(&m.date))
+        .or(fallback_date)
+        .unwrap_or_else(|| NaiveDate::from_ymd_opt(2021, 1, 1).unwrap());
+
+    // Resolve self side (key -> player_id)
+    let mut self_side: Vec<(String, i64)> = vec![(format!("usab:{self_usab_id}"), self_pid)];
+    if discipline == Discipline::Doubles {
+        let partner_id = m.partner_id.trim();
+        let partner_name = m.partner.trim();
+        if partner_id.is_empty() && partner_name.is_empty() {
+            return Ok(None);
+        }
+        let (pkey, ppid) = if is_domestic_usab_id(partner_id, "") {
+            let pid = ensure_usab_player_stub(conn, partner_id, partner_name).await?;
+            (format!("usab:{partner_id}"), pid)
+        } else {
+            let clean = strip_seeding_suffix(partner_name);
+            let key = make_international_key(&clean, "INTL");
+            let pid = upsert_international_player(conn, &clean, "INTL", None).await?;
+            (key, pid)
+        };
+        self_side.push((pkey, ppid));
+    }
+
+    // Resolve opponent side
+    let opp_count = m
+        .opponent_names
+        .len()
+        .max(m.opponent_ids.len())
+        .max(if m.opponent.trim().is_empty() { 0 } else { 1 });
+    let expected_size = match discipline {
+        Discipline::Singles => 1,
+        Discipline::Doubles => 2,
+    };
+    if opp_count < expected_size {
+        return Ok(None);
+    }
+
+    let mut opp_side: Vec<(String, i64)> = Vec::with_capacity(expected_size);
+    for idx in 0..expected_size {
+        let oid = m.opponent_ids.get(idx).map(|s| s.trim()).unwrap_or("");
+        let oname = m
+            .opponent_names
+            .get(idx)
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(m.opponent.trim());
+        let ocountry = m
+            .opponent_countries
+            .get(idx)
+            .map(|s| s.trim())
+            .unwrap_or("");
+
+        if is_domestic_usab_id(oid, ocountry) {
+            let pid = ensure_usab_player_stub(conn, oid, oname).await?;
+            opp_side.push((format!("usab:{oid}"), pid));
+        } else {
+            let country = if !ocountry.is_empty() && !ocountry.eq_ignore_ascii_case("USA") {
+                ocountry.to_ascii_uppercase()
+            } else {
+                "INTL".to_string()
+            };
+            let clean_name = if oname.is_empty() {
+                format!("International {oid}")
+            } else {
+                strip_seeding_suffix(oname)
+            };
+            let key = make_international_key(&clean_name, &country);
+            let pid = upsert_international_player(
+                conn,
+                &clean_name,
+                &country,
+                infer_gender_from_category(category),
+            )
+            .await?;
+            opp_side.push((key, pid));
+        }
+    }
+
+    let mut key_to_pid: HashMap<String, i64> = HashMap::new();
+    for (k, pid) in self_side.iter().chain(opp_side.iter()) {
+        key_to_pid.insert(k.clone(), *pid);
+    }
+
+    let self_keys: Vec<String> = self_side.iter().map(|(k, _)| k.clone()).collect();
+    let opp_keys: Vec<String> = opp_side.iter().map(|(k, _)| k.clone()).collect();
+
+    let (winner_keys, loser_keys) = if self_won {
+        (&self_keys, &opp_keys)
+    } else {
+        (&opp_keys, &self_keys)
+    };
+
+    let (team_a_keys, team_b_keys, winner_side) = canonicalize_teams(winner_keys, loser_keys);
+    let fp = compute_match_fingerprint(
+        Some(tournament_id),
+        category,
+        age_group,
+        &m.round,
+        &team_a_keys,
+        &team_b_keys,
+        played_date,
+    );
+
+    // Orient score to winner-first
+    let oriented_score = if self_won {
+        m.score.trim().to_string()
+    } else {
+        flip_score_string(&m.score)
+    };
+
+    let status = match parse_score(&oriented_score) {
+        Ok(parsed) => parsed.inferred_status(),
+        Err(_) => {
+            if oriented_score.to_ascii_lowercase().contains("walkover") {
+                MatchStatus::Walkover
+            } else if oriented_score.to_ascii_lowercase().contains("ret") {
+                MatchStatus::Retired
+            } else {
+                MatchStatus::Completed
+            }
+        }
+    };
+
+    let a1 = key_to_pid[&team_a_keys[0]];
+    let a2 = team_a_keys.get(1).map(|k| key_to_pid[k]);
+    let b1 = key_to_pid[&team_b_keys[0]];
+    let b2 = team_b_keys.get(1).map(|k| key_to_pid[k]);
+
+    let (_, changed) = upsert_match(
+        conn,
+        &UpsertMatchInput {
+            source: MatchSource::Usab,
+            match_fingerprint: fp.clone(),
+            external_key: None,
+            tournament_id: Some(tournament_id),
+            club_event: None,
+            played_date,
+            discipline,
+            category: Some(category.to_ascii_uppercase()),
+            age_group: if age_group.trim().is_empty() {
+                None
+            } else {
+                Some(age_group.trim().to_string())
+            },
+            round_name: if m.round.trim().is_empty() {
+                None
+            } else {
+                Some(m.round.trim().to_string())
+            },
+            round_order: round_to_order(&m.round),
+            team_a_p1: a1,
+            team_a_p2: a2,
+            team_b_p1: b1,
+            team_b_p2: b2,
+            winner_side,
+            raw_score: if oriented_score.is_empty() {
+                None
+            } else {
+                Some(oriented_score)
+            },
+            status,
+            duration_minutes: m.duration_minutes,
+        },
+    )
+    .await?;
+
+    Ok(Some((fp, changed)))
+}
+
+fn parse_opt_date(s: Option<&str>) -> Option<NaiveDate> {
+    let raw = s?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    NaiveDate::parse_from_str(raw, "%Y-%m-%d").ok()
+}
+
+fn infer_gender_from_category(category: &str) -> Option<&'static str> {
+    match category.trim().to_ascii_uppercase().as_str() {
+        "BS" | "BD" | "MS" | "MD" => Some("M"),
+        "GS" | "GD" | "WS" | "WD" => Some("F"),
+        _ => None,
+    }
+}

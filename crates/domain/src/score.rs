@@ -1,0 +1,347 @@
+use crate::types::MatchStatus;
+use thiserror::Error;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GameScore {
+    pub winner_pts: u32,
+    pub loser_pts: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ParsedScore {
+    Walkover,
+    Retired(Vec<GameScore>),
+    Completed(Vec<GameScore>),
+    CompletedNoScore,
+}
+
+impl ParsedScore {
+    pub fn inferred_status(&self) -> MatchStatus {
+        match self {
+            ParsedScore::Walkover => MatchStatus::Walkover,
+            ParsedScore::Retired(_) => MatchStatus::Retired,
+            ParsedScore::Completed(_) | ParsedScore::CompletedNoScore => MatchStatus::Completed,
+        }
+    }
+
+    /// Returns parsed games only if this is a completed match with numeric scores.
+    pub fn completed_games(&self) -> Option<&[GameScore]> {
+        match self {
+            ParsedScore::Completed(games) if !games.is_empty() => Some(games),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Error, Clone, PartialEq, Eq)]
+pub enum ScoreParseError {
+    #[error("invalid score token '{0}'")]
+    InvalidToken(String),
+}
+
+/// Parse a badminton score string into structured game scores and status.
+///
+/// Supports:
+/// - `"Walkover"`, `"W.O."`, `"WO"`, `"w/o"`
+/// - `"21-15, 5-2 Ret."`, `"21-15, 5-2 Retired"`
+/// - 15-point, 21-point, single-game consolation, and deuce games (`"24-22, 16-21, 21-18"`, `"30-29, 21-19"`)
+/// - Blank/empty score (`CompletedNoScore`)
+pub fn parse_score(raw: &str) -> Result<ParsedScore, ScoreParseError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(ParsedScore::CompletedNoScore);
+    }
+
+    let lower = trimmed.to_ascii_lowercase();
+    if lower == "walkover"
+        || lower == "w.o."
+        || lower == "wo"
+        || lower == "w/o"
+        || lower.starts_with("walkover")
+    {
+        return Ok(ParsedScore::Walkover);
+    }
+
+    let is_retired = lower.contains("ret")
+        || lower.contains("retired")
+        || lower.contains("injury")
+        || lower.contains("default");
+
+    let cleaned = strip_status_markers(trimmed);
+    if cleaned.is_empty() {
+        return if is_retired {
+            Ok(ParsedScore::Retired(Vec::new()))
+        } else {
+            Ok(ParsedScore::CompletedNoScore)
+        };
+    }
+
+    let mut games = Vec::new();
+    for part in cleaned.split([',', ';']) {
+        let token = part.trim();
+        if token.is_empty() {
+            continue;
+        }
+        // Handle whitespace-separated games if there are no commas
+        for sub in token.split_whitespace() {
+            let sub_trimmed = sub.trim();
+            if sub_trimmed.is_empty() {
+                continue;
+            }
+            let (a, b) = parse_game_pair(sub_trimmed)?;
+            games.push(GameScore {
+                winner_pts: a,
+                loser_pts: b,
+            });
+        }
+    }
+
+    if is_retired {
+        Ok(ParsedScore::Retired(games))
+    } else if games.is_empty() {
+        Ok(ParsedScore::CompletedNoScore)
+    } else {
+        Ok(ParsedScore::Completed(games))
+    }
+}
+
+fn strip_status_markers(raw: &str) -> String {
+    let mut out = Vec::new();
+    for token in raw.split_whitespace() {
+        let low = token
+            .trim_matches(|c: char| !c.is_ascii_alphanumeric())
+            .to_ascii_lowercase();
+        if matches!(
+            low.as_str(),
+            "ret"
+                | "retired"
+                | "retirement"
+                | "wo"
+                | "walkover"
+                | "def"
+                | "default"
+                | "inj"
+                | "injury"
+        ) {
+            continue;
+        }
+        out.push(token);
+    }
+    out.join(" ")
+}
+
+fn parse_game_pair(token: &str) -> Result<(u32, u32), ScoreParseError> {
+    let normalized = token.replace(['–', '—'], "-");
+    let mut parts = normalized.split('-');
+    let left = parts
+        .next()
+        .ok_or_else(|| ScoreParseError::InvalidToken(token.to_string()))?;
+    let right = parts
+        .next()
+        .ok_or_else(|| ScoreParseError::InvalidToken(token.to_string()))?;
+    if parts.next().is_some() {
+        return Err(ScoreParseError::InvalidToken(token.to_string()));
+    }
+    let a: u32 = left
+        .trim()
+        .parse()
+        .map_err(|_| ScoreParseError::InvalidToken(token.to_string()))?;
+    let b: u32 = right
+        .trim()
+        .parse()
+        .map_err(|_| ScoreParseError::InvalidToken(token.to_string()))?;
+    if a > 50 || b > 50 {
+        return Err(ScoreParseError::InvalidToken(token.to_string()));
+    }
+    Ok((a, b))
+}
+
+/// Flip each `a-b` pair in a score string to `b-a` (used when reading a match from
+/// the losing player's perspective so canonical `raw_score` is always winner-first).
+pub fn flip_score_string(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("walkover") || lower == "w.o." || lower == "wo" || lower == "w/o" {
+        return trimmed.to_string();
+    }
+
+    let is_retired = lower.contains("ret");
+    match parse_score(trimmed) {
+        Ok(ParsedScore::Completed(games)) | Ok(ParsedScore::Retired(games)) => {
+            let flipped: Vec<String> = games
+                .into_iter()
+                .map(|g| format!("{}-{}", g.loser_pts, g.winner_pts))
+                .collect();
+            if is_retired {
+                if flipped.is_empty() {
+                    "Ret.".to_string()
+                } else {
+                    format!("{} Ret.", flipped.join(", "))
+                }
+            } else {
+                flipped.join(", ")
+            }
+        }
+        _ => trimmed.to_string(),
+    }
+}
+
+/// Normalize a CSV score string so it is winner-first when `winner_is_team_b` and the
+/// games indicate Team B won more games (Team A - Team B convention).
+pub fn normalize_club_score_for_winner(raw: &str, winner_is_team_b: bool) -> String {
+    if !winner_is_team_b {
+        return raw.trim().to_string();
+    }
+    match parse_score(raw) {
+        Ok(ParsedScore::Completed(ref games)) if !games.is_empty() => {
+            let side1_wins = games.iter().filter(|g| g.winner_pts > g.loser_pts).count();
+            let side2_wins = games.iter().filter(|g| g.loser_pts > g.winner_pts).count();
+            if side2_wins > side1_wins {
+                flip_score_string(raw)
+            } else {
+                raw.trim().to_string()
+            }
+        }
+        _ => raw.trim().to_string(),
+    }
+}
+
+/// Compute the clamped normalized average point margin from the match winner's perspective:
+///
+/// ```text
+/// g_i = (w_i - l_i) / max(w_i, l_i)
+/// avg_margin = clamp(mean(g_i), 0.0, 1.0)
+/// ```
+///
+/// Clamping at `>= 0.0` ensures best-of-3 matches where the match winner scored fewer
+/// total points (e.g. `21-19, 8-21, 21-19`) fall back cleanly to `0.0` (pure W/L).
+pub fn compute_avg_margin(games: &[GameScore]) -> f64 {
+    let mut sum = 0.0_f64;
+    let mut count = 0usize;
+    for g in games {
+        let denom = g.winner_pts.max(g.loser_pts);
+        if denom == 0 {
+            continue;
+        }
+        sum += (g.winner_pts as f64 - g.loser_pts as f64) / (denom as f64);
+        count += 1;
+    }
+    if count == 0 {
+        return 0.0;
+    }
+    (sum / (count as f64)).clamp(0.0, 1.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_21pt_15pt_and_deuce_scores() {
+        let p21 = parse_score("21-14, 21-16").unwrap();
+        assert_eq!(
+            p21,
+            ParsedScore::Completed(vec![
+                GameScore {
+                    winner_pts: 21,
+                    loser_pts: 14
+                },
+                GameScore {
+                    winner_pts: 21,
+                    loser_pts: 16
+                },
+            ])
+        );
+
+        let p15 = parse_score("15-10, 15-13").unwrap();
+        assert_eq!(
+            p15,
+            ParsedScore::Completed(vec![
+                GameScore {
+                    winner_pts: 15,
+                    loser_pts: 10
+                },
+                GameScore {
+                    winner_pts: 15,
+                    loser_pts: 13
+                },
+            ])
+        );
+
+        let deuce = parse_score("24-22, 16-21, 30-29").unwrap();
+        assert_eq!(
+            deuce,
+            ParsedScore::Completed(vec![
+                GameScore {
+                    winner_pts: 24,
+                    loser_pts: 22
+                },
+                GameScore {
+                    winner_pts: 16,
+                    loser_pts: 21
+                },
+                GameScore {
+                    winner_pts: 30,
+                    loser_pts: 29
+                },
+            ])
+        );
+
+        let single_game = parse_score("15-1").unwrap();
+        assert_eq!(
+            single_game,
+            ParsedScore::Completed(vec![GameScore {
+                winner_pts: 15,
+                loser_pts: 1
+            }])
+        );
+    }
+
+    #[test]
+    fn parses_walkover_retirement_and_blank() {
+        assert_eq!(parse_score("Walkover").unwrap(), ParsedScore::Walkover);
+        assert_eq!(parse_score("w.o.").unwrap(), ParsedScore::Walkover);
+        assert_eq!(parse_score("   ").unwrap(), ParsedScore::CompletedNoScore);
+
+        let ret = parse_score("21-15, 5-2 Ret.").unwrap();
+        assert_eq!(
+            ret,
+            ParsedScore::Retired(vec![
+                GameScore {
+                    winner_pts: 21,
+                    loser_pts: 15
+                },
+                GameScore {
+                    winner_pts: 5,
+                    loser_pts: 2
+                },
+            ])
+        );
+        assert_eq!(ret.inferred_status(), MatchStatus::Retired);
+        assert!(ret.completed_games().is_none());
+    }
+
+    #[test]
+    fn clamps_bo3_loser_more_points_to_zero() {
+        // Winner won 21-19, 8-21, 21-19 -> g1=+2/21, g2=-13/21, g3=+2/21 -> avg = -9/63 < 0 -> clamped to 0.0
+        let parsed = parse_score("21-19, 8-21, 21-19").unwrap();
+        let games = parsed.completed_games().unwrap();
+        assert_eq!(compute_avg_margin(games), 0.0);
+    }
+
+    #[test]
+    fn flips_score_string_correctly() {
+        assert_eq!(flip_score_string("4-15, 5-15"), "15-4, 15-5");
+        assert_eq!(flip_score_string("15-21, 2-5 Ret."), "21-15, 5-2 Ret.");
+        assert_eq!(flip_score_string("Walkover"), "Walkover");
+    }
+
+    #[test]
+    fn rejects_garbage_scores() {
+        assert!(parse_score("abc-def").is_err());
+        assert!(parse_score("21-15-10").is_err());
+    }
+}

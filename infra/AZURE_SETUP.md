@@ -1,0 +1,138 @@
+# Azure Provisioning & GitHub Actions OIDC Setup Guide
+
+This guide provisions **Azure SQL Database (Free Serverless)** + **Azure Container Apps (Consumption)** in Azure subscription **`c00841b0-b03a-4065-a199-634f21d29d6b`** and configures passwordless **GitHub Actions OIDC** deployments from **GHCR** (`ghcr.io/markovarghese/badminton-openskill`).
+
+---
+
+## 1. Prerequisites
+
+- Azure CLI (`az`) logged in with Owner or Contributor + User Access Administrator on subscription `c00841b0-b03a-4065-a199-634f21d29d6b`.
+- GitHub CLI (`gh`) or repository admin access to `markovarghese/badminton-openskill`.
+
+```bash
+az login
+az account set --subscription "c00841b0-b03a-4065-a199-634f21d29d6b"
+```
+
+---
+
+## 2. Provision Azure Resources (`infra/main.bicep`)
+
+Choose a region (e.g., `eastus2` or `centralus`), a globally unique `sqlServerName`, and a strong `sqlAdminPassword`:
+
+```bash
+RG="rg-badminton-openskill"
+LOCATION="eastus2"
+SQL_SERVER="sql-badminton-openskill-mv"
+
+az group create --name "$RG" --location "$LOCATION"
+
+az deployment group create \
+  --resource-group "$RG" \
+  --template-file infra/main.bicep \
+  --parameters \
+    location="$LOCATION" \
+    sqlServerName="$SQL_SERVER" \
+    sqlAdminLogin="sqladmin" \
+    sqlAdminPassword="<STRONG_SQL_PASSWORD>" \
+    containerImage="ghcr.io/markovarghese/badminton-openskill:0.1.0"
+```
+
+> [!NOTE]
+> Make sure the GHCR package `ghcr.io/markovarghese/badminton-openskill` is set to **Public** (in GitHub → Packages → Package settings) so Azure Container Apps can pull images without registry credentials.
+
+---
+
+## 3. Configure GitHub Actions OIDC Federated Identity (Zero Long-Lived Secrets)
+
+Create a Microsoft Entra ID App Registration + Service Principal scoped strictly to `rg-badminton-openskill`:
+
+```bash
+SUB_ID="c00841b0-b03a-4065-a199-634f21d29d6b"
+RG="rg-badminton-openskill"
+APP_NAME="gha-badminton-openskill-deploy"
+
+APP_ID=$(az ad app create --display-name "$APP_NAME" --query appId -o tsv)
+SP_ID=$(az ad sp create --id "$APP_ID" --query id -o tsv)
+TENANT_ID=$(az account show --query tenantId -o tsv)
+
+az role assignment create \
+  --assignee-object-id "$SP_ID" \
+  --assignee-principal-type ServicePrincipal \
+  --role Contributor \
+  --scope "/subscriptions/$SUB_ID/resourceGroups/$RG"
+```
+
+Add federated credentials allowing GitHub Actions on `markovarghese/badminton-openskill` (tags & `main` workflow dispatch) to request short-lived OIDC tokens:
+
+```bash
+# 1. For main branch (workflow_dispatch)
+az ad app federated-credential create --id "$APP_ID" --parameters '{
+  "name": "github-main",
+  "issuer": "https://token.actions.githubusercontent.com",
+  "subject": "repo:markovarghese/badminton-openskill:ref:refs/heads/main",
+  "description": "GitHub Actions deploy from main",
+  "audiences": ["api://AzureADTokenExchange"]
+}'
+
+# 2. For release tags (release published -> deploy.yml)
+az ad app federated-credential create --id "$APP_ID" --parameters '{
+  "name": "github-release-tags",
+  "issuer": "https://token.actions.githubusercontent.com",
+  "subject": "repo:markovarghese/badminton-openskill:ref:refs/tags/v*",
+  "description": "GitHub Actions deploy on release tags",
+  "audiences": ["api://AzureADTokenExchange"]
+}'
+```
+
+Set the GitHub Repository Secrets and Variables:
+
+```bash
+gh secret set AZURE_CLIENT_ID --body "$APP_ID"
+gh secret set AZURE_TENANT_ID --body "$TENANT_ID"
+gh variable set AZURE_RESOURCE_GROUP --body "$RG"
+gh variable set AZURE_CONTAINER_APP_NAME --body "badminton-openskill"
+```
+
+---
+
+## 4. Initial Database Migration & Full `16feathers.org` Backfill
+
+Because the web container is read-only and serves traffic 100% from memory, run the one-time full backfill (~25 minutes at a polite 2–3 req/sec) against Azure SQL after temporarily allowing your workstation IP on the Azure SQL firewall:
+
+```bash
+MY_IP=$(curl -s https://api.ipify.org)
+az sql server firewall-rule create \
+  --resource-group "$RG" \
+  --server "$SQL_SERVER" \
+  --name "WorkstationBackfill" \
+  --start-ip-address "$MY_IP" \
+  --end-ip-address "$MY_IP"
+
+export MSSQL_CONNECTION_STRING="Server=tcp:${SQL_SERVER}.database.windows.net,1433;Initial Catalog=badminton_openskill;User ID=sqladmin;Password=<STRONG_SQL_PASSWORD>;Encrypt=True;TrustServerCertificate=False;"
+
+# 1. Apply T-SQL schema migrations
+cargo run --release --bin badminton-openskill -- migrate
+
+# 2. Import repo-managed club CSVs
+cargo run --release --bin badminton-openskill -- import-csv --data-dir ./data
+
+# 3. Run full polite 16feathers.org sync & OpenSkill replay
+cargo run --release --bin badminton-openskill -- sync --force
+
+# 4. Remove temporary workstation firewall rule
+az sql server firewall-rule delete \
+  --resource-group "$RG" \
+  --server "$SQL_SERVER" \
+  --name "WorkstationBackfill"
+```
+
+After the backfill completes, restart the Container App revision (or deploy a release) so it hydrates `Arc<RankingsCache>` from Azure SQL once and lets Azure SQL Free Serverless auto-pause after 60 minutes of inactivity.
+
+---
+
+## 5. SemVer Releases (`release-please`)
+
+1. Merge commits using Conventional Commits (`feat: ...`, `fix: ...`) into `main`.
+2. `release-please.yml` automatically maintains a Release PR bumping `Cargo.toml`, `frontend/package.json`, and `CHANGELOG.md`.
+3. Merging the Release PR creates tag `vX.Y.Z` + a GitHub Release, triggering `deploy.yml` to build/push the multi-stage container to `ghcr.io/markovarghese/badminton-openskill` and update the Azure Container App via OIDC.

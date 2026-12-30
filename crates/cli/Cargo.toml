@@ -1,0 +1,21 @@
+[package]
+name = "badminton-openskill"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+chrono.workspace = true
+clap.workspace = true
+db.workspace = true
+domain.workspace = true
+dotenvy.workspace = true
+ratings.workspace = true
+serde_json.workspace = true
+server.workspace = true
+sync.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
