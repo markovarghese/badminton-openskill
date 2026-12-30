@@ -806,7 +806,7 @@ mod tests {
              david_kim,David Kim,M,Metro Badminton,TX,1991,\n\
              sofia_patel,Sofia Patel,F,Metro Badminton,TX,2001,\n\
              maya_lin,Maya Lin,F,Metro Badminton,TX,2005,\n\
-             arjun_club,Arjun Kasu,M,Fortius,GA,2016,535119\n",
+             jordan_club,Jordan Lee,M,Northside,GA,2016,100001\n",
         )
         .unwrap();
         fs::write(
@@ -817,7 +817,7 @@ mod tests {
              club_2026_04,2026-11-22,Metro Friday Ladder,doubles,club:alex_chen,club:priya_nair,club:david_kim,club:sofia_patel,A,\"21-15, 21-12\",completed,Mixed club doubles\n\
              club_2026_07,2026-12-13,Metro Friday Ladder,singles,club:sofia_patel,,club:david_kim,,A,\"21-18, 9-4 Ret.\",retired,Ankle tweak in G2\n\
              club_2026_08,2026-12-13,Metro Friday Ladder,singles,club:alex_chen,,club:sofia_patel,,A,Walkover,walkover,Schedule conflict\n\
-             club_2026_09,2026-12-21,Holiday Interclub,singles,usab:535119,,club:maya_lin,,A,\"21-13, 21-15\",completed,USAB-linked club match\n",
+             club_2026_09,2026-12-21,Holiday Interclub,singles,usab:100001,,club:maya_lin,,A,\"21-13, 21-15\",completed,USAB-linked club match\n",
         )
         .unwrap();
         fs::write(

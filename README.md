@@ -7,6 +7,8 @@
 - **Club Players, Matches & Overrides Guide**: [docs/CLUB_DATA.md](docs/CLUB_DATA.md)
 - **Model Tuning & Calibration Report**: [docs/TUNING_REPORT.md](docs/TUNING_REPORT.md)
 - **Azure Deployment Guide**: [infra/AZURE_SETUP.md](infra/AZURE_SETUP.md)
+- **Security Policy**: [SECURITY.md](SECURITY.md)
+- **License**: [MIT](LICENSE)
 
 ## Architecture Highlights
 
@@ -33,6 +35,7 @@ docker compose up -d mssql
 cp .env.example .env
 
 # 3. Run migrations, import club CSVs (if populated), and polite smoke sync (10 players)
+#    Please keep --limit-players small during local development to respect 16feathers.org bandwidth.
 cargo run --bin badminton-openskill -- migrate
 cargo run --bin badminton-openskill -- import-csv --data-dir ./data
 cargo run --bin badminton-openskill -- sync --limit-players 10
@@ -83,3 +86,8 @@ See **[docs/CLUB_DATA.md](docs/CLUB_DATA.md)** for full column schemas, player l
   ```bash
   gh workflow run deploy.yml --ref main -f version=1.0.0
   ```
+
+## License & Data Notice
+
+- **Source Code**: Released under the [MIT License](LICENSE). Built on the MIT-licensed [OpenSkill](https://openskill.philihp.com) algorithm ([philihp/openskill.js](https://github.com/philihp/openskill.js); Weng & Lin, JMLR 2011).
+- **Upstream Tournament Data**: USAB tournament records belong to their respective sources ([16feathers.org](https://www.16feathers.org) / USA Badminton) and are not covered by this repository's MIT code license. If you self-host or develop locally, please respect `16feathers.org`'s bandwidth (use `--limit-players 10` for development and keep polite rate limiting enabled).

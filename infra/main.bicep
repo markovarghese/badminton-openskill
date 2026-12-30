@@ -10,7 +10,7 @@ param appName string = 'badminton-openskill'
 param containerImage string
 
 @description('Globally unique Azure SQL Server name (lowercase alphanumeric and hyphens)')
-param sqlServerName string = 'sql-badminton-openskill-mv'
+param sqlServerName string
 
 @description('Azure SQL Database name')
 param sqlDatabaseName string = 'badminton_openskill'

@@ -58,10 +58,10 @@ async fn mssql_end_to_end_migrations_dedup_merge_and_hydration() {
     let usab_p1 = upsert_usab_player(
         &mut conn,
         &UpsertUsabPlayerInput {
-            usab_id: "535119".into(),
-            name: "Arjun Kasu".into(),
+            usab_id: "100001".into(),
+            name: "Jordan Lee".into(),
             gender: Some("M".into()),
-            clubs: vec!["Fortius".into()],
+            clubs: vec!["Northside".into()],
             states: vec!["GA".into()],
             est_birth_year: Some(2016),
             is_inactive: false,
@@ -71,7 +71,7 @@ async fn mssql_end_to_end_migrations_dedup_merge_and_hydration() {
     .await
     .unwrap();
 
-    let intl_p = upsert_international_player(&mut conn, "Felix Lin [5/8]", "CAN", Some("M"))
+    let intl_p = upsert_international_player(&mut conn, "Sam Rivera [5/8]", "CAN", Some("M"))
         .await
         .unwrap();
 
@@ -79,10 +79,10 @@ async fn mssql_end_to_end_migrations_dedup_merge_and_hydration() {
     let club_p_before_merge = upsert_club_player(
         &mut conn,
         &ClubPlayerCsvRow {
-            club_player_key: "arjun_club".into(),
-            name: "Arjun Kasu".into(),
+            club_player_key: "jordan_club".into(),
+            name: "Jordan Lee".into(),
             gender: Some("M".into()),
-            club: Some("Atlanta Badminton".into()),
+            club: Some("Metro Badminton".into()),
             state: Some("GA".into()),
             est_birth_year: Some(2016),
             usab_id: None,
@@ -133,8 +133,8 @@ async fn mssql_end_to_end_migrations_dedup_merge_and_hydration() {
         "BS",
         "U13",
         "Round of 16",
-        &["usab:535119".into()],
-        &["intl:CAN:felix lin".into()],
+        &["usab:100001".into()],
+        &["intl:CAN:sam rivera".into()],
         date,
     );
 
@@ -254,17 +254,17 @@ async fn mssql_end_to_end_migrations_dedup_merge_and_hydration() {
     .await
     .unwrap();
 
-    // 4. Now link arjun_club -> usab_id 535119 -> must MERGE into usab_p1 and re-point m2_id!
+    // 4. Now link jordan_club -> usab_id 100001 -> must MERGE into usab_p1 and re-point m2_id!
     let merged_pid = upsert_club_player(
         &mut conn,
         &ClubPlayerCsvRow {
-            club_player_key: "arjun_club".into(),
-            name: "Arjun Kasu".into(),
+            club_player_key: "jordan_club".into(),
+            name: "Jordan Lee".into(),
             gender: Some("M".into()),
-            club: Some("Atlanta Badminton".into()),
+            club: Some("Metro Badminton".into()),
             state: Some("GA".into()),
             est_birth_year: Some(2016),
-            usab_id: Some("535119".into()),
+            usab_id: Some("100001".into()),
         },
     )
     .await

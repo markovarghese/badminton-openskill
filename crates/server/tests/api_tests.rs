@@ -19,12 +19,12 @@ fn sample_app_state() -> AppState {
     let players = vec![
         Player {
             player_id: 1,
-            usab_id: Some("535119".into()),
-            club_player_key: Some("arjun".into()),
+            usab_id: Some("100001".into()),
+            club_player_key: Some("jordan".into()),
             international_key: None,
-            name: "Arjun Kasu".into(),
+            name: "Jordan Lee".into(),
             gender: Some("M".into()),
-            clubs: vec!["Fortius".into()],
+            clubs: vec!["Northside".into()],
             states: vec!["GA".into()],
             est_birth_year: Some(2016),
             country: Some("USA".into()),
@@ -53,8 +53,8 @@ fn sample_app_state() -> AppState {
             player_id: 3,
             usab_id: None,
             club_player_key: None,
-            international_key: Some("intl:CAN:felix lin".into()),
-            name: "Felix Lin".into(),
+            international_key: Some("intl:CAN:sam rivera".into()),
+            name: "Sam Rivera".into(),
             gender: Some("M".into()),
             clubs: vec![],
             states: vec![],
@@ -67,12 +67,12 @@ fn sample_app_state() -> AppState {
         },
         Player {
             player_id: 4,
-            usab_id: Some("408717".into()),
+            usab_id: Some("100002".into()),
             club_player_key: None,
             international_key: None,
-            name: "Michael Sun".into(),
+            name: "Casey Kim".into(),
             gender: Some("M".into()),
-            clubs: vec!["Synergy".into()],
+            clubs: vec!["Westside".into()],
             states: vec!["NC".into()],
             est_birth_year: Some(2014),
             country: Some("USA".into()),
@@ -230,19 +230,19 @@ async fn serves_all_read_only_api_endpoints_from_in_memory_cache() {
     assert_eq!(r_no_intl["total"], 1);
     assert_eq!(
         r_no_intl["items"][0]["feathers_url"],
-        "https://www.16feathers.org/#player/535119"
+        "https://www.16feathers.org/#player/100001"
     );
 
     // 4. /api/players/1 and natural-key routes (/usab/, /club/, /intl/)
     let (st, detail) = get_json(&app, "/api/players/1").await;
     assert_eq!(st, StatusCode::OK);
-    assert_eq!(detail["name"], "Arjun Kasu");
-    assert_eq!(detail["player_key"], "usab:535119");
-    assert_eq!(detail["player_url"], "/players/usab/535119");
+    assert_eq!(detail["name"], "Jordan Lee");
+    assert_eq!(detail["player_key"], "usab:100001");
+    assert_eq!(detail["player_url"], "/players/usab/100001");
     assert_eq!(detail["ratings"]["usab_singles"]["ladder_total"], 2);
     assert_eq!(detail["matches"].as_array().unwrap().len(), 2);
 
-    let (st, by_usab) = get_json(&app, "/api/players/usab/535119").await;
+    let (st, by_usab) = get_json(&app, "/api/players/usab/100001").await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(by_usab["player_id"], 1);
 
@@ -251,15 +251,15 @@ async fn serves_all_read_only_api_endpoints_from_in_memory_cache() {
     assert_eq!(by_club["player_id"], 2);
     assert_eq!(by_club["player_url"], "/players/club/alex");
 
-    let (st, by_intl) = get_json(&app, "/api/players/intl/can/felix-lin").await;
+    let (st, by_intl) = get_json(&app, "/api/players/intl/can/sam-rivera").await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(by_intl["player_id"], 3);
-    assert_eq!(by_intl["player_url"], "/players/intl/can/felix-lin");
+    assert_eq!(by_intl["player_url"], "/players/intl/can/sam-rivera");
 
     // 5. /api/players/search
     let (st, search) = get_json(
         &app,
-        "/api/players/search?q=arjun&set=club&discipline=singles",
+        "/api/players/search?q=jordan&set=club&discipline=singles",
     )
     .await;
     assert_eq!(st, StatusCode::OK);
@@ -709,7 +709,7 @@ async fn spa_routes_return_200_with_security_headers_and_missing_assets_return_4
     let app = build_router(sample_app_state(), tmp.path());
 
     // 1. Deep-linked SPA routes must return HTTP 200 OK with security headers and no-cache
-    for route in ["/", "/predict", "/about", "/players/usab/535119"] {
+    for route in ["/", "/predict", "/about", "/players/usab/100001"] {
         let resp = app
             .clone()
             .oneshot(Request::builder().uri(route).body(Body::empty()).unwrap())

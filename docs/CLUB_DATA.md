@@ -33,7 +33,7 @@ Because `badminton-openskill` is a **100% read-only web server**, all non-`16fea
 Add a row to `data/club_players.csv` for any club player who does **not** yet have a USAB ID (or if you want to give an existing USAB player a friendly `club:<key>` alias).
 
 > [!NOTE]
-> Players who already exist in `16feathers.org` do **not** need a row in `club_players.csv` — you can reference them directly in `club_matches.csv` as `usab:<usab_id>` (e.g. `usab:1022354`).
+> Players who already exist in `16feathers.org` do **not** need a row in `club_players.csv` — you can reference them directly in `club_matches.csv` as `usab:<usab_id>` (e.g. `usab:100001`).
 
 ### Columns
 
@@ -52,7 +52,7 @@ Add a row to `data/club_players.csv` for any club player who does **not** yet ha
 ```csv
 club_player_key,name,gender,club,state,est_birth_year,usab_id
 alex_chen,Alex Chen,M,Northwest Badminton,WA,2011,
-maya_patel,Maya Patel,F,Northwest Badminton,WA,2010,1022354
+maya_patel,Maya Patel,F,Northwest Badminton,WA,2010,100001
 ```
 
 ### Linking a Club-Only Player to a USAB ID Later
@@ -101,10 +101,10 @@ Add one row per club match to `data/club_matches.csv`.
 
 ```csv
 match_key,played_date,club_event,discipline,team_a_p1,team_a_p2,team_b_p1,team_b_p2,winner,scores,status,notes
-club-2026-09-12-001,2026-09-12,Friday Ladder,singles,club:alex_chen,,usab:1022354,,B,"16-21, 14-21",completed,Court 3
-club-2026-09-12-002,2026-09-12,Friday Ladder,doubles,club:alex_chen,club:maya_patel,usab:1019612,usab:1021785,A,"15-12, 11-15, 15-13",completed,15-pt Best of 3
-club-2026-09-12-003,2026-09-12,Friday Ladder,singles,club:alex_chen,,usab:1019612,,A,"15-11, 4-2 Ret.",retired,Opponent ankle tweak
-club-2026-09-12-004,2026-09-12,Friday Ladder,singles,club:maya_patel,,usab:1021785,,A,,walkover,Opponent withdrew
+club-2026-09-12-001,2026-09-12,Friday Ladder,singles,club:alex_chen,,usab:100001,,B,"16-21, 14-21",completed,Court 3
+club-2026-09-12-002,2026-09-12,Friday Ladder,doubles,club:alex_chen,club:maya_patel,usab:100002,usab:100003,A,"15-12, 11-15, 15-13",completed,15-pt Best of 3
+club-2026-09-12-003,2026-09-12,Friday Ladder,singles,club:alex_chen,,usab:100002,,A,"15-11, 4-2 Ret.",retired,Opponent ankle tweak
+club-2026-09-12-004,2026-09-12,Friday Ladder,singles,club:maya_patel,,usab:100003,,A,,walkover,Opponent withdrew
 ```
 
 ### Editing or Removing a Club Match
@@ -137,7 +137,7 @@ For `target_source = usab`, look up the 64-hex `match_fingerprint` in SQL Server
 SELECT TOP 10 m.match_id, m.played_date, m.match_fingerprint, m.raw_score, m.winner_side, m.status
 FROM dbo.matches m
 JOIN dbo.players p ON p.player_id IN (m.team_a_p1, m.team_a_p2, m.team_b_p1, m.team_b_p2)
-WHERE m.source = 'usab' AND p.usab_id = '1022354'
+WHERE m.source = 'usab' AND p.usab_id = '100001'
 ORDER BY m.played_date DESC;
 ```
 

@@ -147,22 +147,19 @@ mod tests {
 
     #[test]
     fn strips_seeding_brackets_and_normalizes() {
-        assert_eq!(strip_seeding_suffix("Pranav Iyer [3/4]"), "Pranav Iyer");
+        assert_eq!(strip_seeding_suffix("Jordan Lee [3/4]"), "Jordan Lee");
+        assert_eq!(strip_seeding_suffix("Casey Kim [1] "), "Casey Kim");
         assert_eq!(
-            strip_seeding_suffix("Pardhu Pathuri [1] "),
-            "Pardhu Pathuri"
-        );
-        assert_eq!(
-            make_international_key("Felix Lin [5/8]", "can"),
-            "intl:CAN:felix lin"
+            make_international_key("Sam Rivera [5/8]", "can"),
+            "intl:CAN:sam rivera"
         );
     }
 
     #[test]
     fn canonical_fingerprint_is_symmetric_across_all_4_doubles_perspectives() {
         let date = NaiveDate::from_ymd_opt(2026, 12, 19).unwrap();
-        let w = vec!["usab:482454".to_string(), "usab:444786".to_string()];
-        let l = vec!["usab:535119".to_string(), "usab:488247".to_string()];
+        let w = vec!["usab:100001".to_string(), "usab:100002".to_string()];
+        let l = vec!["usab:100003".to_string(), "usab:100004".to_string()];
 
         // Perspective 1: winner side
         let (a1, b1, side1) = canonicalize_teams(&w, &l);
@@ -170,8 +167,8 @@ mod tests {
             compute_match_fingerprint(Some(26027), "BD", "U13", "Round of 16", &a1, &b1, date);
 
         // Perspective 2: loser side with reversed partner order
-        let w_rev = vec!["usab:444786".to_string(), "usab:482454".to_string()];
-        let l_rev = vec!["usab:488247".to_string(), "usab:535119".to_string()];
+        let w_rev = vec!["usab:100002".to_string(), "usab:100001".to_string()];
+        let l_rev = vec!["usab:100004".to_string(), "usab:100003".to_string()];
         let (a2, b2, side2) = canonicalize_teams(&w_rev, &l_rev);
         let fp2 =
             compute_match_fingerprint(Some(26027), "bd", "u13", "  Round  of 16 ", &a2, &b2, date);

@@ -1,31 +1,31 @@
 # Azure Provisioning & GitHub Actions OIDC Setup Guide
 
-This guide provisions **Azure SQL Database (Free Serverless)** + **Azure Container Apps (Consumption)** in Azure subscription **`c00841b0-b03a-4065-a199-634f21d29d6b`** and configures passwordless **GitHub Actions OIDC** deployments from **GHCR** (`ghcr.io/markovarghese/badminton-openskill`).
+This guide provisions **Azure SQL Database (Free Serverless)** + **Azure Container Apps (Consumption)** in your Azure subscription and configures passwordless **GitHub Actions OIDC** deployments from **GHCR** (`ghcr.io/<your-github-owner>/badminton-openskill`).
 
-- **Live Production URL**: `https://shuttleskill.org` (Azure Container Apps default FQDN: `https://badminton-openskill.wonderfulpond-0f89c2b8.centralus.azurecontainerapps.io`)
+- **Live Production URL**: `https://shuttleskill.org`
 
 ---
 
 ## 1. Prerequisites
 
-- Azure CLI (`az`) logged in with Owner or Contributor + User Access Administrator on subscription `c00841b0-b03a-4065-a199-634f21d29d6b`.
-- GitHub CLI (`gh`) or repository admin access to `markovarghese/badminton-openskill`.
+- Azure CLI (`az`) logged in with Owner or Contributor + User Access Administrator on your Azure subscription.
+- GitHub CLI (`gh`) or repository admin access to your GitHub repository.
 
 ```bash
 az login
-az account set --subscription "c00841b0-b03a-4065-a199-634f21d29d6b"
+az account set --subscription "<YOUR_AZURE_SUBSCRIPTION_ID>"
 ```
 
 ---
 
 ## 2. Provision Azure Resources (`infra/main.bicep`)
 
-Choose a region (e.g., `eastus2` or `centralus`), a globally unique `sqlServerName`, and a strong `sqlAdminPassword`:
+Choose a region (e.g., `eastus2` or `centralus`), a globally unique `sqlServerName`, and a strong `sqlAdminPassword` (24+ random characters):
 
 ```bash
 RG="rg-badminton-openskill"
 LOCATION="centralus"
-SQL_SERVER="sql-badminton-openskill-mv"
+SQL_SERVER="<YOUR_UNIQUE_SQL_SERVER_NAME>"
 
 az group create --name "$RG" --location "$LOCATION"
 
@@ -58,7 +58,7 @@ az deployment group create \
 Create a Microsoft Entra ID App Registration + Service Principal scoped strictly to `rg-badminton-openskill`:
 
 ```bash
-SUB_ID="c00841b0-b03a-4065-a199-634f21d29d6b"
+SUB_ID="<YOUR_AZURE_SUBSCRIPTION_ID>"
 RG="rg-badminton-openskill"
 APP_NAME="gha-badminton-openskill-deploy"
 
@@ -73,7 +73,7 @@ az role assignment create \
   --scope "/subscriptions/$SUB_ID/resourceGroups/$RG"
 ```
 
-Add a federated credential allowing GitHub Actions on `markovarghese/badminton-openskill` (`main`, used by both `release-please.yml` `workflow_call` releases and manual `workflow_dispatch` deploys) to request short-lived OIDC tokens:
+Add a federated credential allowing GitHub Actions on `<your-owner>/badminton-openskill` (`main`, used by both `release-please.yml` `workflow_call` releases and manual `workflow_dispatch` deploys) to request short-lived OIDC tokens:
 
 ```bash
 # GitHub OIDC presents the immutable owner/repo ID subject format on newer repos:
@@ -82,7 +82,7 @@ Add a federated credential allowing GitHub Actions on `markovarghese/badminton-o
 az ad app federated-credential create --id "$APP_ID" --parameters '{
   "name": "github-main-immutable",
   "issuer": "https://token.actions.githubusercontent.com",
-  "subject": "repo:markovarghese@9046675/badminton-openskill@1517164629:ref:refs/heads/main",
+  "subject": "repo:<OWNER>@<OWNER_ID>/<REPO>@<REPO_ID>:ref:refs/heads/main",
   "description": "GitHub Actions deploy from main (release-please workflow_call & workflow_dispatch)",
   "audiences": ["api://AzureADTokenExchange"]
 }'
@@ -93,6 +93,7 @@ Set the GitHub Repository Secrets and Variables:
 ```bash
 gh secret set AZURE_CLIENT_ID --body "$APP_ID"
 gh secret set AZURE_TENANT_ID --body "$TENANT_ID"
+gh variable set AZURE_SUBSCRIPTION_ID --body "$SUB_ID"
 gh variable set AZURE_RESOURCE_GROUP --body "$RG"
 gh variable set AZURE_CONTAINER_APP_NAME --body "badminton-openskill"
 ```
