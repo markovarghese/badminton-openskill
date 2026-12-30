@@ -11,11 +11,18 @@ pub struct Migration {
     pub sql: &'static str,
 }
 
-pub const MIGRATIONS: &[Migration] = &[Migration {
-    version: 1,
-    name: "0001_initial_schema",
-    sql: include_str!("../../../migrations/0001_initial_schema.sql"),
-}];
+pub const MIGRATIONS: &[Migration] = &[
+    Migration {
+        version: 1,
+        name: "0001_initial_schema",
+        sql: include_str!("../../../migrations/0001_initial_schema.sql"),
+    },
+    Migration {
+        version: 2,
+        name: "0002_openskill_config_hash",
+        sql: include_str!("../../../migrations/0002_openskill_config_hash.sql"),
+    },
+];
 
 /// Ensure target database exists (when possible) and apply all embedded T-SQL migrations
 /// transactionally and idempotently, tracking versions in `dbo._schema_migrations`.

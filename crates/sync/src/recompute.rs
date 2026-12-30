@@ -44,8 +44,10 @@ pub async fn recompute_ratings_in_db(
 
     replace_ratings_and_history(conn, &out.ratings, &out.history).await?;
 
+    let config_hash = config.config_hash_sha256();
     let mut sync_state = load_sync_state(conn).await?;
     sync_state.last_recompute_duration_ms = Some(duration_ms);
+    sync_state.openskill_config_hash = Some(config_hash.clone());
     update_sync_state(conn, &sync_state).await?;
 
     info!(
@@ -54,6 +56,7 @@ pub async fn recompute_ratings_in_db(
         ratings = out.ratings.len(),
         history = out.history.len(),
         duration_ms,
+        config_hash = %config_hash,
         "completed deterministic OpenSkill recompute"
     );
 
@@ -64,4 +67,30 @@ pub async fn recompute_ratings_in_db(
         history_count: out.history.len(),
         duration_ms,
     })
+}
+
+/// Check `sync_state.openskill_config_hash` against `config.config_hash_sha256()`.
+/// If missing or different, recomputes all ratings and persists the new config hash.
+/// Returns `Ok(Some(stats))` if recomputation ran, or `Ok(None)` if already up to date.
+pub async fn ensure_openskill_config_recomputed(
+    conn: &mut DbConn,
+    config: &OpenSkillConfig,
+) -> Result<Option<RecomputeStats>> {
+    let expected_hash = config.config_hash_sha256();
+    let state = load_sync_state(conn).await?;
+    if state.openskill_config_hash.as_deref() == Some(expected_hash.as_str()) {
+        info!(
+            config_hash = %expected_hash,
+            "OpenSkill config hash unchanged; skipping startup recompute"
+        );
+        return Ok(None);
+    }
+
+    info!(
+        previous_hash = ?state.openskill_config_hash,
+        expected_hash = %expected_hash,
+        "OpenSkill config hash changed or unset; triggering automatic recompute"
+    );
+    let stats = recompute_ratings_in_db(conn, config).await?;
+    Ok(Some(stats))
 }

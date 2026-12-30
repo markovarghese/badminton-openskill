@@ -1,10 +1,12 @@
 use db::{
-    DbConfig, DbConn, load_all_matches, load_all_players, load_audit_log_count, run_migrations,
+    DbConfig, DbConn, UpsertMatchInput, UpsertUsabPlayerInput, load_all_matches, load_all_players,
+    load_all_ratings, load_audit_log_count, load_sync_state, run_migrations, upsert_match,
+    upsert_usab_player,
 };
-use domain::{Discipline, MatchStatus, OpenSkillConfig};
+use domain::{Discipline, MatchSource, MatchStatus, OpenSkillConfig, WinnerSide};
 use serde_json::json;
 use std::time::Duration;
-use sync::{FeathersClient, SyncOptions, run_feathers_sync};
+use sync::{FeathersClient, SyncOptions, ensure_openskill_config_recomputed, run_feathers_sync};
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -389,4 +391,139 @@ async fn mocked_sync_dedup_international_retroactive_edit_nullification_and_mtim
 
     // Both the retroactive score edit and the nullification must be logged in match_audit_log!
     assert_eq!(load_audit_log_count(&mut conn).await.unwrap(), 2);
+}
+
+#[tokio::test]
+async fn openskill_config_hash_auto_recomputes_on_change_and_skips_when_unchanged() {
+    let Some(mut cfg) = test_db_config() else {
+        eprintln!("Skipping config-hash integration test (MSSQL env not configured)");
+        return;
+    };
+    cfg.database = "badminton_openskill_cfg_test".to_string();
+
+    let master = cfg.with_database("master");
+    let mut mconn = DbConn::connect(&master).await.expect("connect master");
+    mconn
+        .exec(
+            "IF DB_ID(N'badminton_openskill_cfg_test') IS NOT NULL BEGIN \
+             ALTER DATABASE [badminton_openskill_cfg_test] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; \
+             DROP DATABASE [badminton_openskill_cfg_test]; \
+             END;",
+            vec![],
+        )
+        .await
+        .expect("drop cfg test db");
+    drop(mconn);
+
+    assert_eq!(run_migrations(&cfg).await.expect("migrate"), 2);
+    assert_eq!(run_migrations(&cfg).await.expect("migrate idempotent"), 0);
+
+    let mut conn = DbConn::connect(&cfg).await.expect("connect cfg test db");
+
+    // Seed 2 players and 1 completed match
+    let p1 = upsert_usab_player(
+        &mut conn,
+        &UpsertUsabPlayerInput {
+            usab_id: "7001".into(),
+            name: "Config Test A".into(),
+            gender: Some("M".into()),
+            clubs: vec![],
+            states: vec![],
+            est_birth_year: Some(2012),
+            is_inactive: false,
+            is_alumni: false,
+        },
+    )
+    .await
+    .unwrap();
+    let p2 = upsert_usab_player(
+        &mut conn,
+        &UpsertUsabPlayerInput {
+            usab_id: "7002".into(),
+            name: "Config Test B".into(),
+            gender: Some("M".into()),
+            clubs: vec![],
+            states: vec![],
+            est_birth_year: Some(2012),
+            is_inactive: false,
+            is_alumni: false,
+        },
+    )
+    .await
+    .unwrap();
+    upsert_match(
+        &mut conn,
+        &UpsertMatchInput {
+            source: MatchSource::Usab,
+            match_fingerprint: "cfg_test_fp_1".into(),
+            external_key: None,
+            tournament_id: None,
+            club_event: Some("Test".into()),
+            played_date: chrono::NaiveDate::from_ymd_opt(2026, 6, 1).unwrap(),
+            discipline: Discipline::Singles,
+            category: Some("BS".into()),
+            age_group: Some("U15".into()),
+            round_name: Some("Final".into()),
+            round_order: 80,
+            team_a_p1: p1,
+            team_a_p2: None,
+            team_b_p1: p2,
+            team_b_p2: None,
+            winner_side: WinnerSide::A,
+            raw_score: Some("21-10, 21-12".into()),
+            status: MatchStatus::Completed,
+            duration_minutes: Some(25),
+        },
+    )
+    .await
+    .unwrap();
+
+    // 1. Initial NULL hash must trigger recomputation with stock config
+    let stock_cfg = OpenSkillConfig::stock_v5_2_0();
+    let first_run = ensure_openskill_config_recomputed(&mut conn, &stock_cfg)
+        .await
+        .expect("initial config recompute");
+    assert!(first_run.is_some());
+    let st1 = load_sync_state(&mut conn).await.unwrap();
+    assert_eq!(
+        st1.openskill_config_hash.as_deref(),
+        Some(stock_cfg.config_hash_sha256().as_str())
+    );
+    let ratings_stock = load_all_ratings(&mut conn).await.unwrap();
+    let p1_stock_ord = ratings_stock
+        .iter()
+        .find(|r| r.player_id == p1 && r.rating_set == domain::RatingSet::Usab)
+        .unwrap()
+        .ordinal;
+
+    // 2. Same config again must be a zero-recompute no-op
+    let noop_run = ensure_openskill_config_recomputed(&mut conn, &stock_cfg)
+        .await
+        .expect("noop config check");
+    assert!(noop_run.is_none());
+
+    // 3. Switching to production v1.0.0 config must automatically trigger recompute & update hash + ratings
+    let prod_cfg = OpenSkillConfig::production_v1_0_0();
+    let second_run = ensure_openskill_config_recomputed(&mut conn, &prod_cfg)
+        .await
+        .expect("changed config recompute");
+    assert!(second_run.is_some());
+    let st2 = load_sync_state(&mut conn).await.unwrap();
+    assert_eq!(
+        st2.openskill_config_hash.as_deref(),
+        Some(prod_cfg.config_hash_sha256().as_str())
+    );
+    let ratings_prod = load_all_ratings(&mut conn).await.unwrap();
+    let p1_prod_ord = ratings_prod
+        .iter()
+        .find(|r| r.player_id == p1 && r.rating_set == domain::RatingSet::Usab)
+        .unwrap()
+        .ordinal;
+    assert_ne!(p1_stock_ord.to_bits(), p1_prod_ord.to_bits());
+
+    // 4. Subsequent check with production config is a no-op
+    let noop_prod = ensure_openskill_config_recomputed(&mut conn, &prod_cfg)
+        .await
+        .expect("noop prod check");
+    assert!(noop_prod.is_none());
 }

@@ -46,7 +46,7 @@ async fn mssql_end_to_end_migrations_dedup_merge_and_hydration() {
 
     // 1. Apply migrations cleanly and verify idempotency on re-run
     let first = run_migrations(&cfg).await.expect("first migration");
-    assert_eq!(first, 1);
+    assert_eq!(first, 2);
     let second = run_migrations(&cfg)
         .await
         .expect("second migration idempotent");

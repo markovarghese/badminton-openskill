@@ -15,7 +15,10 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
-use sync::{FeathersClient, SyncOptions, reconcile_csv_dir, run_feathers_sync};
+use sync::{
+    FeathersClient, SyncOptions, ensure_openskill_config_recomputed, reconcile_csv_dir,
+    run_feathers_sync,
+};
 use tokio::sync::RwLock;
 use tower_http::compression::CompressionLayer;
 use tower_http::cors::{Any, CorsLayer};
@@ -175,6 +178,14 @@ pub async fn run_server(db_cfg: DbConfig, server_cfg: ServerConfig) -> Result<()
                     return Err(e);
                 }
             }
+        }
+        if let Some(stats) = ensure_openskill_config_recomputed(&mut conn, &openskill_cfg).await? {
+            info!(
+                ratings = stats.ratings_count,
+                history = stats.history_count,
+                duration_ms = stats.duration_ms,
+                "startup automatic recompute applied after OpenSkill config change"
+            );
         }
         let snap = load_snapshot(&mut conn).await?;
         // Drop DB connection immediately before building in-memory cache so Azure SQL can auto-pause.

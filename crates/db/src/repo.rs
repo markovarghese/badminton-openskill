@@ -991,7 +991,7 @@ pub async fn load_all_rating_history(conn: &mut DbConn) -> Result<Vec<RatingHist
 pub async fn load_sync_state(conn: &mut DbConn) -> Result<SyncState> {
     let rows = conn
         .query(
-            "SELECT feathers_db_mtime, csv_bundle_hash, \
+            "SELECT feathers_db_mtime, csv_bundle_hash, openskill_config_hash, \
              CONVERT(NVARCHAR(32), last_sync_started_at, 126), \
              CONVERT(NVARCHAR(32), last_sync_completed_at, 126), \
              last_recompute_duration_ms, rolling_cursor_player_id \
@@ -1007,10 +1007,11 @@ pub async fn load_sync_state(conn: &mut DbConn) -> Result<SyncState> {
     Ok(SyncState {
         feathers_db_mtime: col_opt_str(r, 0)?,
         csv_bundle_hash: col_opt_str(r, 1)?,
-        last_sync_started_at: col_opt_datetime(r, 2)?,
-        last_sync_completed_at: col_opt_datetime(r, 3)?,
-        last_recompute_duration_ms: col_opt_i64(r, 4)?,
-        rolling_cursor_player_id: col_opt_i64(r, 5)?,
+        openskill_config_hash: col_opt_str(r, 2)?,
+        last_sync_started_at: col_opt_datetime(r, 3)?,
+        last_sync_completed_at: col_opt_datetime(r, 4)?,
+        last_recompute_duration_ms: col_opt_i64(r, 5)?,
+        rolling_cursor_player_id: col_opt_i64(r, 6)?,
     })
 }
 
@@ -1026,6 +1027,7 @@ pub async fn update_sync_state(conn: &mut DbConn, state: &SyncState) -> Result<(
         "UPDATE dbo.sync_state SET \
          feathers_db_mtime = @mtime, \
          csv_bundle_hash = @csv_hash, \
+         openskill_config_hash = @cfg_hash, \
          last_sync_started_at = TRY_CAST(@started AS DATETIME2(3)), \
          last_sync_completed_at = TRY_CAST(@completed AS DATETIME2(3)), \
          last_recompute_duration_ms = @dur_ms, \
@@ -1034,6 +1036,7 @@ pub async fn update_sync_state(conn: &mut DbConn, state: &SyncState) -> Result<(
         vec![
             p_opt_str("@mtime", state.feathers_db_mtime.as_deref()),
             p_opt_str("@csv_hash", state.csv_bundle_hash.as_deref()),
+            p_opt_str("@cfg_hash", state.openskill_config_hash.as_deref()),
             p_opt_str("@started", started.as_deref()),
             p_opt_str("@completed", completed.as_deref()),
             p_opt_i64("@dur_ms", state.last_recompute_duration_ms),
