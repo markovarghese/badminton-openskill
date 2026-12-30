@@ -73,11 +73,13 @@
 <footer class="footer">
   <div class="container footer-inner">
     <span>
-      OpenSkill v5.2.0 Plackett-Luce · USAB match data courtesy of
+      Powered by
+      <a href="https://openskill.philihp.com" target="_blank" rel="noopener noreferrer">OpenSkill v5.2.0</a>
+      (Plackett-Luce) · USAB match data courtesy of
       <a href="https://www.16feathers.org" target="_blank" rel="noopener noreferrer">16feathers.org</a>
     </span>
     <span class="mono">
-      v{meta?.app_version ?? '0.1.0'}
+      v{meta?.app_version ?? '0.2.0'}
       {#if meta?.git_sha} · {meta.git_sha}{/if}
     </span>
   </div>

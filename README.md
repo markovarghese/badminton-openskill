@@ -1,6 +1,6 @@
 # badminton-openskill
 
-OpenSkill v5.2.0 (Plackett-Luce) badminton rating system for USAB tournaments (politely synced from [16feathers.org](https://www.16feathers.org)) and repo-managed club play.
+[OpenSkill v5.2.0](https://openskill.philihp.com) (Plackett-Luce, based on [philihp/openskill.js](https://github.com/philihp/openskill.js) and [Weng & Lin, JMLR 2011](https://jmlr.org/papers/v12/weng11a.html)) badminton rating system for USAB tournaments (politely synced from [16feathers.org](https://www.16feathers.org)) and repo-managed club play.
 
 - **Live App**: [https://badminton-openskill.wonderfulpond-0f89c2b8.centralus.azurecontainerapps.io](https://badminton-openskill.wonderfulpond-0f89c2b8.centralus.azurecontainerapps.io)
 - **Specification**: [docs/SPEC.md](docs/SPEC.md)

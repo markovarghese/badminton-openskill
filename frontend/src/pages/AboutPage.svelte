@@ -61,6 +61,10 @@
   <div class="card">
     <h2 class="sec-h">OpenSkill v5.2.0 (Plackett-Luce)</h2>
     <p>
+      Powered by a pure-Rust port of the open-source, patent-free
+      <a href="https://openskill.philihp.com" target="_blank" rel="noopener noreferrer">OpenSkill v5.2.0 ↗</a>
+      Plackett-Luce rating model (verified against
+      <a href="https://github.com/philihp/openskill.js" target="_blank" rel="noopener noreferrer">openskill.js ↗</a>).
       Every player is modeled by a Gaussian skill estimate <strong>μ</strong> (mean skill) and
       <strong>σ</strong> (uncertainty). New domestic players begin at
       <code>μ = {meta?.openskill.mu ?? 25.0}</code>,
@@ -113,15 +117,25 @@
   <div class="card">
     <h2 class="sec-h">Data Sources &amp; Attribution</h2>
     <p>
-      USAB junior tournament match data is politely synced from
+      <strong>Rating Algorithm:</strong> Built on
+      <a href="https://openskill.philihp.com" target="_blank" rel="noopener noreferrer">OpenSkill ↗</a>
+      (<a href="https://github.com/philihp/openskill.js" target="_blank" rel="noopener noreferrer">philihp/openskill.js ↗</a>,
+      MIT License), created by Philihp Busby as an open-source, patent-free alternative to TrueSkill.
+      The underlying Plackett-Luce Bayesian approximation was introduced by Ruby C. Weng &amp; Chih-Jen Lin (2011),
+      <a href="https://jmlr.org/papers/v12/weng11a.html" target="_blank" rel="noopener noreferrer"><em>"A Bayesian Approximation Method for Online Ranking"</em> ↗</a>,
+      <em>Journal of Machine Learning Research</em> 12, 267–300.
+    </p>
+    <p>
+      <strong>USAB Match Data:</strong> Junior tournament match data is politely synced from
       <a href="https://www.16feathers.org" target="_blank" rel="noopener noreferrer">16feathers.org ↗</a>.
       Player pages link directly back to <code>16feathers.org/#player/&lt;usab_id&gt;</code> for full
       USAB bios, tournament placements, and medals.
     </p>
     <p>
-      Club matches and score overrides live in version-controlled <code>data/*.csv</code> files validated
-      in CI. All age groups and genders are pooled per discipline (<code>Singles</code> and
-      <code>Doubles</code>) across two ladders: <strong>USAB</strong> and <strong>Club (Combined)</strong>.
+      <strong>Club Data:</strong> Club matches and score overrides live in version-controlled
+      <code>data/*.csv</code> files validated in CI. All age groups and genders are pooled per
+      discipline (<code>Singles</code> and <code>Doubles</code>) across two ladders:
+      <strong>USAB</strong> and <strong>Club (Combined)</strong>.
     </p>
   </div>
 
