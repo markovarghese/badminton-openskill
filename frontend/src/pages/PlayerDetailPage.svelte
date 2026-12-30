@@ -1,4 +1,5 @@
 <script lang="ts">
+  import InfoTip from '../components/InfoTip.svelte';
   import RatingChart from '../components/RatingChart.svelte';
   import {
     fmtDelta,
@@ -85,6 +86,14 @@
   function getHistory(p: PlayerDetailResponse, key: (typeof ladderDefs)[number]['key']): HistoryPoint[] {
     return p.history[key];
   }
+
+  function topPercentLabel(rank: number, total: number): string | null {
+    if (total <= 0 || rank <= 0) return null;
+    const pct = (rank / total) * 100;
+    if (pct > 50) return null;
+    if (pct < 1) return 'Top 1%';
+    return `Top ${Math.ceil(pct)}%`;
+  }
   let ratingCards = $derived(
     player ? ladderDefs.map((ld) => ({ ld, card: getCard(player!, ld.key) })) : []
   );
@@ -94,6 +103,40 @@
   );
 
   let isUsabLadder = $derived(selectedChart.startsWith('usab_'));
+  let selectedSet = $derived(isUsabLadder ? 'usab' : 'club');
+  let selectedDisc = $derived(selectedChart.endsWith('_singles') ? 'singles' : 'doubles');
+
+  function h2hUrlForPlayer(playerKeyStr: string): string {
+    const qs = new URLSearchParams({
+      set: selectedSet,
+      discipline: selectedDisc,
+      a: playerKeyStr,
+    });
+    return `/predict?${qs.toString()}`;
+  }
+
+  function h2hUrlForMatch(p: PlayerDetailResponse, m: PlayerDetailResponse['matches'][number]): string | null {
+    const set = m.source === 'club' ? 'club' : selectedSet;
+    if (m.discipline === 'singles' && m.opponents.length === 1) {
+      const qs = new URLSearchParams({
+        set,
+        discipline: 'singles',
+        a: p.player_key,
+        b: m.opponents[0].player_key,
+      });
+      return `/predict?${qs.toString()}`;
+    }
+    if (m.discipline === 'doubles' && m.partner && m.opponents.length === 2) {
+      const qs = new URLSearchParams({
+        set,
+        discipline: 'doubles',
+        a: `${p.player_key},${m.partner.player_key}`,
+        b: `${m.opponents[0].player_key},${m.opponents[1].player_key}`,
+      });
+      return `/predict?${qs.toString()}`;
+    }
+    return null;
+  }
 
   let ladderMatches = $derived.by(() => {
     if (!player) return [];
@@ -155,49 +198,97 @@
       </p>
     </div>
 
-    {#if player.feathers_url}
+    <div class="header-actions">
       <a
-        href={player.feathers_url}
-        target="_blank"
-        rel="noopener noreferrer"
-        class="btn btn-primary"
+        href={h2hUrlForPlayer(player.player_key)}
+        class="btn"
+        onclick={(e) => {
+          e.preventDefault();
+          router.navigate(h2hUrlForPlayer(player!.player_key));
+        }}
       >
-        View full USAB profile on 16feathers.org ↗
+        Compare Head-to-Head →
       </a>
-    {/if}
+      {#if player.feathers_url}
+        <a
+          href={player.feathers_url}
+          target="_blank"
+          rel="noopener noreferrer"
+          class="btn btn-primary"
+        >
+          View full USAB profile on 16feathers.org ↗
+        </a>
+      {/if}
+    </div>
   </div>
 
   <div class="grid-4" style="margin-bottom: 18px;">
     {#each ratingCards as { ld, card }}
-      <button
-        type="button"
+      <div
+        role="button"
+        tabindex="0"
         class={['card', 'rating-card', { selected: selectedChart === ld.key }]}
         onclick={() => {
           selectedChart = ld.key;
           showAllMatches = false;
           syncUrl();
         }}
+        onkeydown={(e) => {
+          if (e.key === 'Enter' || e.key === ' ') {
+            e.preventDefault();
+            selectedChart = ld.key;
+            showAllMatches = false;
+            syncUrl();
+          }
+        }}
       >
         <div class="rc-top">
           <span class="rc-label">{ld.label}</span>
           {#if card?.is_provisional}
-            <span class="badge badge-prov">Prov</span>
+            <span
+              class="badge badge-prov"
+              title="Provisional: fewer than 5 rated matches in this ladder; rating is still settling"
+            >
+              Prov
+            </span>
           {/if}
         </div>
         {#if card}
-          <div class="rc-ord num">{fmtOrdinal(card.ordinal)}</div>
-          <div class="rc-sub mono">μ {card.mu.toFixed(2)} ± σ {card.sigma.toFixed(2)}</div>
+          <div class="rc-ord-row">
+            <span class="rc-ord num">{fmtOrdinal(card.ordinal)}</span>
+            <span class="rc-scale-cue" title="Higher rating is stronger (starts at 1500; typical range ~900–2850)">
+              Higher ↑
+            </span>
+          </div>
+          <div class="rc-sub mono">
+            Skill μ {card.mu.toFixed(2)} ± σ {card.sigma.toFixed(2)}
+            <InfoTip
+              align="left"
+              label="About Skill and Uncertainty"
+              text="μ is estimated skill and σ is uncertainty (shrinks as more matches are played). Rating = 1500 + 20 × (μ − 3σ). Higher is stronger."
+            />
+          </div>
           <div class="rc-meta">
-            <span>Rank #{card.rank_overall}</span>
+            <span>
+              Rank #{card.rank_overall.toLocaleString()}{#if card.ladder_total > 0}
+                <span class="rc-total"> / {card.ladder_total.toLocaleString()}</span>
+              {/if}
+              {#if topPercentLabel(card.rank_overall, card.ladder_total)}
+                <span class="rc-pct">{topPercentLabel(card.rank_overall, card.ladder_total)}</span>
+              {/if}
+            </span>
             <span class="mono">{card.wins}W–{card.losses}L</span>
-            <span class="mono {card.last_delta_ordinal >= 0 ? 'delta-pos' : 'delta-neg'}">
+            <span
+              class="mono {card.last_delta_ordinal >= 0 ? 'delta-pos' : 'delta-neg'}"
+              title="Rating change from most recent rated match"
+            >
               {fmtDelta(card.last_delta_ordinal)}
             </span>
           </div>
         {:else}
           <div class="rc-unrated">Unrated</div>
         {/if}
-      </button>
+      </div>
     {/each}
   </div>
 
@@ -267,10 +358,22 @@
             <th>Score</th>
             <th>Partner / Opponents</th>
             {#if showAllMatches || isUsabLadder}
-              <th class="text-right">Δ USAB</th>
+              <th class="text-right">
+                USAB Δ<InfoTip
+                  align="right"
+                  label="About USAB Rating Change"
+                  text="Rating change on the USAB ladder from this match. Positive (+) means rating went up; '—' means unrated (such as a walkover)."
+                />
+              </th>
             {/if}
             {#if showAllMatches || !isUsabLadder}
-              <th class="text-right">Δ Club</th>
+              <th class="text-right">
+                Club Δ<InfoTip
+                  align="right"
+                  label="About Club Rating Change"
+                  text="Rating change on the Club (Combined) ladder from this match. Positive (+) means rating went up; '—' means unrated (such as a walkover)."
+                />
+              </th>
             {/if}
           </tr>
         </thead>
@@ -342,6 +445,20 @@
                         <span class="badge badge-intl" style="margin-left: 3px;">{opp.country}</span>
                       {/if}
                     {/each}
+                    {#if h2hUrlForMatch(player, m)}
+                      <a
+                        href={h2hUrlForMatch(player, m) ?? '#'}
+                        class="h2h-pill"
+                        title="Open Head-to-Head comparison and common opponents"
+                        onclick={(e) => {
+                          e.preventDefault();
+                          const href = h2hUrlForMatch(player!, m);
+                          if (href) router.navigate(href);
+                        }}
+                      >
+                        H2H
+                      </a>
+                    {/if}
                   </div>
                 </td>
                 {#if showAllMatches || isUsabLadder}
@@ -386,6 +503,32 @@
     gap: 10px;
     flex-wrap: wrap;
   }
+  .header-actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .h2h-pill {
+    display: inline-flex;
+    align-items: center;
+    margin-left: 6px;
+    padding: 1px 6px;
+    border-radius: 5px;
+    font-size: 0.7rem;
+    font-weight: 700;
+    letter-spacing: 0.03em;
+    background: var(--accent-soft);
+    color: var(--accent-soft-text);
+    border: 1px solid #99f6e4;
+    vertical-align: middle;
+  }
+  .h2h-pill:hover {
+    background: var(--accent);
+    color: #fff;
+    border-color: var(--accent);
+    text-decoration: none;
+  }
   .rating-card {
     padding: 16px;
     text-align: left;
@@ -423,25 +566,54 @@
     letter-spacing: 0.04em;
     color: var(--text-subtle);
   }
+  .rc-ord-row {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 8px;
+  }
   .rc-ord {
     font-size: 1.8rem;
     font-weight: 800;
     letter-spacing: -0.03em;
     line-height: 1.1;
   }
+  .rc-scale-cue {
+    font-size: 0.72rem;
+    font-weight: 600;
+    color: var(--accent-soft-text);
+    background: var(--accent-soft);
+    padding: 2px 6px;
+    border-radius: 999px;
+    white-space: nowrap;
+  }
   .rc-sub {
     font-size: 0.82rem;
     color: var(--text-muted);
     margin-top: 4px;
+    display: flex;
+    align-items: center;
   }
   .rc-meta {
     display: flex;
     justify-content: space-between;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
     margin-top: 12px;
     padding-top: 10px;
     border-top: 1px solid var(--border);
-    font-size: 0.82rem;
+    font-size: 0.8rem;
     color: var(--text-muted);
+  }
+  .rc-total {
+    color: var(--text-subtle);
+  }
+  .rc-pct {
+    margin-left: 4px;
+    font-size: 0.72rem;
+    font-weight: 600;
+    color: var(--accent);
   }
   .rc-unrated {
     color: var(--text-subtle);

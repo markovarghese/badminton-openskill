@@ -69,10 +69,13 @@
 
 <div class="chart-box">
   <div class="chart-header">
-    <strong>{label} Rating Progression</strong>
+    <div class="chart-title-wrap">
+      <strong>{label} Rating Progression</strong>
+      <span class="chart-dir-cue">Higher = stronger ↑</span>
+    </div>
     {#if activeCoord}
       <span class="chart-readout mono">
-        {activeCoord.pt.played_date} · Ordinal <strong>{fmtOrdinal(activeCoord.pt.ordinal_after)}</strong>
+        {activeCoord.pt.played_date} · Rating <strong>{fmtOrdinal(activeCoord.pt.ordinal_after)}</strong>
         (μ {activeCoord.pt.mu_after.toFixed(2)} ± σ {activeCoord.pt.sigma_after.toFixed(2)},
         <span class={activeCoord.pt.delta_ordinal >= 0 ? 'delta-pos' : 'delta-neg'}>
           {fmtDelta(activeCoord.pt.delta_ordinal)}
@@ -147,6 +150,21 @@
     gap: 8px;
     margin-bottom: 10px;
     font-size: 0.9rem;
+  }
+  .chart-title-wrap {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .chart-dir-cue {
+    font-size: 0.74rem;
+    font-weight: 600;
+    color: var(--text-subtle);
+    background: var(--surface-muted);
+    border: 1px solid var(--border);
+    border-radius: 999px;
+    padding: 1px 8px;
   }
   .chart-readout {
     font-size: 0.84rem;

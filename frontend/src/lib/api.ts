@@ -81,6 +81,7 @@ export interface RatingCard {
   losses: number;
   is_provisional: boolean;
   rank_overall: number;
+  ladder_total: number;
   last_delta_ordinal: number;
   last_match_date: string | null;
 }
@@ -175,12 +176,88 @@ export interface PredictPlayerBreakdown {
   name: string;
   usab_id: string | null;
   feathers_url: string | null;
+  gender: string | null;
+  age_group: string;
+  clubs: string[];
+  states: string[];
+  country: string | null;
   ordinal: number;
   mu: number;
   sigma: number;
+  rank_overall: number | null;
+  ladder_total: number;
   matches_played: number;
+  wins: number;
+  losses: number;
   is_provisional: boolean;
   is_international: boolean;
+}
+
+export interface PlayerStake {
+  player_id: number;
+  name: string;
+  close_win_delta: number;
+  dominant_win_delta: number;
+  close_loss_delta: number;
+  dominant_loss_delta: number;
+}
+
+export interface RatingStakes {
+  team_a: PlayerStake[];
+  team_b: PlayerStake[];
+}
+
+export interface H2hMatch {
+  match_id: number;
+  played_date: string;
+  source: 'usab' | 'club';
+  discipline: Discipline;
+  event_name: string;
+  category: string | null;
+  age_group: string | null;
+  round_name: string | null;
+  status: 'completed' | 'retired' | 'walkover' | 'nullified';
+  raw_score: string | null;
+  winner_team: 'A' | 'B';
+  is_exact_matchup: boolean;
+  side_a_players: PlayerRefSummary[];
+  side_b_players: PlayerRefSummary[];
+  team_a_delta: number | null;
+  team_b_delta: number | null;
+}
+
+export interface CommonOpponentInfo {
+  player_id: number;
+  player_key: string;
+  player_url: string;
+  name: string;
+  usab_id: string | null;
+  country: string | null;
+  is_international: boolean;
+  ordinal: number;
+  mu: number;
+  sigma: number;
+  rank_overall: number | null;
+  matches_played: number;
+  is_provisional: boolean;
+}
+
+export interface CommonOpponentMatch {
+  match_id: number;
+  played_date: string;
+  source: 'usab' | 'club';
+  event_name: string;
+  round_name: string | null;
+  status: 'completed' | 'retired' | 'walkover' | 'nullified';
+  won: boolean;
+  raw_score: string | null;
+  delta_ordinal: number | null;
+}
+
+export interface CommonOpponent {
+  opponent: CommonOpponentInfo;
+  a_matches: CommonOpponentMatch[];
+  b_matches: CommonOpponentMatch[];
 }
 
 export interface PredictResponse {
@@ -191,6 +268,13 @@ export interface PredictResponse {
   draw_quality: number;
   team_a_players: PredictPlayerBreakdown[];
   team_b_players: PredictPlayerBreakdown[];
+  rating_stakes: RatingStakes;
+  h2h_exact_a_wins: number;
+  h2h_exact_b_wins: number;
+  direct_matches: H2hMatch[];
+  common_opponents: CommonOpponent[];
+  team_a_history: HistoryPoint[];
+  team_b_history: HistoryPoint[];
 }
 
 async function fetchJson<T>(url: string, init?: RequestInit): Promise<T> {

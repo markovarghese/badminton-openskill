@@ -12,8 +12,48 @@
   <div>
     <h1 class="page-title">Methodology &amp; System Status</h1>
     <p class="page-subtitle">
-      How OpenSkill v5.2.0 Plackett-Luce ratings are computed, calibrated, and synced with 16feathers.org.
+      A plain-English guide to reading ratings, followed by the OpenSkill v5.2.0 math and live sync status.
     </p>
+  </div>
+</div>
+
+<div class="card quick-guide" style="margin-bottom: 18px;">
+  <h2 class="sec-h">Quick Guide for Players &amp; Parents</h2>
+  <div class="quick-grid">
+    <div>
+      <h3 class="qg-title">1. Higher rating is stronger ↑</h3>
+      <p>
+        Just like Elo (chess) or UTR (tennis), a <strong>higher number always means a stronger
+        player</strong>. If you are used to USTA's World Tennis Number (WTN), where lower numbers
+        are stronger, note that OpenSkill goes the opposite direction.
+      </p>
+    </div>
+    <div>
+      <h3 class="qg-title">2. What the numbers mean</h3>
+      <p>
+        Every new domestic player starts at <strong>1500</strong>. Across USAB juniors today, most
+        rated players fall between <strong>~900 and ~2850</strong>, with top national contenders
+        above <strong>2600</strong>. On player profiles, check <code>Rank #X / Total</code> to see
+        exact ladder standing at a glance.
+      </p>
+    </div>
+    <div>
+      <h3 class="qg-title">3. What μ ± σ &amp; "Prov" mean</h3>
+      <p>
+        <strong>μ</strong> (mu) is our estimate of a player's true skill, and <strong>σ</strong>
+        (sigma) is uncertainty. Players with fewer than 5 rated matches show a
+        <span class="badge badge-prov">Prov</span> badge and have higher uncertainty, so their
+        rating moves faster early on and stabilizes as they play more matches.
+      </p>
+    </div>
+    <div>
+      <h3 class="qg-title">4. Cross-age, upsets &amp; score margins</h3>
+      <p>
+        All ages and genders share one Singles ladder and one Doubles ladder so players who play up
+        an age group are rated fairly. Beating a higher-rated opponent or winning decisively (e.g.,
+        21–7) earns more points than an expected close win, while walkovers do not change ratings.
+      </p>
+    </div>
   </div>
 </div>
 
@@ -119,6 +159,19 @@
   .sec-h {
     margin: 0 0 10px;
     font-size: 1.08rem;
+  }
+  .quick-guide {
+    background: #f8fafc;
+  }
+  .quick-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+    gap: 14px 20px;
+  }
+  .qg-title {
+    margin: 0 0 5px;
+    font-size: 0.92rem;
+    color: var(--text);
   }
   p {
     margin: 0 0 10px;

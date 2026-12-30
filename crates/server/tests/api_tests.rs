@@ -218,6 +218,7 @@ async fn serves_all_read_only_api_endpoints_from_in_memory_cache() {
     assert_eq!(detail["name"], "Arjun Kasu");
     assert_eq!(detail["player_key"], "usab:535119");
     assert_eq!(detail["player_url"], "/players/usab/535119");
+    assert_eq!(detail["ratings"]["usab_singles"]["ladder_total"], 2);
     assert_eq!(detail["matches"].as_array().unwrap().len(), 2);
 
     let (st, by_usab) = get_json(&app, "/api/players/usab/535119").await;
@@ -396,4 +397,133 @@ async fn history_order_matches_replay_round_order_even_when_later_round_has_lowe
     let mlist = detail["matches"].as_array().unwrap();
     assert_eq!(mlist[0]["match_id"], 10);
     assert_eq!(mlist[1]["match_id"], 20);
+}
+
+#[tokio::test]
+async fn predict_returns_h2h_common_opponents_stakes_and_history() {
+    let cfg = OpenSkillConfig::default();
+    let mk_player = |id: i64, usab: &str, name: &str| Player {
+        player_id: id,
+        usab_id: Some(usab.into()),
+        club_player_key: None,
+        international_key: None,
+        name: name.into(),
+        gender: Some("F".into()),
+        clubs: vec!["Austin Badminton".into()],
+        states: vec!["TX".into()],
+        est_birth_year: Some(2015),
+        country: Some("USA".into()),
+        is_international: false,
+        is_inactive: false,
+        is_alumni: false,
+        last_synced_at: None,
+    };
+    let players = vec![
+        mk_player(1, "101", "Alice"),
+        mk_player(2, "102", "Bob"),
+        mk_player(3, "103", "Charlie"),
+    ];
+    let mk_match =
+        |id: i64, day: u32, a: i64, b: i64, winner: WinnerSide, score: &str| MatchRecord {
+            match_id: id,
+            source: MatchSource::Usab,
+            match_fingerprint: format!("fp-{id}"),
+            external_key: None,
+            tournament_id: None,
+            club_event: Some(format!("Event {id}")),
+            played_date: NaiveDate::from_ymd_opt(2026, 3, day).unwrap(),
+            discipline: Discipline::Singles,
+            category: Some("GS".into()),
+            age_group: Some("U13".into()),
+            round_name: Some("Quarter final".into()),
+            round_order: 60,
+            team_a_p1: a,
+            team_a_p2: None,
+            team_b_p1: b,
+            team_b_p2: None,
+            winner_side: winner,
+            raw_score: Some(score.into()),
+            status: MatchStatus::Completed,
+            duration_minutes: None,
+            updated_at: Utc::now(),
+        };
+    let matches = vec![
+        // Direct H2H: Alice beats Bob
+        mk_match(1, 1, 1, 2, WinnerSide::A, "21-15, 21-17"),
+        // Common opponent Charlie: Alice beats Charlie, Bob loses to Charlie
+        mk_match(2, 2, 1, 3, WinnerSide::A, "21-12, 21-14"),
+        mk_match(3, 3, 2, 3, WinnerSide::B, "21-18, 21-16"),
+    ];
+
+    let replay = replay_all(&players, &matches, &[], &cfg);
+    let cache = RankingsCache::from_snapshot(
+        DatabaseSnapshot {
+            players,
+            tournaments: vec![],
+            matches,
+            overrides: vec![],
+            ratings: replay.ratings,
+            history: replay.history,
+            sync_state: SyncState::default(),
+        },
+        cfg,
+    );
+    let state = AppState {
+        cache: Arc::new(RwLock::new(Arc::new(cache))),
+        app_version: "0.1.0".into(),
+        git_sha: "test".into(),
+    };
+    let app = build_router(state, Path::new("./nonexistent-dist"));
+
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/predict")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "set": "usab",
+                        "discipline": "singles",
+                        "team_a": [1],
+                        "team_b": [2]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let bytes = to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
+    let pred: Value = serde_json::from_slice(&bytes).unwrap();
+
+    // Direct H2H
+    assert_eq!(pred["h2h_exact_a_wins"], 1);
+    assert_eq!(pred["h2h_exact_b_wins"], 0);
+    assert_eq!(pred["direct_matches"].as_array().unwrap().len(), 1);
+    assert_eq!(pred["direct_matches"][0]["winner_team"], "A");
+
+    // Common opponents: Charlie
+    let common = pred["common_opponents"].as_array().unwrap();
+    assert_eq!(common.len(), 1);
+    assert_eq!(common[0]["opponent"]["name"], "Charlie");
+    assert_eq!(common[0]["a_matches"].as_array().unwrap().len(), 1);
+    assert_eq!(common[0]["a_matches"][0]["won"], true);
+    assert_eq!(common[0]["b_matches"].as_array().unwrap().len(), 1);
+    assert_eq!(common[0]["b_matches"][0]["won"], false);
+
+    // Rating stakes: dominant win gives strictly more points than close win
+    let a_close = pred["rating_stakes"]["team_a"][0]["close_win_delta"]
+        .as_f64()
+        .unwrap();
+    let a_dom = pred["rating_stakes"]["team_a"][0]["dominant_win_delta"]
+        .as_f64()
+        .unwrap();
+    assert!(a_close > 0.0);
+    assert!(a_dom > a_close);
+
+    // Dual history series populated
+    assert_eq!(pred["team_a_history"].as_array().unwrap().len(), 2);
+    assert_eq!(pred["team_b_history"].as_array().unwrap().len(), 2);
 }

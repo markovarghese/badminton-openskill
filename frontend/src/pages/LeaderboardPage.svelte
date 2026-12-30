@@ -1,4 +1,5 @@
 <script lang="ts">
+  import InfoTip from '../components/InfoTip.svelte';
   import {
     fmtDelta,
     fmtOrdinal,
@@ -33,6 +34,7 @@
   let loading = $state(false);
   let error = $state<string | null>(null);
   let data = $state<RankingsResponse | null>(null);
+  let showGuide = $state(false);
 
   let reqSeq = 0;
 
@@ -97,7 +99,16 @@
   <div>
     <h1 class="page-title">OpenSkill Leaderboard</h1>
     <p class="page-subtitle">
-      Cross-age, cross-gender Plackett-Luce ratings for USAB tournaments and club play.
+      Cross-age, cross-gender skill ratings — <strong>higher is stronger</strong> (new players start
+      at 1500; typical range ~900–2850).
+      <button
+        type="button"
+        class="guide-toggle"
+        aria-expanded={showGuide}
+        onclick={() => (showGuide = !showGuide)}
+      >
+        {showGuide ? 'Hide guide ▴' : 'How to read these ratings ▾'}
+      </button>
     </p>
   </div>
 
@@ -145,6 +156,49 @@
     </div>
   </div>
 </div>
+
+{#if showGuide}
+  <div class="card guide-box">
+    <div class="guide-grid">
+      <div>
+        <div class="guide-heading">Higher is stronger ↑</div>
+        <p class="guide-text">
+          Just like Elo or UTR, a higher rating means a stronger player (the opposite of USTA WTN,
+          where lower numbers are stronger).
+        </p>
+      </div>
+      <div>
+        <div class="guide-heading">Rating (Conservative Score)</div>
+        <p class="guide-text">
+          New players start at <strong>1500</strong>. Across USAB juniors today, most players range
+          from <strong>~900 to ~2850</strong>.
+        </p>
+      </div>
+      <div>
+        <div class="guide-heading">Skill (μ ± σ)</div>
+        <p class="guide-text">
+          <strong>μ</strong> is estimated skill and <strong>± σ</strong> is uncertainty. Uncertainty
+          shrinks as you play more matches, so early ratings move faster.
+        </p>
+      </div>
+      <div>
+        <div class="guide-heading">Provisional (Prov)</div>
+        <p class="guide-text">
+          Fewer than 5 rated matches in this ladder. Ratings settle as more results are recorded.
+          <a
+            href="/about"
+            onclick={(e) => {
+              e.preventDefault();
+              router.navigate('/about');
+            }}
+          >
+            Full methodology →
+          </a>
+        </p>
+      </div>
+    </div>
+  </div>
+{/if}
 
 <div class="card">
   <div class="controls-row">
@@ -214,10 +268,28 @@
           <th style="width: 64px;">Rank</th>
           <th>Player</th>
           <th>Club / State</th>
-          <th class="text-right">Ordinal</th>
-          <th class="text-right">μ ± σ</th>
+          <th class="text-right">
+            Rating ↑<InfoTip
+              align="right"
+              label="About Rating"
+              text="Conservative skill rating (OpenSkill Ordinal). Higher is stronger — unlike USTA WTN. New players start at 1500; typical range is ~900–2850."
+            />
+          </th>
+          <th class="text-right">
+            Skill (μ ± σ)<InfoTip
+              align="right"
+              label="About Skill and Uncertainty"
+              text="Estimated true skill (μ) and uncertainty (± σ). Uncertainty shrinks as a player logs more matches. Rating = 1500 + 20 × (μ − 3σ)."
+            />
+          </th>
           <th class="text-right">W–L</th>
-          <th class="text-right">Recent Δ</th>
+          <th class="text-right">
+            Last Δ<InfoTip
+              align="right"
+              label="About Last Change"
+              text="Rating change from the player's most recent rated match in this ladder. Positive (+) means rating went up."
+            />
+          </th>
         </tr>
       </thead>
       <tbody>
@@ -260,7 +332,12 @@
                     </a>
                   {/if}
                   {#if row.is_provisional}
-                    <span class="badge badge-prov">Prov</span>
+                    <span
+                      class="badge badge-prov"
+                      title="Provisional: fewer than 5 rated matches in this ladder; rating is still settling"
+                    >
+                      Prov
+                    </span>
                   {/if}
                   {#if row.is_international}
                     <span class="badge badge-intl">{row.country ?? 'INTL'}</span>
@@ -317,6 +394,41 @@
     display: flex;
     gap: 10px;
     flex-wrap: wrap;
+  }
+  .guide-toggle {
+    background: none;
+    border: none;
+    padding: 0;
+    margin-left: 6px;
+    font: inherit;
+    font-weight: 600;
+    color: var(--accent);
+    cursor: pointer;
+  }
+  .guide-toggle:hover {
+    text-decoration: underline;
+  }
+  .guide-box {
+    margin-bottom: 16px;
+    padding: 16px 20px;
+    background: #f8fafc;
+  }
+  .guide-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+    gap: 14px 20px;
+  }
+  .guide-heading {
+    font-size: 0.85rem;
+    font-weight: 700;
+    color: var(--text);
+    margin-bottom: 4px;
+  }
+  .guide-text {
+    margin: 0;
+    font-size: 0.84rem;
+    color: var(--text-muted);
+    line-height: 1.45;
   }
   .search-input {
     flex: 1 1 240px;

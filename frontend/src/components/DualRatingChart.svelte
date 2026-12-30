@@ -1,0 +1,415 @@
+<script lang="ts">
+  import type { HistoryPoint } from '../lib/api';
+  import { fmtOrdinal } from '../lib/api';
+
+  export interface H2hChartMarker {
+    date: string;
+    winner: 'A' | 'B';
+    score: string | null;
+    event: string;
+  }
+
+  interface Props {
+    nameA: string;
+    nameB: string;
+    pointsA: HistoryPoint[];
+    pointsB: HistoryPoint[];
+    h2hMarkers: H2hChartMarker[];
+    label: string;
+  }
+
+  let { nameA, nameB, pointsA, pointsB, h2hMarkers, label }: Props = $props();
+
+  type Timeframe = 'all' | '2y' | '1y' | '6m';
+  let timeframe = $state<Timeframe>('all');
+  let hoverDateMs = $state<number | null>(null);
+
+  const width = 760;
+  const height = 265;
+  const pad = { top: 24, right: 24, bottom: 36, left: 56 };
+  const innerW = width - pad.left - pad.right;
+  const innerH = height - pad.top - pad.bottom;
+
+  function parseDateMs(iso: string): number {
+    return Date.parse(`${iso}T00:00:00Z`);
+  }
+
+  function formatShortDate(ms: number): string {
+    const d = new Date(ms);
+    const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+    return `${months[d.getUTCMonth()]} '${String(d.getUTCFullYear()).slice(2)}`;
+  }
+
+  function formatIsoDate(ms: number): string {
+    return new Date(ms).toISOString().slice(0, 10);
+  }
+
+  let latestDateMs = $derived.by(() => {
+    let maxMs = 0;
+    for (const p of pointsA) maxMs = Math.max(maxMs, parseDateMs(p.played_date));
+    for (const p of pointsB) maxMs = Math.max(maxMs, parseDateMs(p.played_date));
+    return maxMs || Date.now();
+  });
+
+  let cutoffMs = $derived.by(() => {
+    if (timeframe === 'all') return 0;
+    const d = new Date(latestDateMs);
+    if (timeframe === '2y') d.setUTCFullYear(d.getUTCFullYear() - 2);
+    else if (timeframe === '1y') d.setUTCFullYear(d.getUTCFullYear() - 1);
+    else if (timeframe === '6m') d.setUTCMonth(d.getUTCMonth() - 6);
+    return d.getTime();
+  });
+
+  let visA = $derived(
+    pointsA.filter((p) => parseDateMs(p.played_date) >= cutoffMs)
+  );
+  let visB = $derived(
+    pointsB.filter((p) => parseDateMs(p.played_date) >= cutoffMs)
+  );
+
+  // Deduplicate to final rating per calendar day so same-day multiple matches plot cleanly on a time axis
+  function collapseByDay(pts: HistoryPoint[]): { ms: number; pt: HistoryPoint }[] {
+    const out: { ms: number; pt: HistoryPoint }[] = [];
+    for (const pt of pts) {
+      const ms = parseDateMs(pt.played_date);
+      if (out.length > 0 && out[out.length - 1].ms === ms) {
+        out[out.length - 1] = { ms, pt };
+      } else {
+        out.push({ ms, pt });
+      }
+    }
+    return out;
+  }
+
+  let dailyA = $derived(collapseByDay(visA));
+  let dailyB = $derived(collapseByDay(visB));
+
+  let chart = $derived.by(() => {
+    const allPts = [...dailyA, ...dailyB];
+    if (allPts.length === 0) {
+      return {
+        minMs: 0,
+        maxMs: 1,
+        minY: 1400,
+        maxY: 1600,
+        coordsA: [] as { x: number; y: number; ms: number; pt: HistoryPoint }[],
+        coordsB: [] as { x: number; y: number; ms: number; pt: HistoryPoint }[],
+        markers: [] as { x: number; marker: H2hChartMarker }[],
+        xTicks: [] as { x: number; label: string }[],
+        yTicks: [] as { y: number; val: number }[],
+      };
+    }
+
+    let minMs = Infinity;
+    let maxMs = -Infinity;
+    let minV = Infinity;
+    let maxV = -Infinity;
+    for (const item of allPts) {
+      minMs = Math.min(minMs, item.ms);
+      maxMs = Math.max(maxMs, item.ms);
+      minV = Math.min(minV, item.pt.ordinal_after);
+      maxV = Math.max(maxV, item.pt.ordinal_after);
+    }
+
+    if (minMs === maxMs) {
+      minMs -= 86400000 * 15;
+      maxMs += 86400000 * 15;
+    }
+
+    const spanV = Math.max(maxV - minV, 50);
+    const minY = Math.floor((minV - spanV * 0.14) / 10) * 10;
+    const maxY = Math.ceil((maxV + spanV * 0.14) / 10) * 10;
+
+    const toX = (ms: number) => pad.left + ((ms - minMs) / (maxMs - minMs)) * innerW;
+    const toY = (val: number) => pad.top + innerH - ((val - minY) / (maxY - minY)) * innerH;
+
+    const coordsA = dailyA.map((d) => ({ x: toX(d.ms), y: toY(d.pt.ordinal_after), ms: d.ms, pt: d.pt }));
+    const coordsB = dailyB.map((d) => ({ x: toX(d.ms), y: toY(d.pt.ordinal_after), ms: d.ms, pt: d.pt }));
+
+    const markers = h2hMarkers
+      .map((marker) => ({ ms: parseDateMs(marker.date), marker }))
+      .filter((m) => m.ms >= minMs && m.ms <= maxMs)
+      .map((m) => ({ x: toX(m.ms), marker: m.marker }));
+
+    const xTickCount = 5;
+    const xTicks = Array.from({ length: xTickCount }, (_, i) => {
+      const ms = minMs + ((maxMs - minMs) * i) / (xTickCount - 1);
+      return { x: toX(ms), label: formatShortDate(ms) };
+    });
+
+    const yTickCount = 5;
+    const yTicks = Array.from({ length: yTickCount }, (_, i) => {
+      const val = minY + ((maxY - minY) * i) / (yTickCount - 1);
+      return { y: toY(val), val };
+    });
+
+    return { minMs, maxMs, minY, maxY, coordsA, coordsB, markers, xTicks, yTicks };
+  });
+
+  let polyA = $derived(chart.coordsA.map((c) => `${c.x.toFixed(1)},${c.y.toFixed(1)}`).join(' '));
+  let polyB = $derived(chart.coordsB.map((c) => `${c.x.toFixed(1)},${c.y.toFixed(1)}`).join(' '));
+
+  function latestAtOrBefore(
+    coords: { x: number; y: number; ms: number; pt: HistoryPoint }[],
+    targetMs: number | null
+  ) {
+    if (coords.length === 0) return null;
+    if (targetMs === null) return coords[coords.length - 1];
+    let best = coords[0];
+    for (const c of coords) {
+      if (c.ms <= targetMs) best = c;
+      else break;
+    }
+    return best;
+  }
+
+  let activeA = $derived(latestAtOrBefore(chart.coordsA, hoverDateMs));
+  let activeB = $derived(latestAtOrBefore(chart.coordsB, hoverDateMs));
+
+  let hoverX = $derived.by(() => {
+    if (hoverDateMs === null || chart.maxMs <= chart.minMs) return null;
+    const clamped = Math.max(chart.minMs, Math.min(chart.maxMs, hoverDateMs));
+    return pad.left + ((clamped - chart.minMs) / (chart.maxMs - chart.minMs)) * innerW;
+  });
+
+  function onSvgMove(e: MouseEvent) {
+    const svg = e.currentTarget as SVGSVGElement;
+    const rect = svg.getBoundingClientRect();
+    if (rect.width <= 0) return;
+    const svgX = ((e.clientX - rect.left) / rect.width) * width;
+    const frac = Math.max(0, Math.min(1, (svgX - pad.left) / innerW));
+    hoverDateMs = chart.minMs + frac * (chart.maxMs - chart.minMs);
+  }
+</script>
+
+<div class="dual-chart">
+  <div class="chart-top">
+    <div class="chart-title-wrap">
+      <strong>{label} Rating History Comparison</strong>
+      <span class="chart-dir-cue">Higher = stronger ↑</span>
+    </div>
+    <div class="segmented" role="group" aria-label="Chart timeframe">
+      <button class={{ active: timeframe === 'all' }} onclick={() => (timeframe = 'all')}>All time</button>
+      <button class={{ active: timeframe === '2y' }} onclick={() => (timeframe = '2y')}>2 yrs</button>
+      <button class={{ active: timeframe === '1y' }} onclick={() => (timeframe = '1y')}>1 yr</button>
+      <button class={{ active: timeframe === '6m' }} onclick={() => (timeframe = '6m')}>6 mos</button>
+    </div>
+  </div>
+
+  <div class="legend-bar">
+    <span class="legend-item">
+      <span class="swatch swatch-a"></span>
+      <span>{nameA}</span>
+      {#if activeA}
+        <strong class="mono">{fmtOrdinal(activeA.pt.ordinal_after)}</strong>
+      {/if}
+    </span>
+    <span class="legend-item">
+      <span class="swatch swatch-b"></span>
+      <span>{nameB}</span>
+      {#if activeB}
+        <strong class="mono">{fmtOrdinal(activeB.pt.ordinal_after)}</strong>
+      {/if}
+    </span>
+    {#if chart.markers.length > 0}
+      <span class="legend-item muted">
+        <span class="swatch-h2h"></span>
+        <span>H2H meeting ({chart.markers.length})</span>
+      </span>
+    {/if}
+    {#if hoverDateMs !== null}
+      <span class="legend-date mono">as of {formatIsoDate(hoverDateMs)}</span>
+    {/if}
+  </div>
+
+  {#if chart.coordsA.length === 0 && chart.coordsB.length === 0}
+    <p class="empty-chart">No rated match history in this timeframe.</p>
+  {:else}
+    <svg
+      viewBox="0 0 {width} {height}"
+      class="chart-svg"
+      role="img"
+      aria-label="{nameA} vs {nameB} rating progression chart"
+      onmousemove={onSvgMove}
+      onmouseleave={() => (hoverDateMs = null)}
+    >
+      {#each chart.yTicks as tick}
+        <line
+          x1={pad.left}
+          x2={width - pad.right}
+          y1={tick.y}
+          y2={tick.y}
+          stroke="#e2e8f0"
+          stroke-dasharray="3 3"
+        />
+        <text x={pad.left - 8} y={tick.y + 4} text-anchor="end" class="axis-label">
+          {Math.round(tick.val)}
+        </text>
+      {/each}
+
+      {#each chart.markers as m}
+        <line
+          x1={m.x}
+          x2={m.x}
+          y1={pad.top}
+          y2={pad.top + innerH}
+          stroke={m.marker.winner === 'A' ? '#0f766e' : '#1d4ed8'}
+          stroke-opacity="0.35"
+          stroke-dasharray="4 3"
+          stroke-width="1.5"
+        />
+        <circle
+          cx={m.x}
+          cy={pad.top - 7}
+          r="4"
+          fill={m.marker.winner === 'A' ? '#0f766e' : '#1d4ed8'}
+        >
+          <title>
+            H2H on {m.marker.date}: {m.marker.winner === 'A' ? nameA : nameB} won{m.marker.score
+              ? ` (${m.marker.score})`
+              : ''} — {m.marker.event}
+          </title>
+        </circle>
+      {/each}
+
+      {#if hoverX !== null}
+        <line
+          x1={hoverX}
+          x2={hoverX}
+          y1={pad.top}
+          y2={pad.top + innerH}
+          stroke="#94a3b8"
+          stroke-width="1"
+        />
+      {/if}
+
+      {#if chart.coordsA.length >= 2}
+        <polyline fill="none" stroke="#0f766e" stroke-width="2.5" stroke-linejoin="round" points={polyA} />
+      {/if}
+      {#if chart.coordsB.length >= 2}
+        <polyline fill="none" stroke="#1d4ed8" stroke-width="2.5" stroke-linejoin="round" points={polyB} />
+      {/if}
+
+      {#each chart.coordsA as c}
+        <circle
+          cx={c.x}
+          cy={c.y}
+          r={activeA === c && hoverDateMs !== null ? 5 : 2.8}
+          fill="#0f766e"
+          stroke="#ffffff"
+          stroke-width="1.2"
+        />
+      {/each}
+      {#each chart.coordsB as c}
+        <circle
+          cx={c.x}
+          cy={c.y}
+          r={activeB === c && hoverDateMs !== null ? 5 : 2.8}
+          fill="#1d4ed8"
+          stroke="#ffffff"
+          stroke-width="1.2"
+        />
+      {/each}
+
+      {#each chart.xTicks as xt, idx}
+        <text
+          x={xt.x}
+          y={height - 10}
+          text-anchor={idx === 0 ? 'start' : idx === chart.xTicks.length - 1 ? 'end' : 'middle'}
+          class="axis-label"
+        >
+          {xt.label}
+        </text>
+      {/each}
+    </svg>
+  {/if}
+</div>
+
+<style>
+  .dual-chart {
+    width: 100%;
+  }
+  .chart-top {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 10px;
+    margin-bottom: 10px;
+  }
+  .chart-title-wrap {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+    font-size: 0.98rem;
+  }
+  .chart-dir-cue {
+    font-size: 0.74rem;
+    font-weight: 600;
+    color: var(--text-subtle);
+    background: var(--surface-muted);
+    border: 1px solid var(--border);
+    border-radius: 999px;
+    padding: 1px 8px;
+  }
+  .legend-bar {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 14px;
+    margin-bottom: 8px;
+    font-size: 0.85rem;
+    color: var(--text-muted);
+  }
+  .legend-item {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .legend-item.muted {
+    color: var(--text-subtle);
+    font-size: 0.8rem;
+  }
+  .legend-date {
+    margin-left: auto;
+    font-size: 0.8rem;
+    color: var(--text-subtle);
+  }
+  .swatch {
+    width: 12px;
+    height: 3px;
+    border-radius: 2px;
+    display: inline-block;
+  }
+  .swatch-a {
+    background: #0f766e;
+  }
+  .swatch-b {
+    background: #1d4ed8;
+  }
+  .swatch-h2h {
+    width: 8px;
+    height: 8px;
+    border-radius: 999px;
+    border: 1.5px dashed #64748b;
+    display: inline-block;
+  }
+  .chart-svg {
+    width: 100%;
+    height: auto;
+    display: block;
+    cursor: crosshair;
+  }
+  .axis-label {
+    fill: #64748b;
+    font-size: 11px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  }
+  .empty-chart {
+    color: var(--text-subtle);
+    text-align: center;
+    padding: 28px 0;
+    margin: 0;
+  }
+</style>
