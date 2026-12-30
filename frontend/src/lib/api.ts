@@ -446,11 +446,12 @@ export function fmtOrdinal(n: number): string {
 }
 
 export function fmtDelta(n: number): string {
+  if (Math.abs(n) < 0.05) return '0.0';
   const sign = n > 0 ? '+' : '';
   return `${sign}${n.toFixed(1)}`;
 }
 
 export function deltaClass(n: number | null | undefined): string {
-  if (n === null || n === undefined || Math.abs(n) <= 0.05) return 'delta-zero';
+  if (n === null || n === undefined || Math.abs(n) < 0.05) return 'delta-zero';
   return n > 0 ? 'delta-pos' : 'delta-neg';
 }

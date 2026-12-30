@@ -27,6 +27,8 @@
     const r = router.current;
     if (r.name === 'leaderboard') {
       document.title = 'Leaderboard — Badminton OpenSkill Ratings';
+    } else if (r.name === 'player') {
+      document.title = 'Player Profile — Badminton OpenSkill Ratings';
     } else if (r.name === 'predict') {
       document.title = 'Head-to-Head & Matchup Predictor — Badminton OpenSkill Ratings';
     } else if (r.name === 'about') {

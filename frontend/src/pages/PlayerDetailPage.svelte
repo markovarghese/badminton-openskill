@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { untrack } from 'svelte';
   import InfoTip from '../components/InfoTip.svelte';
   import RatingChart from '../components/RatingChart.svelte';
   import {
@@ -66,12 +67,17 @@
   $effect(() => {
     void reloadNonce;
     const key = playerKey;
-    const qs = router.queryParams();
+    const qs = untrack(() => router.queryParams());
     const urlLadder = parseLadderParam(qs.get('ladder'));
     const urlAll = qs.get('matches') === 'all';
     if (urlLadder) selectedChart = urlLadder;
     showAllMatches = urlAll;
     showAllRows = false;
+    untrack(() => {
+      if (player && player.player_key !== key && String(player.player_id) !== key) {
+        player = null;
+      }
+    });
 
     const controller = new AbortController();
     const currentSeq = ++reqSeq;
@@ -89,6 +95,7 @@
           else if (res.history.club_singles.length > 0) selectedChart = 'club_singles';
           else if (res.history.usab_doubles.length > 0) selectedChart = 'usab_doubles';
           else if (res.history.club_doubles.length > 0) selectedChart = 'club_doubles';
+          else selectedChart = 'usab_singles';
         }
         syncUrl(res.player_url);
       })
@@ -297,7 +304,7 @@
               <span class="rc-ord num">{fmtOrdinal(card.ordinal)}</span>
               <span
                 class="rc-scale-cue"
-                title="Higher rating is stronger (starts at 1500; typical range ~900–2850)"
+                title="Higher rating is stronger (starts at 1500; typical range ~800–3200)"
               >
                 Higher ↑
               </span>
@@ -343,6 +350,7 @@
       <div class="segmented" role="group" aria-label="History ladder">
         {#each ladderDefs as ld}
           <button
+            type="button"
             aria-pressed={selectedChart === ld.key}
             class={{ active: selectedChart === ld.key }}
             onclick={() => selectLadder(ld.key)}
@@ -371,6 +379,7 @@
       </h2>
       <div class="segmented" role="group" aria-label="Match history filter">
         <button
+          type="button"
           aria-pressed={!showAllMatches}
           class={{ active: !showAllMatches }}
           onclick={() => {
@@ -382,6 +391,7 @@
           {selectedLadderLabel} ({ladderMatches.length})
         </button>
         <button
+          type="button"
           aria-pressed={showAllMatches}
           class={{ active: showAllMatches }}
           onclick={() => {
@@ -398,14 +408,14 @@
       <table>
         <thead>
           <tr>
-            <th>Date</th>
-            <th>Event / Round</th>
-            <th>Type</th>
-            <th>Result</th>
-            <th>Score</th>
-            <th>Partner / Opponents</th>
+            <th scope="col">Date</th>
+            <th scope="col">Event / Round</th>
+            <th scope="col">Type</th>
+            <th scope="col">Result</th>
+            <th scope="col">Score</th>
+            <th scope="col">Partner / Opponents</th>
             {#if showAllMatches || isUsabLadder}
-              <th class="text-right">
+              <th scope="col" class="text-right">
                 USAB Δ<InfoTip
                   align="right"
                   label="About USAB Rating Change"
@@ -414,7 +424,7 @@
               </th>
             {/if}
             {#if showAllMatches || !isUsabLadder}
-              <th class="text-right">
+              <th scope="col" class="text-right">
                 Club Δ<InfoTip
                   align="right"
                   label="About Club Rating Change"
@@ -477,8 +487,8 @@
                     <div class="sub-line">
                       w/
                       <a
-                        href={m.partner.player_url}
-                        onclick={(e) => handleLinkClick(e, m.partner!.player_url)}
+                        href="{m.partner.player_url}?ladder={selectedChart}"
+                        onclick={(e) => handleLinkClick(e, `${m.partner!.player_url}?ladder=${selectedChart}`)}
                       >
                         {m.partner.name}
                       </a>
@@ -489,8 +499,8 @@
                     {#each m.opponents as opp, idx}
                       {#if idx > 0}{' / '}{/if}
                       <a
-                        href={opp.player_url}
-                        onclick={(e) => handleLinkClick(e, opp.player_url)}
+                        href="{opp.player_url}?ladder={selectedChart}"
+                        onclick={(e) => handleLinkClick(e, `${opp.player_url}?ladder=${selectedChart}`)}
                       >
                         {opp.name}
                       </a>
@@ -593,9 +603,11 @@
     text-decoration: none;
   }
   .rating-card {
+    position: relative;
     padding: 16px;
     text-align: left;
     width: 100%;
+    cursor: pointer;
     transition: border-color 0.15s, box-shadow 0.15s;
   }
   .rating-card:hover {
@@ -615,6 +627,16 @@
     font: inherit;
     color: inherit;
     cursor: pointer;
+  }
+  .rc-select-btn::after {
+    content: '';
+    position: absolute;
+    inset: 0;
+    border-radius: inherit;
+  }
+  .rc-sub :global(.tip-wrap) {
+    position: relative;
+    z-index: 2;
   }
   .matches-header {
     display: flex;

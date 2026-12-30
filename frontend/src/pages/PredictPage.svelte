@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
+  import { onMount, untrack } from 'svelte';
   import DualRatingChart, { type H2hChartMarker } from '../components/DualRatingChart.svelte';
   import InfoTip from '../components/InfoTip.svelte';
   import {
@@ -42,6 +42,7 @@
   let resultsB = $state<PlayerSearchItem[][]>([[], []]);
   let searchingSlot = $state<string | null>(null);
   let openSlot = $state<string | null>(null);
+  let activeOptIdx = $state<number>(-1);
   let pickerEl = $state<HTMLElement | null>(null);
 
   let prediction = $state<PredictResponse | null>(null);
@@ -68,15 +69,14 @@
       .slice(0, 2);
   }
 
-  async function hydrateSlot(
-    side: 'A' | 'B',
-    idx: number,
+  async function fetchSlotItem(
     keyOrId: string,
     set: RatingSet,
-    disc: Discipline
-  ) {
+    disc: Discipline,
+    signal?: AbortSignal
+  ): Promise<PlayerSearchItem | null> {
     try {
-      const detail = await getPlayerDetail(keyOrId);
+      const detail = await getPlayerDetail(keyOrId, signal);
       const key = `${set}_${disc}` as
         | 'usab_singles'
         | 'usab_doubles'
@@ -88,9 +88,13 @@
       const defaultSig = os?.sigma ?? 25 / 3;
       const intlMu = os?.international_mu ?? 25;
       const intlSig = os?.international_sigma ?? 25 / 3;
-      const defaultOrd = (os?.ordinal_target ?? 1500) + (os?.ordinal_alpha ?? 20) * (defaultMu - (os?.ordinal_z ?? 3) * defaultSig);
-      const intlOrd = (os?.ordinal_target ?? 1500) + (os?.ordinal_alpha ?? 20) * (intlMu - (os?.ordinal_z ?? 3) * intlSig);
-      const item: PlayerSearchItem = {
+      const defaultOrd =
+        (os?.ordinal_target ?? 1500) +
+        (os?.ordinal_alpha ?? 20) * (defaultMu - (os?.ordinal_z ?? 3) * defaultSig);
+      const intlOrd =
+        (os?.ordinal_target ?? 1500) +
+        (os?.ordinal_alpha ?? 20) * (intlMu - (os?.ordinal_z ?? 3) * intlSig);
+      return {
         player_id: detail.player_id,
         player_key: detail.player_key,
         player_url: detail.player_url,
@@ -106,30 +110,28 @@
         matches_played: card?.matches_played ?? 0,
         is_provisional: card?.is_provisional ?? true,
       };
-      if (side === 'A') {
-        teamA[idx] = item;
-        queriesA[idx] = item.name;
-      } else {
-        teamB[idx] = item;
-        queriesB[idx] = item.name;
-      }
     } catch {
-      // Ignore invalid player keys in shared URL
+      return null;
     }
   }
 
   let hydrateSeq = 0;
+  let hydrateAbort: AbortController | null = null;
 
   async function hydrateFromCurrentUrl() {
+    hydrateAbort?.abort();
+    const controller = new AbortController();
+    hydrateAbort = controller;
     const mySeq = ++hydrateSeq;
     const qs = router.queryParams();
     const nextSet: RatingSet = qs.get('set') === 'usab' ? 'usab' : 'club';
     const nextDisc: Discipline = qs.get('discipline') === 'doubles' ? 'doubles' : 'singles';
+    const maxSlots = nextDisc === 'singles' ? 1 : 2;
     ratingSet = nextSet;
     discipline = nextDisc;
     scoreFormat = qs.get('format') === '21' ? '21' : '15';
-    const aInit = parseKeyList(qs.get('a'));
-    const bInit = parseKeyList(qs.get('b'));
+    const aInit = parseKeyList(qs.get('a')).slice(0, maxSlots);
+    const bInit = parseKeyList(qs.get('b')).slice(0, maxSlots);
 
     teamA = [null, null];
     teamB = [null, null];
@@ -137,14 +139,40 @@
     queriesB = ['', ''];
     prediction = null;
     openSlot = null;
+    activeOptIdx = -1;
 
-    await Promise.all([
-      ...aInit.map((k, idx) => hydrateSlot('A', idx, k, nextSet, nextDisc)),
-      ...bInit.map((k, idx) => hydrateSlot('B', idx, k, nextSet, nextDisc)),
+    const [aItems, bItems] = await Promise.all([
+      Promise.all(aInit.map((k) => fetchSlotItem(k, nextSet, nextDisc, controller.signal))),
+      Promise.all(bInit.map((k) => fetchSlotItem(k, nextSet, nextDisc, controller.signal))),
     ]);
-    if (mySeq === hydrateSeq) {
-      hydratedFromUrl = true;
-    }
+    if (mySeq !== hydrateSeq || controller.signal.aborted) return;
+
+    const seenIds = new Set<number>();
+    const nextA: (PlayerSearchItem | null)[] = [null, null];
+    const nextB: (PlayerSearchItem | null)[] = [null, null];
+    const nextQA: string[] = ['', ''];
+    const nextQB: string[] = ['', ''];
+
+    aItems.forEach((item, idx) => {
+      if (item && !seenIds.has(item.player_id)) {
+        seenIds.add(item.player_id);
+        nextA[idx] = item;
+        nextQA[idx] = item.name;
+      }
+    });
+    bItems.forEach((item, idx) => {
+      if (item && !seenIds.has(item.player_id)) {
+        seenIds.add(item.player_id);
+        nextB[idx] = item;
+        nextQB[idx] = item.name;
+      }
+    });
+
+    teamA = nextA;
+    teamB = nextB;
+    queriesA = nextQA;
+    queriesB = nextQB;
+    hydratedFromUrl = true;
   }
 
   onMount(() => {
@@ -152,6 +180,7 @@
     const onDocPointerDown = (e: PointerEvent) => {
       if (openSlot && pickerEl && e.target instanceof Node && !pickerEl.contains(e.target)) {
         openSlot = null;
+        activeOptIdx = -1;
       }
     };
     window.addEventListener('pointerdown', onDocPointerDown);
@@ -159,6 +188,7 @@
       window.removeEventListener('pointerdown', onDocPointerDown);
       if (searchTimer) window.clearTimeout(searchTimer);
       searchAbort?.abort();
+      hydrateAbort?.abort();
     };
   });
 
@@ -173,12 +203,64 @@
     }
   });
 
+  // Refresh single-side or partial slot metadata when switching USAB/Club or Singles/Doubles
+  $effect(() => {
+    const set = ratingSet;
+    const disc = discipline;
+    if (!hydratedFromUrl) return;
+    const count = disc === 'singles' ? 1 : 2;
+    const curA = untrack(() => teamA.slice(0, count));
+    const curB = untrack(() => teamB.slice(0, count));
+    const filledA = curA.filter((p) => p !== null).length;
+    const filledB = curB.filter((p) => p !== null).length;
+    // Complete matchups already refresh via /api/predict; only refresh partial selections here.
+    if ((filledA === 0 && filledB === 0) || (filledA === count && filledB === count)) return;
+
+    const controller = new AbortController();
+    Promise.all([
+      ...curA.map((p, idx) =>
+        p
+          ? fetchSlotItem(p.player_key, set, disc, controller.signal).then((item) => {
+              if (!controller.signal.aborted && item && teamA[idx]?.player_id === item.player_id) {
+                teamA[idx] = item;
+              }
+            })
+          : Promise.resolve()
+      ),
+      ...curB.map((p, idx) =>
+        p
+          ? fetchSlotItem(p.player_key, set, disc, controller.signal).then((item) => {
+              if (!controller.signal.aborted && item && teamB[idx]?.player_id === item.player_id) {
+                teamB[idx] = item;
+              }
+            })
+          : Promise.resolve()
+      ),
+    ]);
+    return () => controller.abort();
+  });
+
+  function selectDiscipline(next: Discipline) {
+    if (next === 'singles' && discipline === 'doubles') {
+      teamA[1] = null;
+      teamB[1] = null;
+      queriesA[1] = '';
+      queriesB[1] = '';
+      resultsA[1] = [];
+      resultsB[1] = [];
+    }
+    discipline = next;
+    openSlot = null;
+    activeOptIdx = -1;
+  }
+
   let searchTimer: number | null = null;
   let searchSeq = 0;
   let searchAbort: AbortController | null = null;
 
   function scheduleSearch(side: 'A' | 'B', idx: number, q: string, immediate = false) {
     const slotId = `${side}${idx}`;
+    if (openSlot !== slotId) activeOptIdx = -1;
     openSlot = slotId;
     if (searchTimer) {
       window.clearTimeout(searchTimer);
@@ -196,11 +278,13 @@
         if (mySeq !== searchSeq || openSlot !== slotId) return;
         if (side === 'A') resultsA[idx] = items;
         else resultsB[idx] = items;
+        activeOptIdx = -1;
       } catch (e) {
         if (isAbortError(e)) return;
         if (mySeq !== searchSeq) return;
         if (side === 'A') resultsA[idx] = [];
         else resultsB[idx] = [];
+        activeOptIdx = -1;
       } finally {
         if (mySeq === searchSeq) searchingSlot = null;
       }
@@ -210,6 +294,48 @@
       execute();
     } else {
       searchTimer = window.setTimeout(execute, 200);
+    }
+  }
+
+  function handleSlotKeydown(e: KeyboardEvent, side: 'A' | 'B', idx: number) {
+    const slotId = `${side}${idx}`;
+    const list = side === 'A' ? resultsA[idx] : resultsB[idx];
+    if (e.key === 'Escape' || e.key === 'Tab') {
+      openSlot = null;
+      activeOptIdx = -1;
+      return;
+    }
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp' || e.key === 'Home' || e.key === 'End') {
+      if (openSlot !== slotId) {
+        scheduleSearch(side, idx, side === 'A' ? queriesA[idx] : queriesB[idx], true);
+        return;
+      }
+      if (list.length === 0) return;
+      e.preventDefault();
+      const enabledIndices = list
+        .map((item, i) => (isAlreadySelectedElsewhere(item.player_id, side, idx) ? -1 : i))
+        .filter((i) => i >= 0);
+      if (enabledIndices.length === 0) return;
+      if (e.key === 'Home') {
+        activeOptIdx = enabledIndices[0];
+      } else if (e.key === 'End') {
+        activeOptIdx = enabledIndices[enabledIndices.length - 1];
+      } else if (e.key === 'ArrowDown') {
+        const curPos = enabledIndices.indexOf(activeOptIdx);
+        activeOptIdx = enabledIndices[(curPos + 1) % enabledIndices.length];
+      } else {
+        const curPos = enabledIndices.indexOf(activeOptIdx);
+        activeOptIdx =
+          curPos <= 0 ? enabledIndices[enabledIndices.length - 1] : enabledIndices[curPos - 1];
+      }
+      return;
+    }
+    if (e.key === 'Enter' && openSlot === slotId && activeOptIdx >= 0 && activeOptIdx < list.length) {
+      const candidate = list[activeOptIdx];
+      if (!isAlreadySelectedElsewhere(candidate.player_id, side, idx)) {
+        e.preventDefault();
+        pickPlayer(side, idx, candidate);
+      }
     }
   }
 
@@ -234,6 +360,7 @@
     }
     searchAbort?.abort();
     openSlot = null;
+    activeOptIdx = -1;
   }
 
   function clearSlot(side: 'A' | 'B', idx: number) {
@@ -248,6 +375,7 @@
     }
     prediction = null;
     openSlot = null;
+    activeOptIdx = -1;
   }
 
   function swapSides() {
@@ -258,6 +386,7 @@
     teamB = prevA;
     queriesB = prevQA;
     openSlot = null;
+    activeOptIdx = -1;
   }
 
   let predictSeq = 0;
@@ -329,11 +458,12 @@
     return () => controller.abort();
   });
 
-  function qualityLabel(draw: number, maxWin: number): string {
+  function qualityLabel(draw: number, maxWin: number, disc: Discipline): string {
     if (maxWin < 0.57) return 'Toss-Up Thriller';
     if (maxWin < 0.68) return 'Competitive Matchup';
     if (maxWin < 0.82) return 'Clear Favorite';
-    return draw > 0.15 ? 'Solid Favorite' : 'Heavy Favorite';
+    const closeDrawThreshold = disc === 'doubles' ? 0.08 : 0.15;
+    return draw > closeDrawThreshold ? 'Solid Favorite' : 'Heavy Favorite';
   }
 
   function confidenceInfo(sigma: number, isProv: boolean): { label: string; cls: string } {
@@ -343,23 +473,23 @@
     return { label: 'Low', cls: 'conf-low' };
   }
 
-  // Round four probabilities to 1 decimal percentage using largest-remainder so they sum to 100.0%.
-  function roundFourPcts(vals: [number, number, number, number]): [string, string, string, string] {
-    const scaled = vals.map((v) => Math.max(0, v) * 1000);
-    const floors = scaled.map((v) => Math.floor(v));
-    let rem = 1000 - floors.reduce((a, b) => a + b, 0);
-    const order = scaled
-      .map((v, i) => ({ i, frac: v - floors[i] }))
-      .sort((x, y) => y.frac - x.frac);
-    for (let k = 0; k < order.length && rem > 0; k++) {
-      floors[order[k].i] += 1;
-      rem -= 1;
-    }
+  // Round four set-outcome probabilities to 1 decimal percentage while locking
+  // A(2-0) + A(2-1) === headline A% and B(1-2) + B(0-2) === headline B% (total === 100.0%).
+  function roundCoherentSetPcts(
+    aTenths: number,
+    bTenths: number,
+    a20Prob: number,
+    b20Prob: number
+  ): [string, string, string, string] {
+    const a20 = Math.max(0, Math.min(aTenths, Math.round(a20Prob * 1000)));
+    const a21 = aTenths - a20;
+    const b20 = Math.max(0, Math.min(bTenths, Math.round(b20Prob * 1000)));
+    const b21 = bTenths - b20;
     return [
-      (floors[0] / 10).toFixed(1),
-      (floors[1] / 10).toFixed(1),
-      (floors[2] / 10).toFixed(1),
-      (floors[3] / 10).toFixed(1),
+      (a20 / 10).toFixed(1),
+      (a21 / 10).toFixed(1),
+      (b21 / 10).toFixed(1),
+      (b20 / 10).toFixed(1),
     ];
   }
 
@@ -400,38 +530,45 @@
     `${ratingSet === 'usab' ? 'USAB' : 'Club'} ${discipline === 'singles' ? 'Singles' : 'Doubles'}`
   );
 
-  let predSummary = $derived(
-    prediction
-      ? {
-          pA: prediction.team_a_win_prob * 100,
-          pB: prediction.team_b_win_prob * 100,
-          maxP: Math.max(prediction.team_a_win_prob, prediction.team_b_win_prob),
-          labelA: prediction.team_a_players.map((p) => p.name).join(' / '),
-          labelB: prediction.team_b_players.map((p) => p.name).join(' / '),
-        }
-      : null
-  );
+  let predSummary = $derived.by(() => {
+    if (!prediction) return null;
+    const aTenths = Math.max(0, Math.min(1000, Math.round(prediction.team_a_win_prob * 1000)));
+    const bTenths = 1000 - aTenths;
+    return {
+      pA: prediction.team_a_win_prob * 100,
+      pB: prediction.team_b_win_prob * 100,
+      aTenths,
+      bTenths,
+      pAStr: (aTenths / 10).toFixed(1),
+      pBStr: (bTenths / 10).toFixed(1),
+      maxP: Math.max(prediction.team_a_win_prob, prediction.team_b_win_prob),
+      labelA: prediction.team_a_players.map((p) => p.name).join(' / '),
+      labelB: prediction.team_b_players.map((p) => p.name).join(' / '),
+    };
+  });
 
   let activeProjection = $derived.by(() => {
     if (!prediction || !predSummary) return null;
     const proj = scoreFormat === '21' ? prediction.expected_score.pt21 : prediction.expected_score.pt15;
     const sp = proj.set_probs;
-    const [pctA20, pctA21, pctB21, pctB20] = roundFourPcts([
+    const [pctA20, pctA21, pctB21, pctB20] = roundCoherentSetPcts(
+      predSummary.aTenths,
+      predSummary.bTenths,
       sp.a_2_0,
-      sp.a_2_1,
-      sp.b_2_1,
-      sp.b_2_0,
-    ]);
+      sp.b_2_0
+    );
     const target = proj.target_points;
     const typLoser = Math.round(proj.expected_loser_pts);
     const lowLoser = Math.round(proj.loser_pts_p25);
     const highLoser = Math.round(proj.loser_pts_p75);
     const favName =
-      proj.favorite_side === 'A'
-        ? predSummary.labelA
-        : proj.favorite_side === 'B'
-          ? predSummary.labelB
-          : null;
+      predSummary.aTenths === 500
+        ? null
+        : proj.favorite_side === 'A'
+          ? predSummary.labelA
+          : proj.favorite_side === 'B'
+            ? predSummary.labelB
+            : null;
     return {
       proj,
       hasProvisional: prediction.expected_score.has_provisional_player,
@@ -612,17 +749,17 @@
 
   <div class="toggles-group">
     <div class="segmented" role="group" aria-label="Rating set">
-      <button aria-pressed={ratingSet === 'usab'} class={{ active: ratingSet === 'usab' }} onclick={() => (ratingSet = 'usab')}>USAB</button>
-      <button aria-pressed={ratingSet === 'club'} class={{ active: ratingSet === 'club' }} onclick={() => (ratingSet = 'club')}>
+      <button type="button" aria-pressed={ratingSet === 'usab'} class={{ active: ratingSet === 'usab' }} onclick={() => (ratingSet = 'usab')}>USAB</button>
+      <button type="button" aria-pressed={ratingSet === 'club'} class={{ active: ratingSet === 'club' }} onclick={() => (ratingSet = 'club')}>
         Club (Combined)
       </button>
     </div>
 
     <div class="segmented" role="group" aria-label="Discipline">
-      <button aria-pressed={discipline === 'singles'} class={{ active: discipline === 'singles' }} onclick={() => (discipline = 'singles')}>
+      <button type="button" aria-pressed={discipline === 'singles'} class={{ active: discipline === 'singles' }} onclick={() => selectDiscipline('singles')}>
         1v1 Singles
       </button>
-      <button aria-pressed={discipline === 'doubles'} class={{ active: discipline === 'doubles' }} onclick={() => (discipline = 'doubles')}>
+      <button type="button" aria-pressed={discipline === 'doubles'} class={{ active: discipline === 'doubles' }} onclick={() => selectDiscipline('doubles')}>
         2v2 Doubles
       </button>
     </div>
@@ -646,6 +783,7 @@
             aria-autocomplete="list"
             aria-expanded={openSlot === `A${idx}`}
             aria-controls="dropdown-a-{idx}"
+            aria-activedescendant={openSlot === `A${idx}` && activeOptIdx >= 0 ? `opt-a-${idx}-${activeOptIdx}` : undefined}
             placeholder="Type player name or USAB ID..."
             value={queriesA[idx]}
             onfocus={() => scheduleSearch('A', idx, queriesA[idx], true)}
@@ -657,9 +795,7 @@
               }
               scheduleSearch('A', idx, val, false);
             }}
-            onkeydown={(e) => {
-              if (e.key === 'Escape') openSlot = null;
-            }}
+            onkeydown={(e) => handleSlotKeydown(e, 'A', idx)}
           />
           {#if teamA[idx] || queriesA[idx]}
             <button
@@ -675,12 +811,13 @@
         {#if openSlot === `A${idx}`}
           <div id="dropdown-a-{idx}" class="dropdown" role="listbox">
             {#if resultsA[idx].length > 0}
-              {#each resultsA[idx] as item (item.player_id)}
+              {#each resultsA[idx] as item, optIdx (item.player_id)}
                 <button
+                  id="opt-a-{idx}-{optIdx}"
                   type="button"
                   role="option"
                   aria-selected={teamA[idx]?.player_id === item.player_id}
-                  class="drop-item"
+                  class={['drop-item', { 'active-opt': activeOptIdx === optIdx }]}
                   disabled={isAlreadySelectedElsewhere(item.player_id, 'A', idx)}
                   onclick={() => pickPlayer('A', idx, item)}
                 >
@@ -738,6 +875,7 @@
             aria-autocomplete="list"
             aria-expanded={openSlot === `B${idx}`}
             aria-controls="dropdown-b-{idx}"
+            aria-activedescendant={openSlot === `B${idx}` && activeOptIdx >= 0 ? `opt-b-${idx}-${activeOptIdx}` : undefined}
             placeholder="Type player name or USAB ID..."
             value={queriesB[idx]}
             onfocus={() => scheduleSearch('B', idx, queriesB[idx], true)}
@@ -749,9 +887,7 @@
               }
               scheduleSearch('B', idx, val, false);
             }}
-            onkeydown={(e) => {
-              if (e.key === 'Escape') openSlot = null;
-            }}
+            onkeydown={(e) => handleSlotKeydown(e, 'B', idx)}
           />
           {#if teamB[idx] || queriesB[idx]}
             <button
@@ -767,12 +903,13 @@
         {#if openSlot === `B${idx}`}
           <div id="dropdown-b-{idx}" class="dropdown" role="listbox">
             {#if resultsB[idx].length > 0}
-              {#each resultsB[idx] as item (item.player_id)}
+              {#each resultsB[idx] as item, optIdx (item.player_id)}
                 <button
+                  id="opt-b-{idx}-{optIdx}"
                   type="button"
                   role="option"
                   aria-selected={teamB[idx]?.player_id === item.player_id}
-                  class="drop-item"
+                  class={['drop-item', { 'active-opt': activeOptIdx === optIdx }]}
                   disabled={isAlreadySelectedElsewhere(item.player_id, 'B', idx)}
                   onclick={() => pickPlayer('B', idx, item)}
                 >
@@ -818,12 +955,12 @@
     <div class="prob-header">
       <div class="prob-side-a">
         <div class="prob-team team-a-title">{predSummary.labelA}</div>
-        <div class="prob-pct num" style="color: #0f766e;">{predSummary.pA.toFixed(1)}%</div>
+        <div class="prob-pct num" style="color: #0f766e;">{predSummary.pAStr}%</div>
       </div>
 
       <div class="quality-center">
         <span class="badge badge-info-pill">
-          {qualityLabel(prediction.draw_quality, predSummary.maxP)}
+          {qualityLabel(prediction.draw_quality, predSummary.maxP, prediction.discipline)}
         </span>
         <div class="quality-num mono">
           Match Competitiveness: {(prediction.draw_quality * 100).toFixed(1)}%
@@ -845,7 +982,7 @@
 
       <div class="prob-side-b">
         <div class="prob-team team-b-title">{predSummary.labelB}</div>
-        <div class="prob-pct num" style="color: #1d4ed8;">{predSummary.pB.toFixed(1)}%</div>
+        <div class="prob-pct num" style="color: #1d4ed8;">{predSummary.pBStr}%</div>
       </div>
     </div>
 
@@ -953,7 +1090,7 @@
         <InfoTip
           align="left"
           label="About Rating Stakes"
-          text="Estimated rating gain/loss if they played today: lower end is a close win (e.g. 21–18), higher end is a dominant win (e.g. 21–10)."
+          text="Estimated rating gain/loss if they played today: lower end is a close win (e.g. 15–13 or 21–18), higher end is a dominant win (e.g. 15–6 or 21–10)."
         />
       </div>
       {#if singlesContext}
@@ -961,15 +1098,15 @@
           <div class="stake-pill stake-a">
             <span class="stake-scenario">If <strong>{singlesContext.sA.name}</strong> wins:</span>
             <span class="mono">
-              <span class="delta-pos">{fmtDelta(singlesContext.sA.close_win_delta)} to {fmtDelta(singlesContext.sA.dominant_win_delta)}</span>
-              <span class="stake-opp">({singlesContext.sB.name}: <span class="delta-neg">{fmtDelta(singlesContext.sB.close_loss_delta)} to {fmtDelta(singlesContext.sB.dominant_loss_delta)}</span>)</span>
+              <span class={deltaClass(singlesContext.sA.dominant_win_delta)}>{fmtDelta(singlesContext.sA.close_win_delta)} to {fmtDelta(singlesContext.sA.dominant_win_delta)}</span>
+              <span class="stake-opp">({singlesContext.sB.name}: <span class={deltaClass(singlesContext.sB.dominant_loss_delta)}>{fmtDelta(singlesContext.sB.close_loss_delta)} to {fmtDelta(singlesContext.sB.dominant_loss_delta)}</span>)</span>
             </span>
           </div>
           <div class="stake-pill stake-b">
             <span class="stake-scenario">If <strong>{singlesContext.sB.name}</strong> wins:</span>
             <span class="mono">
-              <span class="delta-pos">{fmtDelta(singlesContext.sB.close_win_delta)} to {fmtDelta(singlesContext.sB.dominant_win_delta)}</span>
-              <span class="stake-opp">({singlesContext.sA.name}: <span class="delta-neg">{fmtDelta(singlesContext.sA.close_loss_delta)} to {fmtDelta(singlesContext.sA.dominant_loss_delta)}</span>)</span>
+              <span class={deltaClass(singlesContext.sB.dominant_win_delta)}>{fmtDelta(singlesContext.sB.close_win_delta)} to {fmtDelta(singlesContext.sB.dominant_win_delta)}</span>
+              <span class="stake-opp">({singlesContext.sA.name}: <span class={deltaClass(singlesContext.sA.dominant_loss_delta)}>{fmtDelta(singlesContext.sA.close_loss_delta)} to {fmtDelta(singlesContext.sA.dominant_loss_delta)}</span>)</span>
             </span>
           </div>
         </div>
@@ -979,12 +1116,12 @@
             <div class="stake-scenario">If <strong>Team A</strong> wins:</div>
             {#each prediction.rating_stakes.team_a as s}
               <div class="mono stake-line">
-                {s.name}: <span class="delta-pos">{fmtDelta(s.close_win_delta)} to {fmtDelta(s.dominant_win_delta)}</span>
+                {s.name}: <span class={deltaClass(s.dominant_win_delta)}>{fmtDelta(s.close_win_delta)} to {fmtDelta(s.dominant_win_delta)}</span>
               </div>
             {/each}
             {#each prediction.rating_stakes.team_b as s}
               <div class="mono stake-line stake-loss-line">
-                {s.name}: <span class="delta-neg">{fmtDelta(s.close_loss_delta)} to {fmtDelta(s.dominant_loss_delta)}</span>
+                {s.name}: <span class={deltaClass(s.dominant_loss_delta)}>{fmtDelta(s.close_loss_delta)} to {fmtDelta(s.dominant_loss_delta)}</span>
               </div>
             {/each}
           </div>
@@ -992,12 +1129,12 @@
             <div class="stake-scenario">If <strong>Team B</strong> wins:</div>
             {#each prediction.rating_stakes.team_b as s}
               <div class="mono stake-line">
-                {s.name}: <span class="delta-pos">{fmtDelta(s.close_win_delta)} to {fmtDelta(s.dominant_win_delta)}</span>
+                {s.name}: <span class={deltaClass(s.dominant_win_delta)}>{fmtDelta(s.close_win_delta)} to {fmtDelta(s.dominant_win_delta)}</span>
               </div>
             {/each}
             {#each prediction.rating_stakes.team_a as s}
               <div class="mono stake-line stake-loss-line">
-                {s.name}: <span class="delta-neg">{fmtDelta(s.close_loss_delta)} to {fmtDelta(s.dominant_loss_delta)}</span>
+                {s.name}: <span class={deltaClass(s.dominant_loss_delta)}>{fmtDelta(s.close_loss_delta)} to {fmtDelta(s.dominant_loss_delta)}</span>
               </div>
             {/each}
           </div>
@@ -1011,7 +1148,7 @@
         <table class="h2h-compare-table">
           <thead>
             <tr>
-              <th class="cmp-side cmp-a">
+              <th scope="col" class="cmp-side cmp-a">
                 <a
                   href="{singlesContext.pA.player_url}?ladder={ratingSet}_{discipline}"
                   onclick={(e) =>
@@ -1020,8 +1157,8 @@
                   {singlesContext.pA.name}
                 </a>
               </th>
-              <th class="cmp-label-head">Tale of the Tape ({ladderLabel})</th>
-              <th class="cmp-side cmp-b">
+              <th scope="col" class="cmp-label-head">Tale of the Tape ({ladderLabel})</th>
+              <th scope="col" class="cmp-side cmp-b">
                 <a
                   href="{singlesContext.pB.player_url}?ladder={ratingSet}_{discipline}"
                   onclick={(e) =>
@@ -1034,7 +1171,7 @@
           </thead>
           <tbody>
             <tr>
-              <td class="cmp-val cmp-a num {singlesContext.pA.ordinal >= singlesContext.pB.ordinal ? 'cmp-lead-a' : ''}">
+              <td class="cmp-val cmp-a num {singlesContext.pA.ordinal > singlesContext.pB.ordinal ? 'cmp-lead-a' : ''}">
                 {fmtOrdinal(singlesContext.pA.ordinal)}
               </td>
               <td class="cmp-metric">Rating ↑</td>
@@ -1046,7 +1183,7 @@
               <td class="cmp-val cmp-a">
                 <span class="conf-dot {singlesContext.confA.cls}"></span>
                 {singlesContext.confA.label}
-                <span class="mono cmp-sub">(μ {singlesContext.pA.mu.toFixed(1)} ± σ {singlesContext.pA.sigma.toFixed(1)})</span>
+                <span class="mono cmp-sub">(μ {singlesContext.pA.mu.toFixed(1)} ± σ {singlesContext.pA.sigma.toFixed(2)})</span>
               </td>
               <td class="cmp-metric">
                 Confidence
@@ -1059,7 +1196,7 @@
               <td class="cmp-val cmp-b">
                 <span class="conf-dot {singlesContext.confB.cls}"></span>
                 {singlesContext.confB.label}
-                <span class="mono cmp-sub">(μ {singlesContext.pB.mu.toFixed(1)} ± σ {singlesContext.pB.sigma.toFixed(1)})</span>
+                <span class="mono cmp-sub">(μ {singlesContext.pB.mu.toFixed(1)} ± σ {singlesContext.pB.sigma.toFixed(2)})</span>
               </td>
             </tr>
             <tr>
@@ -1241,6 +1378,7 @@
       {#if prediction.discipline === 'doubles' && prediction.direct_matches.length > 0}
         <div class="segmented" role="group" aria-label="Doubles H2H scope">
           <button
+            type="button"
             aria-pressed={doublesH2hMode === 'exact'}
             class={{ active: doublesH2hMode === 'exact' }}
             onclick={() => {
@@ -1251,6 +1389,7 @@
             Exact Pairings ({exactDirectMatches.length})
           </button>
           <button
+            type="button"
             aria-pressed={doublesH2hMode === 'all'}
             class={{ active: doublesH2hMode === 'all' }}
             onclick={() => {
@@ -1273,16 +1412,16 @@
         <table>
           <thead>
             <tr>
-              <th>Date</th>
-              <th>Event / Round</th>
-              <th>Type</th>
-              <th>Winner</th>
-              <th>Score</th>
-              <th class="text-right">
+              <th scope="col">Date</th>
+              <th scope="col">Event / Round</th>
+              <th scope="col">Type</th>
+              <th scope="col">Winner</th>
+              <th scope="col">Score</th>
+              <th scope="col" class="text-right">
                 Rating Δ<InfoTip
                   align="right"
                   label="About Rating Change"
-                  text="Rating change from this match for Team A (teal) / Team B (blue). '—' means unrated (e.g. walkover)."
+                  text="Rating change from this match shown as Team A / Team B. Green (+) is a gain, red (−) is a loss, and '—' means unrated (e.g. walkover)."
                 />
               </th>
             </tr>
@@ -1383,6 +1522,7 @@
 
         <div class="segmented" role="group" aria-label="Common opponents timeframe">
           <button
+            type="button"
             aria-pressed={commonTimeframe === 'all'}
             class={{ active: commonTimeframe === 'all' }}
             onclick={() => {
@@ -1393,6 +1533,7 @@
             All time
           </button>
           <button
+            type="button"
             aria-pressed={commonTimeframe === '1y'}
             class={{ active: commonTimeframe === '1y' }}
             onclick={() => {
@@ -1403,6 +1544,7 @@
             Past year
           </button>
           <button
+            type="button"
             aria-pressed={commonTimeframe === '6m'}
             class={{ active: commonTimeframe === '6m' }}
             onclick={() => {
@@ -1424,15 +1566,15 @@
           <table class="common-table">
             <thead>
               <tr class="common-group-head">
-                <th rowspan="2" style="vertical-align: bottom;">Common Opponent · Rating</th>
-                <th colspan="2" class="group-a">{singlesContext.pA.name}</th>
-                <th colspan="2" class="group-b">{singlesContext.pB.name}</th>
+                <th scope="col" rowspan="2" style="vertical-align: bottom;">Common Opponent · Rating</th>
+                <th scope="colgroup" colspan="2" class="group-a">{singlesContext.pA.name}</th>
+                <th scope="colgroup" colspan="2" class="group-b">{singlesContext.pB.name}</th>
               </tr>
               <tr class="common-sub-head">
-                <th class="text-right">W–L</th>
-                <th class="text-right">Win %</th>
-                <th class="text-right">W–L</th>
-                <th class="text-right">Win %</th>
+                <th scope="col" class="text-right">W–L</th>
+                <th scope="col" class="text-right">Win %</th>
+                <th scope="col" class="text-right">W–L</th>
+                <th scope="col" class="text-right">Win %</th>
               </tr>
             </thead>
             <tbody>
@@ -1441,8 +1583,12 @@
                   class={['common-row', { expanded: !!expandedOpponents[row.opponent.player_id] }]}
                   tabindex="0"
                   aria-expanded={!!expandedOpponents[row.opponent.player_id]}
-                  onclick={() => toggleCommonExpand(row.opponent.player_id)}
+                  onclick={(e) => {
+                    if (e.target instanceof Element && e.target.closest('a, button')) return;
+                    toggleCommonExpand(row.opponent.player_id);
+                  }}
                   onkeydown={(e) => {
+                    if (e.target instanceof Element && e.target.closest('a, button')) return;
                     if (e.key === 'Enter' || e.key === ' ') {
                       e.preventDefault();
                       toggleCommonExpand(row.opponent.player_id);
@@ -1469,7 +1615,7 @@
                       </span>
                       <span
                         class="conf-dot {row.oppConf.cls}"
-                        title="Confidence: {row.oppConf.label} (σ {row.opponent.sigma.toFixed(1)})"
+                        title="Confidence: {row.oppConf.label} (σ {row.opponent.sigma.toFixed(2)})"
                       ></span>
                       {#if row.opponent.is_international && row.opponent.country}
                         <span class="badge badge-intl">{row.opponent.country}</span>
@@ -1504,6 +1650,9 @@
                               <span class="badge {m.won ? 'badge-win' : 'badge-loss'}">
                                 {m.won ? 'Win' : 'Loss'}
                               </span>
+                              {#if m.status === 'retired'}
+                                <span class="badge badge-prov">Retired</span>
+                              {/if}
                               <span class="mono mini-score">{m.raw_score ?? '—'}</span>
                               <span class="mini-event">
                                 {m.event_name}{m.round_name ? ` · ${m.round_name}` : ''}
@@ -1527,6 +1676,9 @@
                               <span class="badge {m.won ? 'badge-win' : 'badge-loss'}">
                                 {m.won ? 'Win' : 'Loss'}
                               </span>
+                              {#if m.status === 'retired'}
+                                <span class="badge badge-prov">Retired</span>
+                              {/if}
                               <span class="mono mini-score">{m.raw_score ?? '—'}</span>
                               <span class="mini-event">
                                 {m.event_name}{m.round_name ? ` · ${m.round_name}` : ''}
@@ -1667,7 +1819,8 @@
     font-size: 0.88rem;
     color: var(--text);
   }
-  .drop-item:hover:not(:disabled) {
+  .drop-item:hover:not(:disabled),
+  .drop-item.active-opt:not(:disabled) {
     background: var(--surface-muted);
   }
   .drop-item:disabled {
@@ -1837,7 +1990,7 @@
     background: #0f766e;
   }
   .set-a-21 {
-    background: #2dd4bf;
+    background: #14b8a6;
   }
   .set-b-21 {
     background: #60a5fa;
@@ -1935,6 +2088,7 @@
   }
   .h2h-compare-table {
     width: 100%;
+    min-width: 480px;
     border-collapse: collapse;
     font-size: 0.88rem;
   }

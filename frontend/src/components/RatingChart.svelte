@@ -1,8 +1,10 @@
+<script module lang="ts">
+  let chartSeq = 0;
+</script>
+
 <script lang="ts">
   import type { HistoryPoint } from '../lib/api';
   import { deltaClass, fmtDelta, fmtOrdinal } from '../lib/api';
-
-  let chartSeq = 0;
 
   interface Props {
     points: HistoryPoint[];
@@ -12,6 +14,11 @@
   let { points, label }: Props = $props();
   const gradId = `areaGrad-${++chartSeq}`;
   let hoveredIdx = $state<number | null>(null);
+
+  $effect(() => {
+    void points;
+    hoveredIdx = null;
+  });
 
   const width = 760;
   const height = 250;
@@ -105,7 +112,7 @@
       <span class="chart-dir-cue">Higher = stronger ↑</span>
     </div>
     {#if activeCoord}
-      <span class="chart-readout mono">
+      <span class="chart-readout mono" aria-live="polite">
         {activeCoord.pt.played_date} · Rating <strong>{fmtOrdinal(activeCoord.pt.ordinal_after)}</strong>
         (μ {activeCoord.pt.mu_after.toFixed(2)} ± σ {activeCoord.pt.sigma_after.toFixed(2)},
         <span class={deltaClass(activeCoord.pt.delta_ordinal)}>

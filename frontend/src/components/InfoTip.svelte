@@ -1,6 +1,8 @@
-<script lang="ts">
+<script module lang="ts">
   let nextId = 0;
+</script>
 
+<script lang="ts">
   interface Props {
     text: string;
     label?: string;
@@ -10,18 +12,20 @@
   let { text, label = 'More information', align = 'center' }: Props = $props();
   const tooltipId = `infotip-${++nextId}`;
 
-  let triggerEl = $state<HTMLElement | null>(null);
+  let triggerEl = $state<HTMLButtonElement | null>(null);
+  let popoverEl = $state<HTMLElement | null>(null);
   let hovered = $state(false);
+  let popoverHovered = $state(false);
   let focused = $state(false);
   let pinned = $state(false);
   let posStyle = $state('');
 
-  let open = $derived(hovered || focused || pinned);
+  let open = $derived(hovered || popoverHovered || focused || pinned);
 
   function computePosition() {
     if (!triggerEl) return;
     const rect = triggerEl.getBoundingClientRect();
-    const popW = Math.min(250, window.innerWidth - 24);
+    const popW = Math.min(260, window.innerWidth - 24);
     const margin = 12;
 
     let left: number;
@@ -34,19 +38,25 @@
     }
     left = Math.max(margin, Math.min(window.innerWidth - popW - margin, left));
 
-    const placeAbove = window.innerHeight - rect.bottom < 120 && rect.top > 120;
-    const top = placeAbove ? rect.top - 8 : rect.bottom + 8;
-    const transform = placeAbove ? 'translateY(-100%)' : 'none';
-    posStyle = `left:${Math.round(left)}px;top:${Math.round(top)}px;width:${Math.round(popW)}px;transform:${transform};`;
+    const popH = popoverEl?.offsetHeight || 160;
+    const spaceBelow = window.innerHeight - rect.bottom - margin;
+    const spaceAbove = rect.top - margin;
+    const placeAbove = spaceBelow < popH + 8 && spaceAbove > spaceBelow;
+    const rawTop = placeAbove ? rect.top - popH - 8 : rect.bottom + 8;
+    const top = Math.max(margin, Math.min(window.innerHeight - popH - margin, rawTop));
+    posStyle = `left:${Math.round(left)}px;top:${Math.round(top)}px;width:${Math.round(popW)}px;`;
   }
 
   $effect(() => {
     if (!open) return;
     computePosition();
+    const raf = window.requestAnimationFrame(() => computePosition());
     const onOutside = (e: Event) => {
       if (triggerEl && e.target instanceof Node && triggerEl.contains(e.target)) return;
+      if (popoverEl && e.target instanceof Node && popoverEl.contains(e.target)) return;
       pinned = false;
       hovered = false;
+      popoverHovered = false;
       focused = false;
     };
     const onScrollOrResize = () => computePosition();
@@ -54,6 +64,7 @@
     window.addEventListener('scroll', onScrollOrResize, true);
     window.addEventListener('resize', onScrollOrResize);
     return () => {
+      window.cancelAnimationFrame(raf);
       window.removeEventListener('pointerdown', onOutside);
       window.removeEventListener('scroll', onScrollOrResize, true);
       window.removeEventListener('resize', onScrollOrResize);
@@ -62,11 +73,10 @@
 </script>
 
 <span class="info-tip">
-  <span
+  <button
+    type="button"
     bind:this={triggerEl}
     class="info-trigger"
-    role="button"
-    tabindex="0"
     aria-label={label}
     aria-expanded={open}
     aria-describedby={open ? tooltipId : undefined}
@@ -81,18 +91,15 @@
       pinned = !pinned;
       if (!pinned) {
         hovered = false;
+        popoverHovered = false;
         focused = false;
       }
     }}
     onkeydown={(e) => {
-      if (e.key === 'Enter' || e.key === ' ') {
-        e.preventDefault();
-        e.stopPropagation();
-        pinned = !pinned;
-        if (!pinned) focused = false;
-      } else if (e.key === 'Escape') {
+      if (e.key === 'Escape') {
         pinned = false;
         hovered = false;
+        popoverHovered = false;
         focused = false;
       }
     }}
@@ -107,9 +114,21 @@
     }}
   >
     <span class="info-dot" aria-hidden="true">?</span>
-  </span>
+  </button>
   {#if open}
-    <span id={tooltipId} class="info-popover" style={posStyle} role="tooltip">
+    <span
+      bind:this={popoverEl}
+      id={tooltipId}
+      class="info-popover"
+      style={posStyle}
+      role="tooltip"
+      onpointerenter={(e) => {
+        if (e.pointerType === 'mouse') popoverHovered = true;
+      }}
+      onpointerleave={(e) => {
+        if (e.pointerType === 'mouse') popoverHovered = false;
+      }}
+    >
       {text}
     </span>
   {/if}
@@ -131,6 +150,9 @@
     width: 24px;
     height: 24px;
     margin: -4px -3px;
+    padding: 0;
+    border: none;
+    background: transparent;
     border-radius: 999px;
     cursor: help;
     user-select: none;
@@ -177,6 +199,6 @@
     white-space: normal;
     box-shadow: 0 8px 20px rgba(15, 23, 42, 0.25);
     z-index: 90;
-    pointer-events: none;
+    pointer-events: auto;
   }
 </style>

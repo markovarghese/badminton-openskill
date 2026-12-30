@@ -84,6 +84,7 @@
     if (val === debouncedSearch) return;
     const handle = window.setTimeout(() => {
       debouncedSearch = val;
+      page = 1;
     }, 250);
     return () => window.clearTimeout(handle);
   });
@@ -128,6 +129,11 @@
     getRankings(params, controller.signal)
       .then((res) => {
         if (currentSeq === reqSeq) {
+          const maxPage = Math.max(1, Math.ceil(res.total / res.page_size));
+          if (res.total > 0 && page > maxPage) {
+            page = maxPage;
+            return;
+          }
           data = res;
         }
       })
@@ -195,6 +201,7 @@
   <div class="toggles-group">
     <div class="segmented" role="group" aria-label="Rating set">
       <button
+        type="button"
         aria-pressed={ratingSet === 'usab'}
         class={{ active: ratingSet === 'usab' }}
         onclick={() => {
@@ -205,6 +212,7 @@
         USAB
       </button>
       <button
+        type="button"
         aria-pressed={ratingSet === 'club'}
         class={{ active: ratingSet === 'club' }}
         onclick={() => {
@@ -218,6 +226,7 @@
 
     <div class="segmented" role="group" aria-label="Discipline">
       <button
+        type="button"
         aria-pressed={discipline === 'singles'}
         class={{ active: discipline === 'singles' }}
         onclick={() => {
@@ -228,6 +237,7 @@
         Singles
       </button>
       <button
+        type="button"
         aria-pressed={discipline === 'doubles'}
         class={{ active: discipline === 'doubles' }}
         onclick={() => {
@@ -286,7 +296,6 @@
       placeholder="Search player name or USAB ID..."
       aria-label="Search player name or USAB ID"
       bind:value={searchText}
-      oninput={resetPage}
     />
 
     <select class="select" aria-label="Gender" bind:value={gender} onchange={resetPage}>
@@ -297,6 +306,9 @@
 
     <select class="select" aria-label="Age group" bind:value={ageGroup} onchange={resetPage}>
       <option value="all">All Ages</option>
+      {#if ageGroup !== 'all' && !(meta?.facets.age_groups ?? ['U11', 'U13', 'U15', 'U17', 'U19', 'open']).includes(ageGroup)}
+        <option value={ageGroup}>{ageGroup}</option>
+      {/if}
       {#each meta?.facets.age_groups ?? ['U11', 'U13', 'U15', 'U17', 'U19', 'open'] as ag}
         <option value={ag}>{ag === 'open' ? 'Open / Adult' : ag}</option>
       {/each}
@@ -304,6 +316,9 @@
 
     <select class="select" aria-label="Club" bind:value={club} onchange={resetPage}>
       <option value="all">All Clubs</option>
+      {#if club !== 'all' && !(meta?.facets.clubs ?? []).includes(club)}
+        <option value={club}>{club}</option>
+      {/if}
       {#each meta?.facets.clubs ?? [] as c}
         <option value={c}>{c}</option>
       {/each}
@@ -311,6 +326,9 @@
 
     <select class="select" aria-label="State" bind:value={stateFilter} onchange={resetPage}>
       <option value="all">All States</option>
+      {#if stateFilter !== 'all' && !(meta?.facets.states ?? []).includes(stateFilter)}
+        <option value={stateFilter}>{stateFilter}</option>
+      {/if}
       {#each meta?.facets.states ?? [] as st}
         <option value={st}>{st}</option>
       {/each}
@@ -329,7 +347,7 @@
     {#if hasActiveFilters}
       <button type="button" class="reset-link" onclick={resetFilters}>Reset filters</button>
     {/if}
-    <span class="result-count">
+    <span class="result-count" aria-live="polite">
       {#if loading && data}
         Updating…
       {:else if data}
@@ -351,25 +369,25 @@
     <table>
       <thead>
         <tr>
-          <th style="width: 64px;">Rank</th>
-          <th>Player</th>
-          <th>Club / State</th>
-          <th class="text-right">
+          <th scope="col" style="width: 64px;">Rank</th>
+          <th scope="col">Player</th>
+          <th scope="col">Club / State</th>
+          <th scope="col" class="text-right">
             Rating ↑<InfoTip
               align="right"
               label="About Rating"
-              text="Conservative skill rating (OpenSkill Ordinal). Higher is stronger — unlike USTA WTN. New players start at 1500; typical range is ~900–2850."
+              text="Conservative skill rating (OpenSkill Ordinal). Higher is stronger — unlike USTA WTN. New players start at 1500; typical range is ~800–3200."
             />
           </th>
-          <th class="text-right">
+          <th scope="col" class="text-right">
             Skill (μ ± σ)<InfoTip
               align="right"
               label="About Skill and Uncertainty"
               text="Estimated true skill (μ) and uncertainty (± σ). Uncertainty shrinks as a player logs more matches. Rating = 1500 + 20 × (μ − 3σ)."
             />
           </th>
-          <th class="text-right">W–L</th>
-          <th class="text-right">
+          <th scope="col" class="text-right">W–L</th>
+          <th scope="col" class="text-right">
             Last Δ<InfoTip
               align="right"
               label="About Last Change"
@@ -468,9 +486,9 @@
 
   {#if data && totalPages > 1}
     <div class="pagination">
-      <button class="btn" disabled={page <= 1} onclick={() => (page -= 1)}>← Previous</button>
+      <button type="button" class="btn" disabled={page <= 1} onclick={() => (page -= 1)}>← Previous</button>
       <span class="mono">Page {page} of {totalPages}</span>
-      <button class="btn" disabled={page >= totalPages} onclick={() => (page += 1)}>Next →</button>
+      <button type="button" class="btn" disabled={page >= totalPages} onclick={() => (page += 1)}>Next →</button>
     </div>
   {/if}
 </div>

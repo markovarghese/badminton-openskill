@@ -24,6 +24,13 @@
   let timeframe = $state<Timeframe>('all');
   let hoverDateMs = $state<number | null>(null);
 
+  $effect(() => {
+    void timeframe;
+    void pointsA;
+    void pointsB;
+    hoverDateMs = null;
+  });
+
   const width = 760;
   const height = 270;
   const pad = { top: 28, right: 24, bottom: 36, left: 56 };
@@ -34,9 +41,12 @@
     return Date.parse(`${iso}T00:00:00Z`);
   }
 
-  function formatShortDate(ms: number): string {
+  function formatShortDate(ms: number, includeDay = false): string {
     const d = new Date(ms);
     const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+    if (includeDay) {
+      return `${months[d.getUTCMonth()]} ${d.getUTCDate()}`;
+    }
     return `${months[d.getUTCMonth()]} '${String(d.getUTCFullYear()).slice(2)}`;
   }
 
@@ -133,9 +143,10 @@
       });
 
     const xTickCount = 5;
+    const includeDay = maxMs - minMs < 120 * 86400000;
     const xTicks = Array.from({ length: xTickCount }, (_, i) => {
       const ms = minMs + ((maxMs - minMs) * i) / (xTickCount - 1);
-      return { x: toX(ms), label: formatShortDate(ms) };
+      return { x: toX(ms), label: formatShortDate(ms, includeDay) };
     });
 
     const yTickCount = 5;
@@ -185,6 +196,31 @@
   function onSvgPointer(e: PointerEvent) {
     updateHoverFromClientX(e.currentTarget as SVGSVGElement, e.clientX);
   }
+
+  let allVisibleDates = $derived.by(() => {
+    const set = new Set<number>();
+    for (const c of chart.coordsA) set.add(c.ms);
+    for (const c of chart.coordsB) set.add(c.ms);
+    return Array.from(set).sort((a, b) => a - b);
+  });
+
+  function onSvgKeydown(e: KeyboardEvent) {
+    const dates = allVisibleDates;
+    if (dates.length === 0) return;
+    if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
+      e.preventDefault();
+      if (hoverDateMs === null) {
+        hoverDateMs = e.key === 'ArrowLeft' ? dates[Math.max(0, dates.length - 2)] : dates[dates.length - 1];
+        return;
+      }
+      let idx = dates.findIndex((d) => d >= hoverDateMs!);
+      if (idx === -1) idx = dates.length - 1;
+      const next = e.key === 'ArrowLeft' ? Math.max(0, idx - 1) : Math.min(dates.length - 1, idx + 1);
+      hoverDateMs = dates[next];
+    } else if (e.key === 'Escape') {
+      hoverDateMs = null;
+    }
+  }
 </script>
 
 <div class="dual-chart">
@@ -194,14 +230,14 @@
       <span class="chart-dir-cue">Higher = stronger ↑</span>
     </div>
     <div class="segmented" role="group" aria-label="Chart timeframe">
-      <button aria-pressed={timeframe === 'all'} class={{ active: timeframe === 'all' }} onclick={() => (timeframe = 'all')}>All time</button>
-      <button aria-pressed={timeframe === '2y'} class={{ active: timeframe === '2y' }} onclick={() => (timeframe = '2y')}>2 yrs</button>
-      <button aria-pressed={timeframe === '1y'} class={{ active: timeframe === '1y' }} onclick={() => (timeframe = '1y')}>1 yr</button>
-      <button aria-pressed={timeframe === '6m'} class={{ active: timeframe === '6m' }} onclick={() => (timeframe = '6m')}>6 mos</button>
+      <button type="button" aria-pressed={timeframe === 'all'} class={{ active: timeframe === 'all' }} onclick={() => (timeframe = 'all')}>All time</button>
+      <button type="button" aria-pressed={timeframe === '2y'} class={{ active: timeframe === '2y' }} onclick={() => (timeframe = '2y')}>2 yrs</button>
+      <button type="button" aria-pressed={timeframe === '1y'} class={{ active: timeframe === '1y' }} onclick={() => (timeframe = '1y')}>1 yr</button>
+      <button type="button" aria-pressed={timeframe === '6m'} class={{ active: timeframe === '6m' }} onclick={() => (timeframe = '6m')}>6 mos</button>
     </div>
   </div>
 
-  <div class="legend-bar">
+  <div class="legend-bar" aria-live="polite">
     <span class="legend-item">
       <span class="swatch swatch-a"></span>
       <span>{nameA}</span>
@@ -226,14 +262,19 @@
   {#if chart.coordsA.length === 0 && chart.coordsB.length === 0}
     <p class="empty-chart">No rated match history in this timeframe.</p>
   {:else}
+    <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+    <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
     <svg
       viewBox="0 0 {width} {height}"
       class="chart-svg"
       role="img"
-      aria-label="{nameA} vs {nameB} rating progression chart"
+      tabindex="0"
+      aria-label="{nameA} vs {nameB} rating progression chart. Use left and right arrow keys to inspect dates."
       onpointermove={onSvgPointer}
       onpointerdown={onSvgPointer}
       onpointerleave={() => (hoverDateMs = null)}
+      onkeydown={onSvgKeydown}
+      onblur={() => (hoverDateMs = null)}
     >
       {#each chart.yTicks as tick}
         <line
