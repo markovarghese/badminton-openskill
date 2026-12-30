@@ -10,9 +10,18 @@
 
 - **Pure-Rust OpenSkill v5.2.0 Engine (`crates/ratings`)**: Plackett-Luce with normalized score-margin amplification, `limitSigma = true`, international experienced prior, `predictWin` / `predictDraw`, `<1s` deterministic full replay, and prequential walk-forward accuracy evaluator (`cli evaluate`).
 - **Zero-DB Web Traffic (`crates/server`)**: Axum JSON API + Svelte 5 SPA reads 100% from an in-memory `Arc<RankingsCache>`. Short-lived `mssql-tds` connections (`crates/db`) open only on startup and when upstream data changes, allowing Azure SQL Free Serverless to auto-pause.
+- **Head-to-Head & Matchup Predictor (`/predict`)**: Interactive 1v1 and 2v2 win probability, match competitiveness, projected rating stakes, mirrored stat comparison, dual-line rating history chart with H2H markers, direct match history, and Competitors in Common with expandable match scores.
 - **Git-Managed Club Data (`data/*.csv`)**: `club_players.csv`, `club_matches.csv`, and `match_overrides.csv` are validated in CI (`cli validate-csv`) and reconciled automatically by SHA-256 hash.
 
 ## Local Development Quickstart
+
+Run everything in Docker (SQL Server 2022 + web app on `http://localhost:8080`):
+
+```bash
+docker compose up -d --build
+```
+
+Or run the Rust backend and Svelte SPA locally against the Docker MSSQL container:
 
 ```bash
 # 1. Start local SQL Server 2022 Developer container
@@ -54,5 +63,5 @@ cargo run --bin badminton-openskill -- serve
   3. Merging the Release PR creates tag `vX.Y.Z` + a GitHub Release, then automatically invokes `deploy.yml` via `workflow_call` to build/push `ghcr.io/markovarghese/badminton-openskill:X.Y.Z` and update the Azure Container App via passwordless Entra ID OIDC.
 - **Manual Redeploy / Rollback**: Trigger `deploy.yml` directly via `workflow_dispatch` from the GitHub Actions UI or CLI:
   ```bash
-  gh workflow run deploy.yml --ref main -f version=0.1.0
+  gh workflow run deploy.yml --ref main -f version=0.2.0
   ```
