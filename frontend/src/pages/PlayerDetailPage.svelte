@@ -97,7 +97,7 @@
       .then((res) => {
         if (currentSeq !== reqSeq) return;
         player = res;
-        document.title = `${res.name} — Badminton OpenSkill Ratings`;
+        document.title = `${res.name} — ShuttleSkill`;
         // Preserve discipline if coercing a club_* URL param when no club matches exist;
         // otherwise auto-pick first populated ladder only when URL didn't specify one.
         if (urlLadder && meta !== null && !hasClubData && urlLadder.startsWith('club_')) {

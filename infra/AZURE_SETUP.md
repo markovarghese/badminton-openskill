@@ -2,7 +2,7 @@
 
 This guide provisions **Azure SQL Database (Free Serverless)** + **Azure Container Apps (Consumption)** in Azure subscription **`c00841b0-b03a-4065-a199-634f21d29d6b`** and configures passwordless **GitHub Actions OIDC** deployments from **GHCR** (`ghcr.io/markovarghese/badminton-openskill`).
 
-- **Live Production URL**: `https://badminton-openskill.wonderfulpond-0f89c2b8.centralus.azurecontainerapps.io`
+- **Live Production URL**: `https://shuttleskill.org` (Azure Container Apps default FQDN: `https://badminton-openskill.wonderfulpond-0f89c2b8.centralus.azurecontainerapps.io`)
 
 ---
 
@@ -142,3 +142,29 @@ After the backfill completes, restart the Container App revision (or deploy a re
 1. Merge commits using Conventional Commits (`feat: ...`, `fix: ...`) into `main`.
 2. `release-please.yml` automatically maintains a Release PR bumping `Cargo.toml`, `frontend/package.json`, and `CHANGELOG.md`.
 3. Merging the Release PR creates tag `vX.Y.Z` + a GitHub Release, and `release-please.yml` automatically invokes `deploy.yml` via `workflow_call` (with scoped `packages: write` + `id-token: write` permissions) to build/push the multi-stage container to `ghcr.io/markovarghese/badminton-openskill` and update the Azure Container App via OIDC. Manual redeploys or rollbacks remain available via `workflow_dispatch` on `deploy.yml`.
+
+---
+
+## 6. Custom Domain (`shuttleskill.org`) & Managed TLS Certificate
+
+The production Container App is served at **`https://shuttleskill.org`** using Cloudflare DNS + an Azure Container Apps free auto-renewing Managed TLS Certificate:
+
+1. **Cloudflare DNS records (`shuttleskill.org`)**:
+   - `A` record for `@` → Container Apps Environment Static IP (`az containerapp env show -n cae-badminton-openskill -g rg-badminton-openskill --query properties.staticIp -o tsv`), set to **DNS only (Gray cloud)** so Azure's HTTP validation (`/.well-known/pki-validation/...`) succeeds on issuance and annual auto-renewal.
+   - `TXT` record for `asuid` → Container App `customDomainVerificationId` (`az containerapp show -n badminton-openskill -g rg-badminton-openskill --query properties.customDomainVerificationId -o tsv`).
+   - *(Optional `www` redirect)*: Proxied `AAAA` record for `www` → `100::` with a Cloudflare 301 Redirect Rule from `www.shuttleskill.org` to `https://shuttleskill.org` preserving path and query string.
+2. **Bind custom domain & Managed Certificate**:
+   ```bash
+   az containerapp hostname add \
+     --hostname shuttleskill.org \
+     --resource-group rg-badminton-openskill \
+     --name badminton-openskill
+
+   az containerapp hostname bind \
+     --hostname shuttleskill.org \
+     --resource-group rg-badminton-openskill \
+     --name badminton-openskill \
+     --environment cae-badminton-openskill \
+     --validation-method HTTP
+   ```
+3. **Deployment note**: Normal CI/CD releases (`deploy.yml` via `az containerapp update --image ...`) preserve the custom domain and certificate binding. If re-running `infra/main.bicep` directly, verify the custom domain binding remains attached afterward.

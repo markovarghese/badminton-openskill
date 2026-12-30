@@ -26,13 +26,13 @@
   $effect(() => {
     const r = router.current;
     if (r.name === 'leaderboard') {
-      document.title = 'Leaderboard — Badminton OpenSkill Ratings';
+      document.title = 'Leaderboard — ShuttleSkill';
     } else if (r.name === 'player') {
-      document.title = 'Player Profile — Badminton OpenSkill Ratings';
+      document.title = 'Player Profile — ShuttleSkill';
     } else if (r.name === 'predict') {
-      document.title = 'Head-to-Head & Matchup Predictor — Badminton OpenSkill Ratings';
+      document.title = 'Head-to-Head & Matchup Predictor — ShuttleSkill';
     } else if (r.name === 'about') {
-      document.title = 'Methodology & Status — Badminton OpenSkill Ratings';
+      document.title = 'Methodology & Status — ShuttleSkill';
     }
   });
 </script>
@@ -42,8 +42,8 @@
 <header class="topbar">
   <div class="container topbar-inner">
     <a href="/" class="brand" onclick={(e) => handleLinkClick(e, '/')}>
-      <span class="brand-mark" aria-hidden="true">OS</span>
-      <span>Badminton OpenSkill</span>
+      <span class="brand-mark" aria-hidden="true">SS</span>
+      <span>ShuttleSkill</span>
     </a>
 
     <nav class="nav" aria-label="Main navigation">
