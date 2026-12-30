@@ -18,10 +18,31 @@ export interface OpenSkillParams {
   provisional_min_matches: number;
 }
 
+export interface ModelValidationSummary {
+  dataset_snapshot: string;
+  heldout_window: string;
+  heldout_matches: number;
+  openskill_log_loss: number;
+  openskill_brier: number;
+  openskill_pick_accuracy: number;
+  openskill_ece: number;
+  stock_openskill_log_loss: number;
+  stock_openskill_ece: number;
+  elo_best_k: number;
+  elo_log_loss: number;
+  elo_pick_accuracy: number;
+  elo_ece: number;
+  pt15_2026_matches: number;
+  pt15_2026_pick_accuracy: number;
+  pt21_2026_matches: number;
+  pt21_2026_pick_accuracy: number;
+}
+
 export interface MetaResponse {
   app_version: string;
   git_sha: string;
   openskill: OpenSkillParams;
+  model_validation: ModelValidationSummary;
   facets: {
     clubs: string[];
     states: string[];
@@ -260,12 +281,36 @@ export interface CommonOpponent {
   b_matches: CommonOpponentMatch[];
 }
 
+export interface SetProbabilities {
+  a_2_0: number;
+  a_2_1: number;
+  b_2_1: number;
+  b_2_0: number;
+}
+
+export interface FormatScoreProjection {
+  target_points: number;
+  set_probs: SetProbabilities;
+  favorite_side: 'A' | 'B' | 'even';
+  expected_loser_pts: number;
+  loser_pts_p25: number;
+  loser_pts_p75: number;
+  sample_size: number;
+}
+
+export interface ExpectedScoreProjection {
+  has_provisional_player: boolean;
+  pt15: FormatScoreProjection;
+  pt21: FormatScoreProjection;
+}
+
 export interface PredictResponse {
   set: RatingSet;
   discipline: Discipline;
   team_a_win_prob: number;
   team_b_win_prob: number;
   draw_quality: number;
+  expected_score: ExpectedScoreProjection;
   team_a_players: PredictPlayerBreakdown[];
   team_b_players: PredictPlayerBreakdown[];
   rating_stakes: RatingStakes;

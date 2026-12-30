@@ -180,7 +180,7 @@
     <h1 class="page-title">OpenSkill Leaderboard</h1>
     <p class="page-subtitle">
       Cross-age, cross-gender skill ratings — <strong>higher is stronger</strong> (new players start
-      at 1500; typical range ~900–2850).
+      at 1500; typical range ~800–3200).
       <button
         type="button"
         class="guide-toggle"
@@ -255,7 +255,7 @@
         <div class="guide-heading">Rating (Conservative Score)</div>
         <p class="guide-text">
           New players start at <strong>1500</strong>. Across USAB juniors today, most players range
-          from <strong>~900 to ~2850</strong>.
+          from <strong>~800 to ~3200</strong>.
         </p>
       </div>
       <div>

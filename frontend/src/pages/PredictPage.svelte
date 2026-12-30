@@ -31,6 +31,7 @@
   const initQs = router.queryParams();
   let ratingSet = $state<RatingSet>(initQs.get('set') === 'usab' ? 'usab' : 'club');
   let discipline = $state<Discipline>(initQs.get('discipline') === 'doubles' ? 'doubles' : 'singles');
+  let scoreFormat = $state<'15' | '21'>(initQs.get('format') === '21' ? '21' : '15');
 
   let teamA = $state<(PlayerSearchItem | null)[]>([null, null]);
   let teamB = $state<(PlayerSearchItem | null)[]>([null, null]);
@@ -85,8 +86,8 @@
       const os = meta?.openskill;
       const defaultMu = os?.mu ?? 25;
       const defaultSig = os?.sigma ?? 25 / 3;
-      const intlMu = os?.international_mu ?? 32;
-      const intlSig = os?.international_sigma ?? 6;
+      const intlMu = os?.international_mu ?? 25;
+      const intlSig = os?.international_sigma ?? 25 / 3;
       const defaultOrd = (os?.ordinal_target ?? 1500) + (os?.ordinal_alpha ?? 20) * (defaultMu - (os?.ordinal_z ?? 3) * defaultSig);
       const intlOrd = (os?.ordinal_target ?? 1500) + (os?.ordinal_alpha ?? 20) * (intlMu - (os?.ordinal_z ?? 3) * intlSig);
       const item: PlayerSearchItem = {
@@ -126,6 +127,7 @@
     const nextDisc: Discipline = qs.get('discipline') === 'doubles' ? 'doubles' : 'singles';
     ratingSet = nextSet;
     discipline = nextDisc;
+    scoreFormat = qs.get('format') === '21' ? '21' : '15';
     const aInit = parseKeyList(qs.get('a'));
     const bInit = parseKeyList(qs.get('b'));
 
@@ -260,21 +262,28 @@
 
   let predictSeq = 0;
 
+  // Sync shareable URL query params (including ?format=21 only when non-default)
+  // without re-fetching /api/predict when switching scoring format client-side.
+  $effect(() => {
+    const aPicked = teamA.slice(0, slotCount).filter((p): p is PlayerSearchItem => p !== null);
+    const bPicked = teamB.slice(0, slotCount).filter((p): p is PlayerSearchItem => p !== null);
+    if (hydratedFromUrl) {
+      router.replaceQuery({
+        set: ratingSet !== 'club' ? ratingSet : null,
+        discipline: discipline !== 'singles' ? discipline : null,
+        format: scoreFormat === '21' ? '21' : null,
+        a: aPicked.length > 0 ? aPicked.map((p) => p.player_key).join(',') : null,
+        b: bPicked.length > 0 ? bPicked.map((p) => p.player_key).join(',') : null,
+      });
+    }
+  });
+
   $effect(() => {
     void reloadNonce;
     const aPicked = teamA.slice(0, slotCount).filter((p): p is PlayerSearchItem => p !== null);
     const bPicked = teamB.slice(0, slotCount).filter((p): p is PlayerSearchItem => p !== null);
     const aIds = aPicked.map((p) => p.player_id);
     const bIds = bPicked.map((p) => p.player_id);
-
-    if (hydratedFromUrl) {
-      router.replaceQuery({
-        set: ratingSet !== 'club' ? ratingSet : null,
-        discipline: discipline !== 'singles' ? discipline : null,
-        a: aPicked.length > 0 ? aPicked.map((p) => p.player_key).join(',') : null,
-        b: bPicked.length > 0 ? bPicked.map((p) => p.player_key).join(',') : null,
-      });
-    }
 
     if (aIds.length !== slotCount || bIds.length !== slotCount) {
       predictSeq += 1;
@@ -329,9 +338,29 @@
 
   function confidenceInfo(sigma: number, isProv: boolean): { label: string; cls: string } {
     if (isProv) return { label: 'Provisional', cls: 'conf-low' };
-    if (sigma <= 4.5) return { label: 'High', cls: 'conf-high' };
-    if (sigma <= 6.2) return { label: 'Medium', cls: 'conf-med' };
+    if (sigma <= 6.3) return { label: 'High', cls: 'conf-high' };
+    if (sigma <= 7.4) return { label: 'Medium', cls: 'conf-med' };
     return { label: 'Low', cls: 'conf-low' };
+  }
+
+  // Round four probabilities to 1 decimal percentage using largest-remainder so they sum to 100.0%.
+  function roundFourPcts(vals: [number, number, number, number]): [string, string, string, string] {
+    const scaled = vals.map((v) => Math.max(0, v) * 1000);
+    const floors = scaled.map((v) => Math.floor(v));
+    let rem = 1000 - floors.reduce((a, b) => a + b, 0);
+    const order = scaled
+      .map((v, i) => ({ i, frac: v - floors[i] }))
+      .sort((x, y) => y.frac - x.frac);
+    for (let k = 0; k < order.length && rem > 0; k++) {
+      floors[order[k].i] += 1;
+      rem -= 1;
+    }
+    return [
+      (floors[0] / 10).toFixed(1),
+      (floors[1] / 10).toFixed(1),
+      (floors[2] / 10).toFixed(1),
+      (floors[3] / 10).toFixed(1),
+    ];
   }
 
   function topPctText(rank: number | null, total: number): string | null {
@@ -382,6 +411,43 @@
         }
       : null
   );
+
+  let activeProjection = $derived.by(() => {
+    if (!prediction || !predSummary) return null;
+    const proj = scoreFormat === '21' ? prediction.expected_score.pt21 : prediction.expected_score.pt15;
+    const sp = proj.set_probs;
+    const [pctA20, pctA21, pctB21, pctB20] = roundFourPcts([
+      sp.a_2_0,
+      sp.a_2_1,
+      sp.b_2_1,
+      sp.b_2_0,
+    ]);
+    const target = proj.target_points;
+    const typLoser = Math.round(proj.expected_loser_pts);
+    const lowLoser = Math.round(proj.loser_pts_p25);
+    const highLoser = Math.round(proj.loser_pts_p75);
+    const favName =
+      proj.favorite_side === 'A'
+        ? predSummary.labelA
+        : proj.favorite_side === 'B'
+          ? predSummary.labelB
+          : null;
+    return {
+      proj,
+      hasProvisional: prediction.expected_score.has_provisional_player,
+      target,
+      typLoser,
+      lowLoser,
+      highLoser,
+      favName,
+      rows: [
+        { key: 'a20', label: '2–0', side: 'A', pct: pctA20, width: sp.a_2_0 * 100, cls: 'set-a-20' },
+        { key: 'a21', label: '2–1', side: 'A', pct: pctA21, width: sp.a_2_1 * 100, cls: 'set-a-21' },
+        { key: 'b21', label: '1–2', side: 'B', pct: pctB21, width: sp.b_2_1 * 100, cls: 'set-b-21' },
+        { key: 'b20', label: '0–2', side: 'B', pct: pctB20, width: sp.b_2_0 * 100, cls: 'set-b-20' },
+      ],
+    };
+  });
 
   let singlesContext = $derived.by(() => {
     if (!prediction || prediction.discipline !== 'singles') return null;
@@ -788,6 +854,98 @@
       <div class="prob-fill-b" style="width: {predSummary.pB.toFixed(2)}%"></div>
     </div>
 
+    <!-- Expected Match Projection (Best-of-3 Set Breakdown & Typical Game Score Band) -->
+    {#if activeProjection}
+      <div class="proj-box" aria-label="Expected Match Projection">
+        <div class="proj-header">
+          <div class="proj-title-row">
+            <strong>Expected Match Projection</strong>
+            <InfoTip
+              align="left"
+              label="About Expected Match Projection"
+              text="Calibrated from historical USAB Best-of-3 matches: 2–0 / 2–1 probabilities are mathematically locked to the headline win probability above, and typical game scores reflect the 25th–75th percentile (middle 50%) of historical games at this matchup strength."
+            />
+            {#if activeProjection.hasProvisional}
+              <span
+                class="badge badge-prov"
+                title="At least one selected player has fewer than {provMin} rated matches; expect wider score variance."
+              >
+                Provisional · wider uncertainty
+              </span>
+            {/if}
+          </div>
+
+          <div class="segmented segmented-sm" role="group" aria-label="Scoring format">
+            <button
+              type="button"
+              aria-pressed={scoreFormat === '15'}
+              class={{ active: scoreFormat === '15' }}
+              onclick={() => (scoreFormat = '15')}
+            >
+              15-pt
+            </button>
+            <button
+              type="button"
+              aria-pressed={scoreFormat === '21'}
+              class={{ active: scoreFormat === '21' }}
+              onclick={() => (scoreFormat = '21')}
+            >
+              21-pt
+            </button>
+          </div>
+        </div>
+
+        <div class="proj-grid">
+          <div class="proj-sets">
+            <div class="proj-subhead">Expected Set Breakdown (Best of 3)</div>
+            <div class="set-bars">
+              {#each activeProjection.rows as r (r.key)}
+                <div class="set-row">
+                  <span class="set-label mono {r.side === 'A' ? 'team-a-title' : 'team-b-title'}">
+                    {r.label}
+                  </span>
+                  <div class="set-track" aria-hidden="true">
+                    <div class="set-fill {r.cls}" style="width: {Math.max(1, r.width).toFixed(1)}%"></div>
+                  </div>
+                  <span class="set-pct mono">{r.pct}%</span>
+                </div>
+              {/each}
+            </div>
+          </div>
+
+          <div class="proj-score-panel">
+            <div class="proj-subhead">
+              Typical Game Score ({activeProjection.target}-pt)
+              <InfoTip
+                align="right"
+                label="About Typical Game Score Band"
+                text="Typical range is the calibrated interquartile range (25th–75th percentile, ~50% of historical games) for the predicted favorite's game score — or typical per-game margin in a 50/50 toss-up."
+              />
+            </div>
+            <div class="typical-score mono">
+              ~{activeProjection.target}–{activeProjection.typLoser}
+            </div>
+            <div class="typical-range mono">
+              Typical range: {activeProjection.target}–{activeProjection.lowLoser} to {activeProjection.target}–{activeProjection.highLoser}
+            </div>
+            <div class="typical-context">
+              {#if activeProjection.favName}
+                Projected typical game for
+                <strong class={activeProjection.proj.favorite_side === 'A' ? 'team-a-title' : 'team-b-title'}>
+                  {activeProjection.favName}
+                </strong>
+              {:else}
+                Even toss-up — typical winning game score
+              {/if}
+            </div>
+            <div class="typical-sample">
+              Calibrated on {activeProjection.proj.sample_size.toLocaleString()} {prediction.discipline} {activeProjection.target}-pt matches
+            </div>
+          </div>
+        </div>
+      </div>
+    {/if}
+
     <!-- Projected Rating Stakes -->
     <div class="stakes-bar">
       <div class="stakes-title">
@@ -895,7 +1053,7 @@
                 <InfoTip
                   align="center"
                   label="About Rating Confidence"
-                  text="Based on uncertainty (σ) and matches played — not skill level. High (σ ≤ 4.5), Medium (σ ≤ 6.2), Low (σ > 6.2), or Provisional (< {provMin} rated matches)."
+                  text="Based on uncertainty (σ) and matches played — not skill level. High (σ ≤ 6.3), Medium (σ ≤ 7.4), Low (σ > 7.4), or Provisional (< {provMin} rated matches)."
                 />
               </td>
               <td class="cmp-val cmp-b">
@@ -985,7 +1143,7 @@
             <InfoTip
               align="left"
               label="About Rating Confidence"
-              text="Confidence reflects rating uncertainty (σ) and matches played — not skill level. High (σ ≤ 4.5), Medium (σ ≤ 6.2), Low (σ > 6.2), or Provisional (< {provMin} rated matches)."
+              text="Confidence reflects rating uncertainty (σ) and matches played — not skill level. High (σ ≤ 6.3), Medium (σ ≤ 7.4), Low (σ > 7.4), or Provisional (< {provMin} rated matches)."
             />
           </h3>
           {#each doublesBreakdowns.teamA as { p, conf }}
@@ -1017,7 +1175,7 @@
             <InfoTip
               align="right"
               label="About Rating Confidence"
-              text="Confidence reflects rating uncertainty (σ) and matches played — not skill level. High (σ ≤ 4.5), Medium (σ ≤ 6.2), Low (σ > 6.2), or Provisional (< {provMin} rated matches)."
+              text="Confidence reflects rating uncertainty (σ) and matches played — not skill level. High (σ ≤ 6.3), Medium (σ ≤ 7.4), Low (σ > 7.4), or Provisional (< {provMin} rated matches)."
             />
           </h3>
           {#each doublesBreakdowns.teamB as { p, conf }}
@@ -1599,6 +1757,126 @@
   .prob-fill-b {
     background: linear-gradient(90deg, #2563eb, #1d4ed8);
     transition: width 0.25s ease;
+  }
+  .proj-box {
+    margin-top: 16px;
+    padding: 14px 16px;
+    background: #f8fafc;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+  }
+  .proj-header {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 10px;
+    margin-bottom: 12px;
+  }
+  .proj-title-row {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 6px;
+    font-size: 0.86rem;
+    color: var(--text);
+  }
+  .segmented-sm button {
+    padding: 4px 10px;
+    font-size: 0.78rem;
+  }
+  .proj-grid {
+    display: grid;
+    grid-template-columns: minmax(240px, 1.35fr) minmax(220px, 1fr);
+    gap: 16px;
+    align-items: center;
+  }
+  @media (max-width: 680px) {
+    .proj-grid {
+      grid-template-columns: 1fr;
+    }
+  }
+  .proj-subhead {
+    font-size: 0.75rem;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: var(--text-subtle);
+    margin-bottom: 8px;
+    display: flex;
+    align-items: center;
+  }
+  .set-bars {
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+  }
+  .set-row {
+    display: grid;
+    grid-template-columns: 36px 1fr 48px;
+    align-items: center;
+    gap: 10px;
+    font-size: 0.83rem;
+  }
+  .set-label {
+    font-weight: 700;
+  }
+  .set-track {
+    height: 11px;
+    border-radius: 999px;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    overflow: hidden;
+  }
+  .set-fill {
+    height: 100%;
+    border-radius: 999px;
+    transition: width 0.2s ease;
+  }
+  .set-a-20 {
+    background: #0f766e;
+  }
+  .set-a-21 {
+    background: #2dd4bf;
+  }
+  .set-b-21 {
+    background: #60a5fa;
+  }
+  .set-b-20 {
+    background: #1d4ed8;
+  }
+  .set-pct {
+    text-align: right;
+    font-weight: 600;
+    color: var(--text);
+  }
+  .proj-score-panel {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    padding: 12px 14px;
+  }
+  .typical-score {
+    font-size: 1.65rem;
+    font-weight: 800;
+    color: var(--text);
+    line-height: 1.15;
+  }
+  .typical-range {
+    font-size: 0.82rem;
+    font-weight: 600;
+    color: var(--accent);
+    margin-top: 3px;
+  }
+  .typical-context {
+    font-size: 0.8rem;
+    color: var(--text-muted);
+    margin-top: 6px;
+  }
+  .typical-sample {
+    font-size: 0.74rem;
+    color: var(--text-subtle);
+    margin-top: 4px;
   }
   .stakes-bar {
     margin-top: 16px;

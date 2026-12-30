@@ -5,7 +5,10 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use chrono::{DateTime, Datelike, NaiveDate, Utc};
 use domain::{Discipline, MatchSource, MatchStatus, OpenSkillConfig, RatingSet, WinnerSide};
-use ratings::{Rating, ordinal, predict_draw, predict_win, rate_plackett_luce};
+use ratings::{
+    ExpectedScoreProjection, ModelValidationSummary, PRODUCTION_MODEL_VALIDATION, Rating, ordinal,
+    predict_draw, predict_win, project_expected_scores, rate_plackett_luce,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::str::FromStr;
@@ -98,6 +101,7 @@ pub struct MetaResponse {
     pub app_version: String,
     pub git_sha: String,
     pub openskill: OpenSkillConfig,
+    pub model_validation: ModelValidationSummary,
     pub facets: MetaFacets,
     pub feathers_db_mtime: Option<String>,
     pub csv_bundle_hash: Option<String>,
@@ -115,6 +119,7 @@ pub async fn meta_handler(State(state): State<AppState>) -> Json<MetaResponse> {
         app_version: state.app_version.clone(),
         git_sha: state.git_sha.clone(),
         openskill: cache.openskill_config.clone(),
+        model_validation: PRODUCTION_MODEL_VALIDATION,
         facets: MetaFacets {
             clubs: cache.facet_clubs.clone(),
             states: cache.facet_states.clone(),
@@ -905,6 +910,7 @@ pub struct PredictResponse {
     pub team_a_win_prob: f64,
     pub team_b_win_prob: f64,
     pub draw_quality: f64,
+    pub expected_score: ExpectedScoreProjection,
     pub team_a_players: Vec<PredictPlayerBreakdown>,
     pub team_b_players: Vec<PredictPlayerBreakdown>,
     pub rating_stakes: RatingStakesDto,
@@ -993,6 +999,11 @@ pub async fn predict_handler(
     let teams = [team_a_ratings, team_b_ratings];
     let probs = predict_win(&teams, cfg);
     let draw_quality = predict_draw(&teams, cfg);
+    let has_provisional_player = team_a_players
+        .iter()
+        .chain(team_b_players.iter())
+        .any(|p| p.is_provisional);
+    let expected_score = project_expected_scores(req.discipline, probs[0], has_provisional_player);
 
     // Simulated rating stakes: close win (1.0x) vs dominant win (21-10 equiv -> ~52.4% normalized margin)
     let dom_loser_score = 10.0 - 10.0 * (11.0 / 21.0);
@@ -1251,6 +1262,7 @@ pub async fn predict_handler(
         team_a_win_prob: probs[0],
         team_b_win_prob: probs[1],
         draw_quality,
+        expected_score,
         team_a_players,
         team_b_players,
         rating_stakes: RatingStakesDto {

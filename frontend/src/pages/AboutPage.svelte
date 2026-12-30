@@ -9,13 +9,14 @@
 
   let { meta, metaError = null, onRetryMeta }: Props = $props();
   let provMin = $derived(meta?.openskill.provisional_min_matches ?? 5);
+  let mv = $derived(meta?.model_validation ?? null);
 </script>
 
 <div class="page-header">
   <div>
     <h1 class="page-title">Methodology &amp; System Status</h1>
     <p class="page-subtitle">
-      A plain-English guide to reading ratings, followed by the OpenSkill v5.2.0 math and live sync status.
+      A plain-English guide to reading ratings, empirical validation results, OpenSkill v5.2.0 math, and live sync status.
     </p>
   </div>
 </div>
@@ -34,10 +35,10 @@
     <div>
       <h3 class="qg-title">2. What the numbers mean</h3>
       <p>
-        Every new domestic player starts at <strong>1500</strong>. Across USAB juniors today, most
-        rated players fall between <strong>~900 and ~2850</strong>, with top national contenders
-        above <strong>2600</strong>. On player profiles, check <code>Rank #X / Total</code> to see
-        exact ladder standing at a glance.
+        Every new player starts at <strong>1500</strong>. Across USAB juniors today, most rated
+        players fall between <strong>~800 and ~3200</strong>, with top national contenders above
+        <strong>2800</strong>. On player profiles, check <code>Rank #X / Total</code> to see exact
+        ladder standing at a glance.
       </p>
     </div>
     <div>
@@ -54,11 +55,72 @@
       <p>
         All ages and genders share one Singles ladder and one Doubles ladder so players who play up
         an age group are rated fairly. Beating a higher-rated opponent or winning decisively (e.g.,
-        21–7) earns more points than an expected close win, while walkovers do not change ratings.
+        21–7 or 15–5) earns more points than an expected close win, while walkovers do not change
+        ratings.
       </p>
     </div>
   </div>
 </div>
+
+{#if mv}
+  <div class="card" style="margin-bottom: 18px;">
+    <div class="val-head">
+      <div>
+        <h2 class="sec-h" style="margin-bottom: 4px;">Model Validation &amp; Accuracy</h2>
+        <p class="val-sub">
+          Strict zero-leakage chronological walk-forward study on {mv.dataset_snapshot}.
+          Held-out test window: <span class="mono">{mv.heldout_window}</span>.
+        </p>
+      </div>
+      <span class="badge badge-val">Held-Out Test · n = {mv.heldout_matches.toLocaleString()}</span>
+    </div>
+
+    <div class="val-kpis">
+      <div class="val-kpi">
+        <div class="val-kpi-label">Pick Accuracy</div>
+        <div class="val-kpi-value mono">{(mv.openskill_pick_accuracy * 100).toFixed(2)}%</div>
+        <div class="val-kpi-cmp">
+          vs. {(mv.elo_pick_accuracy * 100).toFixed(2)}% Elo (K={mv.elo_best_k})
+        </div>
+      </div>
+
+      <div class="val-kpi">
+        <div class="val-kpi-label">Log-Loss (lower ↓)</div>
+        <div class="val-kpi-value mono">{mv.openskill_log_loss.toFixed(4)}</div>
+        <div class="val-kpi-cmp">
+          vs. {mv.stock_openskill_log_loss.toFixed(4)} stock · {mv.elo_log_loss.toFixed(4)} Elo
+        </div>
+      </div>
+
+      <div class="val-kpi">
+        <div class="val-kpi-label">Calibration Error (ECE ↓)</div>
+        <div class="val-kpi-value mono">{(mv.openskill_ece * 100).toFixed(2)}%</div>
+        <div class="val-kpi-cmp">
+          vs. {(mv.stock_openskill_ece * 100).toFixed(2)}% stock · {(mv.elo_ece * 100).toFixed(2)}% Elo
+        </div>
+      </div>
+
+      <div class="val-kpi">
+        <div class="val-kpi-label">2026 Format Generalization</div>
+        <div class="val-kpi-value mono">
+          {(mv.pt15_2026_pick_accuracy * 100).toFixed(1)}% / {(mv.pt21_2026_pick_accuracy * 100).toFixed(1)}%
+        </div>
+        <div class="val-kpi-cmp">
+          15-pt ({mv.pt15_2026_matches.toLocaleString()}) · 21-pt ({mv.pt21_2026_matches.toLocaleString()})
+        </div>
+      </div>
+    </div>
+
+    <p class="val-note">
+      <strong>Calibrated Set &amp; Score Projections on /predict:</strong> Best-of-3 straight-set
+      probabilities (<code>2–0</code> / <code>2–1</code> / <code>1–2</code> / <code>0–2</code>) are
+      fitted via signed-logit logistic regression separately for Singles/Doubles and 15-pt/21-pt
+      formats, guaranteeing exact coherence with the headline OpenSkill win probability. Typical
+      game score ranges show the calibrated 25th–75th percentile (IQR) loser points (~50% held-out
+      empirical coverage).
+    </p>
+  </div>
+{/if}
 
 <div class="grid-2" style="margin-bottom: 18px;">
   <div class="card">
@@ -69,20 +131,22 @@
       Plackett-Luce rating model (verified against
       <a href="https://github.com/philihp/openskill.js" target="_blank" rel="noopener noreferrer">openskill.js ↗</a>).
       Every player is modeled by a Gaussian skill estimate <strong>μ</strong> (mean skill) and
-      <strong>σ</strong> (uncertainty). New domestic players begin at
+      <strong>σ</strong> (uncertainty). New players begin at
       <code>μ = {meta?.openskill.mu ?? 25.0}</code>,
-      <code>σ = {(meta?.openskill.sigma ?? 8.333).toFixed(3)}</code>.
+      <code>σ = {(meta?.openskill.sigma ?? 25 / 3).toFixed(3)}</code>.
     </p>
     <p>
-      Before each rated match, small dynamics noise
-      <code>τ = {(meta?.openskill.tau ?? 0.0833).toFixed(4)}</code> is added to σ so ratings stay
-      responsive over time, and <code>limitSigma = {String(meta?.openskill.limit_sigma ?? true)}</code>
+      Hyperparameters are empirically tuned for USAB junior badminton: match spread
+      <code>β = {(meta?.openskill.beta ?? 9.0).toFixed(2)}</code> calibrates win probabilities for
+      score-margin dispersion, pre-match dynamics
+      <code>τ = {(meta?.openskill.tau ?? 0.5).toFixed(2)}</code> keeps σ responsive as juniors
+      improve across seasons, and <code>limitSigma = {String(meta?.openskill.limit_sigma ?? true)}</code>
       ensures winning a match never lowers a player's leaderboard ordinal.
     </p>
     <p>
       <strong>Display Ordinal:</strong>
-      <code>1500 + 20 × (μ − 3σ)</code>. A newcomer starts at <code>1500.0</code>, and an average
-      settled player sits near <code>2000</code>.
+      <code>1500 + 20 × (μ − 3σ)</code>. A newcomer starts at <code>1500.0</code>, with established
+      players typically spanning <code>~800–3200</code>.
     </p>
   </div>
 
@@ -95,9 +159,10 @@
         clamped to <code>[0, 1]</code> so a best-of-3 winner with fewer total points is never inverted.
       </li>
       <li>
-        <strong>Dominance Threshold:</strong> Close wins (≤ ~25% point margin, e.g., 21–16) apply a
-        standard <code>1.0×</code> update. Dominant wins beyond <code>margin = {meta?.openskill.margin ?? 2.5}</code>
-        amplify μ logarithmically while keeping σ unaffected.
+        <strong>Dominance Threshold:</strong> Close wins (≤ ~25% point margin, e.g., 21–16 or 15–12)
+        apply a standard <code>1.0×</code> update. Dominant wins beyond
+        <code>margin = {meta?.openskill.margin ?? 2.5}</code> amplify μ logarithmically while keeping
+        σ unaffected.
       </li>
       <li>
         <strong>Walkovers &amp; Nullified:</strong> Persisted with badges for full auditability and
@@ -107,10 +172,11 @@
         <strong>Retirements:</strong> Rated as pure Win/Loss without margin amplification.
       </li>
       <li>
-        <strong>International / PanAm Prior:</strong> Non-USAB international opponents start at
-        <code>μ = {meta?.openskill.international_mu ?? 32.0}</code>,
-        <code>σ = {meta?.openskill.international_sigma ?? 6.0}</code> so USAB juniors receive fair
-        rating credit against international rosters.
+        <strong>International / PanAm Opponents:</strong> Non-USAB opponents initialize at the
+        empirically validated prior
+        <code>μ = {meta?.openskill.international_mu ?? 25.0}</code>,
+        <code>σ = {(meta?.openskill.international_sigma ?? 25 / 3).toFixed(3)}</code> and update
+        across all PanAm appearances.
       </li>
     </ul>
   </div>
@@ -196,6 +262,65 @@
     margin: 0 0 5px;
     font-size: 0.92rem;
     color: var(--text);
+  }
+  .val-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: flex-start;
+    gap: 12px;
+    flex-wrap: wrap;
+    margin-bottom: 14px;
+  }
+  .val-sub {
+    margin: 0;
+    font-size: 0.85rem;
+    color: var(--text-subtle);
+  }
+  .badge-val {
+    background: var(--accent-soft);
+    color: var(--accent-soft-text);
+    padding: 4px 10px;
+    font-size: 0.74rem;
+  }
+  .val-kpis {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+    gap: 12px;
+    margin-bottom: 14px;
+  }
+  .val-kpi {
+    background: #f8fafc;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    padding: 12px 14px;
+  }
+  .val-kpi-label {
+    font-size: 0.74rem;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: var(--text-subtle);
+    margin-bottom: 4px;
+  }
+  .val-kpi-value {
+    font-size: 1.35rem;
+    font-weight: 800;
+    color: var(--accent);
+    line-height: 1.2;
+  }
+  .val-kpi-cmp {
+    font-size: 0.78rem;
+    color: var(--text-subtle);
+    margin-top: 4px;
+  }
+  .val-note {
+    margin: 0;
+    font-size: 0.86rem;
+    color: var(--text-muted);
+    background: #f8fafc;
+    border-left: 3px solid var(--accent);
+    padding: 10px 12px;
+    border-radius: 0 var(--radius-sm) var(--radius-sm) 0;
   }
   p {
     margin: 0 0 10px;

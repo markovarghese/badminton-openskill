@@ -194,6 +194,26 @@ async fn serves_all_read_only_api_endpoints_from_in_memory_cache() {
     let (st, meta) = get_json(&app, "/api/meta").await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(meta["openskill"]["limit_sigma"], true);
+    assert_eq!(meta["openskill"]["beta"], 9.0);
+    assert_eq!(meta["openskill"]["tau"], 0.5);
+    assert!(
+        meta["model_validation"]["heldout_matches"]
+            .as_u64()
+            .unwrap()
+            > 20_000
+    );
+    assert!(
+        meta["model_validation"]["openskill_log_loss"]
+            .as_f64()
+            .unwrap()
+            < 0.47
+    );
+    assert!(
+        meta["model_validation"]["openskill_log_loss"]
+            .as_f64()
+            .unwrap()
+            < meta["model_validation"]["elo_log_loss"].as_f64().unwrap()
+    );
 
     // 3. /api/rankings with international filter
     let (st, r_all) = get_json(&app, "/api/rankings?set=usab&discipline=singles").await;
@@ -272,6 +292,25 @@ async fn serves_all_read_only_api_endpoints_from_in_memory_cache() {
     let p_b = pred["team_b_win_prob"].as_f64().unwrap();
     assert!((p_a + p_b - 1.0).abs() < 1e-9);
     assert!(pred["draw_quality"].as_f64().unwrap() > 0.0);
+
+    // Calibrated expected_score payload (both 15-pt and 21-pt)
+    assert_eq!(pred["expected_score"]["has_provisional_player"], true);
+    for (fmt_key, target_pts) in [("pt15", 15u64), ("pt21", 21u64)] {
+        let proj = &pred["expected_score"][fmt_key];
+        assert_eq!(proj["target_points"].as_u64().unwrap(), target_pts);
+        let a20 = proj["set_probs"]["a_2_0"].as_f64().unwrap();
+        let a21 = proj["set_probs"]["a_2_1"].as_f64().unwrap();
+        let b21 = proj["set_probs"]["b_2_1"].as_f64().unwrap();
+        let b20 = proj["set_probs"]["b_2_0"].as_f64().unwrap();
+        assert!((a20 + a21 - p_a).abs() < 1e-9);
+        assert!((b21 + b20 - p_b).abs() < 1e-9);
+        let p25 = proj["loser_pts_p25"].as_f64().unwrap();
+        let exp = proj["expected_loser_pts"].as_f64().unwrap();
+        let p75 = proj["loser_pts_p75"].as_f64().unwrap();
+        let l_max = (target_pts - 2) as f64;
+        assert!(p25 >= 0.0 && p25 <= exp && exp <= p75 && p75 <= l_max);
+        assert!(proj["sample_size"].as_u64().unwrap() > 1000);
+    }
 }
 
 #[tokio::test]
@@ -526,6 +565,12 @@ async fn predict_returns_h2h_common_opponents_stakes_and_history() {
     // Dual history series populated
     assert_eq!(pred["team_a_history"].as_array().unwrap().len(), 2);
     assert_eq!(pred["team_b_history"].as_array().unwrap().len(), 2);
+
+    // Singles calibrated expected_score coherence
+    let p_a = pred["team_a_win_prob"].as_f64().unwrap();
+    let sp15 = &pred["expected_score"]["pt15"]["set_probs"];
+    assert!((sp15["a_2_0"].as_f64().unwrap() + sp15["a_2_1"].as_f64().unwrap() - p_a).abs() < 1e-9);
+    assert_eq!(pred["expected_score"]["pt15"]["favorite_side"], "A");
 }
 
 #[tokio::test]

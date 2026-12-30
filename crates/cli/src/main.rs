@@ -3,7 +3,10 @@ use chrono::NaiveDate;
 use clap::{Parser, Subcommand};
 use db::{DbConfig, DbConn, load_replay_inputs, run_migrations};
 use domain::{OpenSkillConfig, RatingSet, load_and_validate_csv_dir};
-use ratings::{EvaluateOptions, EvaluationReport, evaluate_walk_forward};
+use ratings::{
+    CalibrationFitReport, EvaluateOptions, EvaluationReport, TuningSweepReport,
+    evaluate_walk_forward, fit_calibration_curves, run_tuning_sweep,
+};
 use server::{ServerConfig, run_server};
 use std::path::PathBuf;
 use std::str::FromStr;
@@ -93,6 +96,37 @@ enum Commands {
         /// Compare current settings side-by-side against pure W/L baseline
         #[arg(long)]
         compare_wl: bool,
+        /// Run the full Milestone 2 hyperparameter tuning sweep (val 2021-2024, test 2025-2026)
+        #[arg(long)]
+        sweep: bool,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Run the structured Milestone 2 hyperparameter tuning sweep (Elo + OpenSkill grid)
+    Tune {
+        #[arg(long, default_value = "usab")]
+        set: String,
+        #[arg(long, default_value_t = 5)]
+        warmup: i32,
+        #[arg(long, default_value = "2021-01-01")]
+        val_from: NaiveDate,
+        #[arg(long, default_value = "2024-12-31")]
+        val_to: NaiveDate,
+        #[arg(long, default_value = "2025-01-01")]
+        test_from: NaiveDate,
+        #[arg(long)]
+        test_to: Option<NaiveDate>,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Fit calibrated Best-of-3 set breakdown and game score-band curves via walk-forward pass
+    Calibrate {
+        #[arg(long, default_value = "usab")]
+        set: String,
+        #[arg(long, default_value_t = 5)]
+        warmup: i32,
         /// Output machine-readable JSON
         #[arg(long)]
         json: bool,
@@ -202,6 +236,7 @@ async fn main() -> Result<()> {
         }
         Commands::Recompute => {
             let db_cfg = DbConfig::from_env()?;
+            run_migrations(&db_cfg).await?;
             let mut conn = DbConn::connect(&db_cfg).await?;
             let stats = recompute_ratings_in_db(&mut conn, &OpenSkillConfig::default()).await?;
             println!(
@@ -212,6 +247,56 @@ async fn main() -> Result<()> {
                 stats.ratings_count,
                 stats.history_count
             );
+        }
+        Commands::Tune {
+            set,
+            warmup,
+            val_from,
+            val_to,
+            test_from,
+            test_to,
+            json,
+        } => {
+            let rating_set = RatingSet::from_str(&set).map_err(|e| anyhow!(e))?;
+            let db_cfg = DbConfig::from_env()?;
+            let mut conn = DbConn::connect(&db_cfg).await?;
+            let inputs = load_replay_inputs(&mut conn).await?;
+            let report = run_tuning_sweep(
+                &inputs.players,
+                &inputs.matches,
+                &inputs.overrides,
+                rating_set,
+                warmup,
+                val_from,
+                val_to,
+                test_from,
+                test_to,
+            );
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                print_tuning_report(&report);
+            }
+        }
+        Commands::Calibrate { set, warmup, json } => {
+            let rating_set = RatingSet::from_str(&set).map_err(|e| anyhow!(e))?;
+            let db_cfg = DbConfig::from_env()?;
+            let mut conn = DbConn::connect(&db_cfg).await?;
+            let inputs = load_replay_inputs(&mut conn).await?;
+            let cfg = OpenSkillConfig::default();
+            let report = fit_calibration_curves(
+                &inputs.players,
+                &inputs.matches,
+                &inputs.overrides,
+                &cfg,
+                rating_set,
+                warmup,
+            );
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                print_calibration_report(&report);
+            }
         }
         Commands::Evaluate {
             set,
@@ -226,9 +311,35 @@ async fn main() -> Result<()> {
             intl_mu,
             intl_sigma,
             compare_wl,
+            sweep,
             json,
         } => {
             let rating_set = RatingSet::from_str(&set).map_err(|e| anyhow!(e))?;
+            if sweep {
+                let val_from = NaiveDate::from_ymd_opt(2021, 1, 1).unwrap();
+                let val_to = NaiveDate::from_ymd_opt(2024, 12, 31).unwrap();
+                let test_from = NaiveDate::from_ymd_opt(2025, 1, 1).unwrap();
+                let db_cfg = DbConfig::from_env()?;
+                let mut conn = DbConn::connect(&db_cfg).await?;
+                let inputs = load_replay_inputs(&mut conn).await?;
+                let report = run_tuning_sweep(
+                    &inputs.players,
+                    &inputs.matches,
+                    &inputs.overrides,
+                    rating_set,
+                    warmup,
+                    val_from,
+                    val_to,
+                    test_from,
+                    eval_to,
+                );
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&report)?);
+                } else {
+                    print_tuning_report(&report);
+                }
+                return Ok(());
+            }
             let mut cfg = OpenSkillConfig::default();
             if no_margin {
                 cfg.margin = None;
@@ -341,6 +452,8 @@ fn print_eval_report(title: &str, r: &EvaluationReport) {
         ("Singles", &r.singles),
         ("Doubles", &r.doubles),
         ("International", &r.international),
+        ("2026 15-pt", &r.pt15_2026),
+        ("2026 21-pt", &r.pt21_2026),
     ] {
         println!(
             "{:<15} {:>8} {:>10.5} {:>10.5} {:>9.2}% {:>10.5}",
@@ -365,6 +478,189 @@ fn print_eval_report(title: &str, r: &EvaluationReport) {
             b.avg_predicted * 100.0,
             b.empirical_win_rate * 100.0,
             b.abs_error
+        );
+    }
+}
+
+fn print_tuning_report(r: &TuningSweepReport) {
+    println!("=== Milestone 2 Parameter Tuning Sweep ===");
+    println!(
+        "Set: {} | Warmup: {} | Players: {} | Matches: {}",
+        r.rating_set, r.warmup_matches, r.total_players, r.total_matches
+    );
+    println!(
+        "Validation: {}..={} (n={}) | Held-Out Test: {}..{} (n={})",
+        r.val_from,
+        r.val_to,
+        r.stock_baseline.validation.overall.evaluated_matches,
+        r.test_from,
+        r.test_to
+            .map(|d| d.to_string())
+            .unwrap_or_else(|| "latest".to_string()),
+        r.stock_baseline.test.overall.evaluated_matches
+    );
+    println!("\n--- Baselines (Overall) ---");
+    println!(
+        "{:<42} {:>9} {:>9} {:>8} {:>9} | {:>9} {:>9} {:>8} {:>9}",
+        "Model",
+        "Val LL",
+        "Val Brier",
+        "Val Acc",
+        "Val ECE",
+        "Test LL",
+        "Test Brier",
+        "Test Acc",
+        "Test ECE"
+    );
+    for e in &r.elo_baselines {
+        println!(
+            "{:<42} {:>9.5} {:>9.5} {:>7.2}% {:>9.5} | {:>9.5} {:>9.5} {:>7.2}% {:>9.5}",
+            e.label,
+            e.validation.overall.log_loss,
+            e.validation.overall.brier_score,
+            e.validation.overall.pick_accuracy * 100.0,
+            e.validation.overall.ece,
+            e.test.overall.log_loss,
+            e.test.overall.brier_score,
+            e.test.overall.pick_accuracy * 100.0,
+            e.test.overall.ece,
+        );
+    }
+    for e in [&r.stock_baseline, &r.pure_wl_baseline] {
+        println!(
+            "{:<42} {:>9.5} {:>9.5} {:>7.2}% {:>9.5} | {:>9.5} {:>9.5} {:>7.2}% {:>9.5}",
+            e.label,
+            e.validation.overall.log_loss,
+            e.validation.overall.brier_score,
+            e.validation.overall.pick_accuracy * 100.0,
+            e.validation.overall.ece,
+            e.test.overall.log_loss,
+            e.test.overall.brier_score,
+            e.test.overall.pick_accuracy * 100.0,
+            e.test.overall.ece,
+        );
+    }
+
+    println!("\n--- Single-Axis Sweeps ---");
+    for e in &r.axis_sweeps {
+        println!(
+            "{:<42} {:>9.5} {:>9.5} {:>7.2}% {:>9.5} | {:>9.5} {:>9.5} {:>7.2}% {:>9.5}",
+            e.label,
+            e.validation.overall.log_loss,
+            e.validation.overall.brier_score,
+            e.validation.overall.pick_accuracy * 100.0,
+            e.validation.overall.ece,
+            e.test.overall.log_loss,
+            e.test.overall.brier_score,
+            e.test.overall.pick_accuracy * 100.0,
+            e.test.overall.ece,
+        );
+    }
+
+    println!("\n--- Top Joint Grid Candidates (sorted by Val LL) ---");
+    for e in r.joint_candidates.iter().take(12) {
+        println!(
+            "{:<42} {:>9.5} {:>9.5} {:>7.2}% {:>9.5} | {:>9.5} {:>9.5} {:>7.2}% {:>9.5}",
+            e.label,
+            e.validation.overall.log_loss,
+            e.validation.overall.brier_score,
+            e.validation.overall.pick_accuracy * 100.0,
+            e.validation.overall.ece,
+            e.test.overall.log_loss,
+            e.test.overall.brier_score,
+            e.test.overall.pick_accuracy * 100.0,
+            e.test.overall.ece,
+        );
+    }
+
+    if let Some(ref diag) = r.best_limit_sigma_false_diagnostic {
+        println!("\n--- Diagnostic: Best Candidate with limit_sigma=false ---");
+        println!(
+            "{:<42} {:>9.5} {:>9.5} {:>7.2}% {:>9.5} | {:>9.5} {:>9.5} {:>7.2}% {:>9.5}",
+            diag.label,
+            diag.validation.overall.log_loss,
+            diag.validation.overall.brier_score,
+            diag.validation.overall.pick_accuracy * 100.0,
+            diag.validation.overall.ece,
+            diag.test.overall.log_loss,
+            diag.test.overall.brier_score,
+            diag.test.overall.pick_accuracy * 100.0,
+            diag.test.overall.ece,
+        );
+    }
+
+    println!("\n=== Decision Rule (Section 9.1.2) ===");
+    println!("Adopt new config: {}", r.decision.adopt_new_config);
+    println!("Selected: {}", r.decision.selected_label);
+    println!("{}", r.decision.reason);
+}
+
+fn print_calibration_report(r: &CalibrationFitReport) {
+    println!("=== Milestone 2 Calibration Curve Fitting ===");
+    println!(
+        "Config: margin={:?} | beta={:.4} | tau={:.4} | limit_sigma={} | intl=({:.1}, {:.3}) | warmup={}",
+        r.config.margin,
+        r.config.beta,
+        r.config.tau,
+        r.config.limit_sigma,
+        r.config.international_mu,
+        r.config.international_sigma,
+        r.warmup_matches
+    );
+    println!("\n--- Chronological Held-Out Validation Metrics ---");
+    println!(
+        "{:<14} {:>7} {:>7} {:>9} {:>9} {:>9} {:>9} {:>9} {:>8} {:>9} {:>9}",
+        "Curve",
+        "Train",
+        "Test",
+        "4C-LL",
+        "4C-Brier",
+        "Pred2-0",
+        "Emp2-0",
+        "Str-ECE",
+        "PtsMAE",
+        "IQR-Cont",
+        "IQR-Rnd"
+    );
+    for v in &r.validation {
+        let name = format!("{}_{}", v.discipline, v.format.as_str());
+        println!(
+            "{:<14} {:>7} {:>7} {:>9.5} {:>9.5} {:>8.2}% {:>8.2}% {:>9.5} {:>8.3} {:>8.2}% {:>8.2}%",
+            name,
+            v.train_matches,
+            v.test_matches,
+            v.set_4class_log_loss,
+            v.set_4class_brier,
+            v.predicted_straight_rate * 100.0,
+            v.empirical_straight_rate * 100.0,
+            v.straight_ece,
+            v.loser_pts_mae,
+            v.iqr_coverage_continuous * 100.0,
+            v.iqr_coverage_rounded * 100.0,
+        );
+    }
+
+    println!("\n--- Ready-to-Commit Rust Constants ---");
+    for c in &r.curves {
+        let const_name = match (c.discipline, c.format) {
+            (domain::Discipline::Singles, domain::ScoringFormat::Pt15) => "SINGLES_PT15_CURVE",
+            (domain::Discipline::Singles, domain::ScoringFormat::Pt21) => "SINGLES_PT21_CURVE",
+            (domain::Discipline::Doubles, domain::ScoringFormat::Pt15) => "DOUBLES_PT15_CURVE",
+            (domain::Discipline::Doubles, domain::ScoringFormat::Pt21) => "DOUBLES_PT21_CURVE",
+        };
+        println!(
+            "pub const {const_name}: CalibrationCurve = CalibrationCurve {{\n    discipline: Discipline::{:?},\n    format: ScoringFormat::{:?},\n    straight_a: {:.6},\n    straight_b: {:.6},\n    loser_p25: ScoreCurveParams {{ alpha: {:.6}, beta: {:.6} }},\n    loser_p50: ScoreCurveParams {{ alpha: {:.6}, beta: {:.6} }},\n    loser_p75: ScoreCurveParams {{ alpha: {:.6}, beta: {:.6} }},\n    sample_size: {},\n}};\n",
+            c.discipline,
+            c.format,
+            c.straight_a,
+            c.straight_b,
+            c.loser_p25.alpha,
+            c.loser_p25.beta,
+            c.loser_p50.alpha,
+            c.loser_p50.beta,
+            c.loser_p75.alpha,
+            c.loser_p75.beta,
+            c.sample_size,
         );
     }
 }
