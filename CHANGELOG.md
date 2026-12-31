@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.1.0](https://github.com/markovarghese/badminton-openskill/compare/v1.0.0...v1.1.0) (2026-12-31)
+
+
+### Features
+
+* **server:** add optional runtime Cloudflare Web Analytics beacon and CSP ([f4c003e](https://github.com/markovarghese/badminton-openskill/commit/f4c003e5512e01184e11906ddb6f438340eba899))
+
 ## [1.0.0](https://github.com/markovarghese/badminton-openskill/compare/v0.2.1...v1.0.0) (2026-12-30)
 
 
