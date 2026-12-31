@@ -29,6 +29,9 @@ param sqlAutoPauseDelayMinutes int = 60
 @description('Enable HTTP health probes on /api/health:8080 (set false only during initial placeholder bootstrap before the app image is pushed to GHCR)')
 param enableHealthProbes bool = true
 
+@description('Optional Cloudflare Web Analytics site token (enables cookieless beacon and CSP allowlist when set)')
+param cfWebAnalyticsToken string = ''
+
 var logAnalyticsName = 'law-${appName}'
 var containerEnvName = 'cae-${appName}'
 
@@ -186,6 +189,10 @@ resource containerApp 'Microsoft.App/containerApps@2026-07-01' = {
             {
               name: 'RUST_LOG'
               value: 'info,mssql_tds=warn'
+            }
+            {
+              name: 'CF_WEB_ANALYTICS_TOKEN'
+              value: cfWebAnalyticsToken
             }
           ]
           probes: enableHealthProbes ? [

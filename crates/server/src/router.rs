@@ -7,6 +7,7 @@ use crate::cache::RankingsCache;
 use anyhow::{Context, Result};
 use axum::extract::DefaultBodyLimit;
 use axum::http::{HeaderName, HeaderValue, Method, StatusCode, header};
+use axum::response::Html;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use db::{DbConfig, DbConn, load_snapshot, release_app_lock, run_migrations, try_acquire_app_lock};
@@ -42,6 +43,51 @@ const CSP_POLICY: &str = "default-src 'self'; \
     form-action 'self'; \
     frame-ancestors 'none'";
 
+const CSP_POLICY_WITH_CF_ANALYTICS: &str = "default-src 'self'; \
+    script-src 'self' https://static.cloudflareinsights.com; \
+    style-src 'self' 'unsafe-inline'; \
+    img-src 'self' data:; \
+    connect-src 'self' https://cloudflareinsights.com; \
+    font-src 'self'; \
+    object-src 'none'; \
+    base-uri 'self'; \
+    form-action 'self'; \
+    frame-ancestors 'none'";
+
+fn sanitize_cf_web_analytics_token(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let valid = (8..=128).contains(&trimmed.len())
+        && trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+    if valid {
+        Some(trimmed.to_string())
+    } else {
+        warn!(
+            "ignoring invalid CF_WEB_ANALYTICS_TOKEN (expected 8-128 ASCII alphanumeric/hyphen/underscore chars)"
+        );
+        None
+    }
+}
+
+fn inject_cf_web_analytics(html: &str, token: &str) -> String {
+    let snippet = format!(
+        "\n    <!-- Cloudflare Web Analytics -->\n    <script defer src=\"https://static.cloudflareinsights.com/beacon.min.js\" data-cf-beacon='{{\"token\": \"{token}\"}}'></script>\n  "
+    );
+    if let Some(idx) = html.to_ascii_lowercase().rfind("</body>") {
+        let mut out = String::with_capacity(html.len() + snippet.len());
+        out.push_str(&html[..idx]);
+        out.push_str(&snippet);
+        out.push_str(&html[idx..]);
+        out
+    } else {
+        format!("{html}{snippet}")
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ServerConfig {
     pub host: String,
@@ -53,6 +99,7 @@ pub struct ServerConfig {
     pub feathers_base_url: String,
     pub app_version: String,
     pub git_sha: String,
+    pub cf_web_analytics_token: Option<String>,
 }
 
 impl ServerConfig {
@@ -117,11 +164,23 @@ impl ServerConfig {
                 .filter(|v| !v.trim().is_empty())
                 .unwrap_or("dev")
                 .to_string(),
+            cf_web_analytics_token: sanitize_cf_web_analytics_token(
+                std::env::var("CF_WEB_ANALYTICS_TOKEN").ok().as_deref(),
+            ),
         }
     }
 }
 
 pub fn build_router(state: AppState, frontend_dist_dir: &Path) -> Router {
+    build_router_with_analytics(state, frontend_dist_dir, None)
+}
+
+pub fn build_router_with_analytics(
+    state: AppState,
+    frontend_dist_dir: &Path,
+    cf_web_analytics_token: Option<&str>,
+) -> Router {
+    let cf_token = sanitize_cf_web_analytics_token(cf_web_analytics_token);
     let cors = CorsLayer::new()
         .allow_origin(Any)
         .allow_methods([Method::GET, Method::POST, Method::OPTIONS])
@@ -164,6 +223,7 @@ pub fn build_router(state: AppState, frontend_dist_dir: &Path) -> Router {
     let mut router = Router::new().nest("/api", api).with_state(state);
 
     let index_html = frontend_dist_dir.join("index.html");
+    let mut analytics_active = false;
     if frontend_dist_dir.exists() && index_html.exists() {
         info!(dir = %frontend_dist_dir.display(), "serving SPA static assets");
 
@@ -180,15 +240,72 @@ pub fn build_router(state: AppState, frontend_dist_dir: &Path) -> Router {
             router = router.nest("/assets", assets_svc);
         }
 
-        // Serve remaining static files (favicon, robots.txt) and fall back to index.html with
-        // HTTP 200 OK (using `.fallback`, NOT `.not_found_service`) + `no-cache` so browsers
-        // always pick up new deploys immediately.
-        let spa_svc = Router::new()
-            .fallback_service(ServeDir::new(frontend_dist_dir).fallback(ServeFile::new(index_html)))
-            .layer(SetResponseHeaderLayer::if_not_present(
-                header::CACHE_CONTROL,
-                HeaderValue::from_static("no-cache"),
-            ));
+        // Serve remaining static files (favicon, robots.txt, og-card.png) and fall back to
+        // index.html with HTTP 200 OK + `no-cache` so browsers always pick up new deploys.
+        // When CF_WEB_ANALYTICS_TOKEN is configured, inject the cookieless beacon into index.html
+        // in memory so the published Docker image contains no hardcoded tracking tokens.
+        let spa_svc = if let Some(token) = cf_token.as_deref() {
+            match std::fs::read_to_string(&index_html) {
+                Ok(raw_html) => {
+                    analytics_active = true;
+                    info!("Cloudflare Web Analytics beacon enabled");
+                    let injected = Arc::new(inject_cf_web_analytics(&raw_html, token));
+                    let root_html = Arc::clone(&injected);
+                    let index_file_html = Arc::clone(&injected);
+                    let fallback_html = Arc::clone(&injected);
+                    let dir_svc = ServeDir::new(frontend_dist_dir)
+                        .append_index_html_on_directories(false)
+                        .fallback(get(move || {
+                            let html = Arc::clone(&fallback_html);
+                            async move { Html(html.as_ref().clone()) }
+                        }));
+                    Router::new()
+                        .route(
+                            "/",
+                            get(move || {
+                                let html = Arc::clone(&root_html);
+                                async move { Html(html.as_ref().clone()) }
+                            }),
+                        )
+                        .route(
+                            "/index.html",
+                            get(move || {
+                                let html = Arc::clone(&index_file_html);
+                                async move { Html(html.as_ref().clone()) }
+                            }),
+                        )
+                        .fallback_service(dir_svc)
+                        .layer(SetResponseHeaderLayer::if_not_present(
+                            header::CACHE_CONTROL,
+                            HeaderValue::from_static("no-cache"),
+                        ))
+                }
+                Err(err) => {
+                    warn!(
+                        error = %err,
+                        path = %index_html.display(),
+                        "failed to read index.html for Cloudflare Web Analytics injection; serving raw file"
+                    );
+                    Router::new()
+                        .fallback_service(
+                            ServeDir::new(frontend_dist_dir).fallback(ServeFile::new(index_html)),
+                        )
+                        .layer(SetResponseHeaderLayer::if_not_present(
+                            header::CACHE_CONTROL,
+                            HeaderValue::from_static("no-cache"),
+                        ))
+                }
+            }
+        } else {
+            Router::new()
+                .fallback_service(
+                    ServeDir::new(frontend_dist_dir).fallback(ServeFile::new(index_html)),
+                )
+                .layer(SetResponseHeaderLayer::if_not_present(
+                    header::CACHE_CONTROL,
+                    HeaderValue::from_static("no-cache"),
+                ))
+        };
         router = router.fallback_service(spa_svc);
     } else {
         warn!(
@@ -196,6 +313,12 @@ pub fn build_router(state: AppState, frontend_dist_dir: &Path) -> Router {
             "frontend dist directory not found; serving API-only mode"
         );
     }
+
+    let csp_policy = if analytics_active {
+        CSP_POLICY_WITH_CF_ANALYTICS
+    } else {
+        CSP_POLICY
+    };
 
     // Apply global security, compression, timeout, body-limit, and tracing layers AFTER
     // registering all routes & SPA fallbacks so HTML documents and static assets are covered too.
@@ -220,7 +343,7 @@ pub fn build_router(state: AppState, frontend_dist_dir: &Path) -> Router {
         ))
         .layer(SetResponseHeaderLayer::if_not_present(
             header::CONTENT_SECURITY_POLICY,
-            HeaderValue::from_static(CSP_POLICY),
+            HeaderValue::from_static(csp_policy),
         ))
         .layer(SetResponseHeaderLayer::if_not_present(
             header::STRICT_TRANSPORT_SECURITY,
@@ -325,7 +448,11 @@ pub async fn run_server(db_cfg: DbConfig, server_cfg: ServerConfig) -> Result<()
         None
     };
 
-    let app = build_router(state, &server_cfg.frontend_dist_dir);
+    let app = build_router_with_analytics(
+        state,
+        &server_cfg.frontend_dist_dir,
+        server_cfg.cf_web_analytics_token.as_deref(),
+    );
     info!(%addr, version = %server_cfg.app_version, "listening for HTTP traffic");
 
     let listener = tokio::net::TcpListener::bind(addr).await?;

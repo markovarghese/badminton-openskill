@@ -8,7 +8,7 @@ use domain::{
 };
 use ratings::replay_all;
 use serde_json::{Value, json};
-use server::{AppState, RankingsCache, build_router};
+use server::{AppState, RankingsCache, build_router, build_router_with_analytics};
 use std::path::Path;
 use std::sync::Arc;
 use tokio::sync::RwLock;
@@ -775,4 +775,106 @@ async fn spa_routes_return_200_with_security_headers_and_missing_assets_return_4
         health_resp.headers().get("cache-control").unwrap(),
         "no-store"
     );
+}
+
+#[tokio::test]
+async fn cloudflare_web_analytics_injects_beacon_and_updates_csp_only_when_valid_token_set() {
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::write(
+        tmp.path().join("index.html"),
+        "<!doctype html><html><head></head><body><div id=\"app\"></div></body></html>",
+    )
+    .unwrap();
+    std::fs::write(tmp.path().join("robots.txt"), "User-agent: *\nAllow: /\n").unwrap();
+    std::fs::create_dir_all(tmp.path().join("assets")).unwrap();
+    std::fs::write(tmp.path().join("assets").join("app.js"), "console.log(1);").unwrap();
+
+    // 1. Valid token enables beacon on /, /index.html, and deep SPA routes + relaxes CSP only for Cloudflare Insights
+    let token = "0123456789abcdef0123456789abcdef";
+    let app = build_router_with_analytics(sample_app_state(), tmp.path(), Some(token));
+
+    for route in ["/", "/index.html", "/predict", "/players/usab/100001"] {
+        let resp = app
+            .clone()
+            .oneshot(Request::builder().uri(route).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "route {route} should be 200");
+        assert_eq!(resp.headers().get("cache-control").unwrap(), "no-cache");
+        let csp = resp
+            .headers()
+            .get("content-security-policy")
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert!(csp.contains("script-src 'self' https://static.cloudflareinsights.com"));
+        assert!(csp.contains("connect-src 'self' https://cloudflareinsights.com"));
+
+        let body = to_bytes(resp.into_body(), 64 * 1024).await.unwrap();
+        let html = String::from_utf8(body.to_vec()).unwrap();
+        let expected_script = format!(
+            "src=\"https://static.cloudflareinsights.com/beacon.min.js\" data-cf-beacon='{{\"token\": \"{token}\"}}'"
+        );
+        assert!(
+            html.contains(&expected_script),
+            "route {route} missing CF beacon: {html}"
+        );
+        assert!(
+            html.find(&expected_script).unwrap() < html.rfind("</body>").unwrap(),
+            "CF beacon must be injected before </body>"
+        );
+    }
+
+    // Static files (robots.txt) must still serve untouched
+    let robots_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/robots.txt")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(robots_resp.status(), StatusCode::OK);
+    let robots_body = to_bytes(robots_resp.into_body(), 4096).await.unwrap();
+    assert_eq!(
+        String::from_utf8(robots_body.to_vec()).unwrap(),
+        "User-agent: *\nAllow: /\n"
+    );
+
+    // Missing hashed asset still returns 404
+    let missing = app
+        .oneshot(
+            Request::builder()
+                .uri("/assets/missing.js")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+
+    // 2. Malicious / malformed token is rejected: no script injected, strict CSP retained
+    let bad_app = build_router_with_analytics(
+        sample_app_state(),
+        tmp.path(),
+        Some("abc\"'><script>alert(1)</script>"),
+    );
+    let bad_resp = bad_app
+        .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(bad_resp.status(), StatusCode::OK);
+    let bad_csp = bad_resp
+        .headers()
+        .get("content-security-policy")
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert!(!bad_csp.contains("cloudflareinsights"));
+    let bad_body = to_bytes(bad_resp.into_body(), 64 * 1024).await.unwrap();
+    let bad_html = String::from_utf8(bad_body.to_vec()).unwrap();
+    assert!(!bad_html.contains("cloudflareinsights"));
+    assert!(!bad_html.contains("alert(1)"));
 }

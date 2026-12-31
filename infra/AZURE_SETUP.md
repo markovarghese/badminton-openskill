@@ -169,3 +169,21 @@ The production Container App is served at **`https://shuttleskill.org`** using C
      --validation-method HTTP
    ```
 3. **Deployment note**: Normal CI/CD releases (`deploy.yml` via `az containerapp update --image ...`) preserve the custom domain and certificate binding. If re-running `infra/main.bicep` directly, verify the custom domain binding remains attached afterward.
+
+---
+
+## 7. Cloudflare Web Analytics (Optional, Cookieless)
+
+Because `shuttleskill.org` uses **DNS only (Gray cloud)** for Azure Managed TLS renewal, Cloudflare's automatic edge proxy injection does not run. Instead, the server supports runtime injection of the official cookieless Cloudflare Web Analytics JS beacon via `CF_WEB_ANALYTICS_TOKEN` (no token is baked into the public Docker image, and CSP stays locked down to `'self'` whenever unset):
+
+1. In the **Cloudflare Dashboard**, open **Analytics & Logs → Web Analytics → Add a site**.
+2. Enter `shuttleskill.org` and choose the **JS Snippet** setup (since DNS is grey-clouded).
+3. Copy the 32-character `token` value from the generated `data-cf-beacon='{"token": "<TOKEN>"}'` snippet.
+4. Enable it on Azure Container Apps (no image rebuild required once deployed):
+   ```bash
+   az containerapp update \
+     --name badminton-openskill \
+     --resource-group rg-badminton-openskill \
+     --set-env-vars "CF_WEB_ANALYTICS_TOKEN=<YOUR_CF_TOKEN>"
+   ```
+   When set, the server automatically injects the `<script defer src="https://static.cloudflareinsights.com/beacon.min.js" ...>` tag into `index.html` at startup and extends the `Content-Security-Policy` header (`script-src` and `connect-src`) for Cloudflare Insights. To disable analytics, set `CF_WEB_ANALYTICS_TOKEN=""`.
