@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.2.1](https://github.com/markovarghese/badminton-openskill/compare/v1.2.0...v1.2.1) (2026-12-31)
+
+
+### Bug Fixes
+
+* **server:** compute age groups and facets dynamically from current UTC year ([521dc83](https://github.com/markovarghese/badminton-openskill/commit/521dc83d0619f38de1737f13277dd870edb23dbd))
+
 ## [1.2.0](https://github.com/markovarghese/badminton-openskill/compare/v1.1.0...v1.2.0) (2026-12-31)
 
 
