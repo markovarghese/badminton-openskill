@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.3.0](https://github.com/markovarghese/badminton-openskill/compare/v1.2.1...v1.3.0) (2026-12-31)
+
+
+### Features
+
+* **ui:** add ShuttleSkill logo, README banner, and Why ShuttleSkill page with comic ([be40238](https://github.com/markovarghese/badminton-openskill/commit/be402381d3e430bf276d4b2197564d49ce9b3b6a))
+
 ## [1.2.1](https://github.com/markovarghese/badminton-openskill/compare/v1.2.0...v1.2.1) (2026-12-31)
 
 
