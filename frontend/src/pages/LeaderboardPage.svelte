@@ -298,7 +298,7 @@
         <p class="guide-text">
           Fewer than {provMin} rated matches in this ladder. Ratings settle as more results are recorded.
           <a href="/about" onclick={(e) => handleLinkClick(e, '/about')}>
-            Full methodology →
+            Why ShuttleSkill &amp; methodology →
           </a>
         </p>
       </div>

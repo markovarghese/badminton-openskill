@@ -14,10 +14,52 @@
 
 <div class="page-header">
   <div>
-    <h1 class="page-title">Methodology &amp; System Status</h1>
+    <h1 class="page-title">Why ShuttleSkill &amp; Methodology</h1>
     <p class="page-subtitle">
-      A plain-English guide to reading ratings, empirical validation results, OpenSkill v5.2.0 math, and live sync status.
+      Why skill ratings complement traditional tournament rankings, how to read the numbers, empirical validation results, and live sync status.
     </p>
+  </div>
+</div>
+
+<div id="why" class="card why-card" style="margin-bottom: 18px;">
+  <div class="why-grid">
+    <div class="why-copy">
+      <h2 class="sec-h">Why ShuttleSkill?</h2>
+      <p>
+        Traditional tournament points rankings (like USAB and BWF) are designed to reward circuit
+        participation as much as match strength. <strong>ShuttleSkill</strong> complements those
+        rankings with a universal, match-based skill rating—similar in spirit to Chess Elo or
+        Tennis UTR/WTN:
+      </p>
+      <ul class="why-list">
+        <li>
+          <strong>Skill over travel volume:</strong> A strong player who competes mostly in local
+          events can sit far below a weaker player who travels to every national tournament.
+          ShuttleSkill rates players strictly by <em>who they beat and how decisively</em>.
+        </li>
+        <li>
+          <strong>One universal scale across age groups &amp; genders:</strong> Instead of splitting
+          players into separate U11, U13, U15, U17, and U19 buckets, everyone shares one Singles
+          ladder and one Doubles ladder—making it easy to track true progress as juniors play up.
+        </li>
+        <li>
+          <strong>Better doubles partner scouting &amp; club ladders:</strong> Compare potential
+          partners and matchups using ratings, calibrated 15-pt / 21-pt score projections, and
+          common opponents. An optional <em>Club Mode</em> also lets academies include local
+          tournaments or challenge games alongside USAB results to gauge new players objectively.
+        </li>
+      </ul>
+    </div>
+    <figure class="why-comic">
+      <a href="/why-shuttleskill-comic.jpg" target="_blank" rel="noopener noreferrer" title="Open full-size comic">
+        <img
+          src="/why-shuttleskill-comic.jpg"
+          alt="4-panel comic showing why USAB rankings can fool you when comparing a frequent traveler ranked #45 against a stronger local player ranked #180, and how ShuttleSkill measures true playing strength"
+          loading="lazy"
+        />
+      </a>
+      <figcaption>Tap or click the comic to view full size.</figcaption>
+    </figure>
   </div>
 </div>
 
@@ -252,6 +294,47 @@
   .sec-h {
     margin: 0 0 10px;
     font-size: 1.08rem;
+  }
+  .why-grid {
+    display: grid;
+    grid-template-columns: minmax(0, 1.15fr) minmax(260px, 420px);
+    gap: 20px 24px;
+    align-items: center;
+  }
+  .why-list {
+    margin: 8px 0 0;
+    padding-left: 18px;
+    color: var(--text-muted);
+    font-size: 0.92rem;
+    display: flex;
+    flex-direction: column;
+    gap: 9px;
+  }
+  .why-comic {
+    margin: 0;
+    text-align: center;
+  }
+  .why-comic img {
+    width: 100%;
+    height: auto;
+    display: block;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border);
+    box-shadow: var(--shadow-sm);
+  }
+  .why-comic figcaption {
+    margin-top: 6px;
+    font-size: 0.78rem;
+    color: var(--text-subtle);
+  }
+  @media (max-width: 820px) {
+    .why-grid {
+      grid-template-columns: 1fr;
+    }
+    .why-comic {
+      max-width: 480px;
+      margin: 0 auto;
+    }
   }
   .quick-guide {
     background: #f8fafc;

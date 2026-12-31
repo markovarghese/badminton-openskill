@@ -42,8 +42,8 @@
 <header class="topbar">
   <div class="container topbar-inner">
     <a href="/" class="brand" onclick={(e) => handleLinkClick(e, '/')}>
-      <span class="brand-mark" aria-hidden="true">SS</span>
-      <span>ShuttleSkill</span>
+      <img class="brand-logo" src="/logo.png" alt="" width="34" height="34" aria-hidden="true" />
+      <span class="brand-wordmark">Shuttle<span class="brand-skill">Skill</span></span>
     </a>
 
     <nav class="nav" aria-label="Main navigation">

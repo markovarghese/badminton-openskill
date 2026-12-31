@@ -1,6 +1,10 @@
-# badminton-openskill
+[![ShuttleSkill — Player Skill Rating System](frontend/public/banner.jpg)](https://shuttleskill.org)
 
-[OpenSkill v5.2.0](https://openskill.philihp.com) (Plackett-Luce, based on [philihp/openskill.js](https://github.com/philihp/openskill.js) and [Weng & Lin, JMLR 2011](https://jmlr.org/papers/v12/weng11a.html)) badminton rating system for USAB tournaments (politely synced from [16feathers.org](https://www.16feathers.org)) and repo-managed club play.
+[![CI](https://github.com/markovarghese/badminton-openskill/actions/workflows/ci.yml/badge.svg)](https://github.com/markovarghese/badminton-openskill/actions/workflows/ci.yml)
+[![Live App](https://img.shields.io/badge/live-shuttleskill.org-0f766e.svg)](https://shuttleskill.org)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+
+**ShuttleSkill** (`badminton-openskill`) is a universal, [OpenSkill v5.2.0](https://openskill.philihp.com) (Plackett-Luce, based on [philihp/openskill.js](https://github.com/philihp/openskill.js) and [Weng & Lin, JMLR 2011](https://jmlr.org/papers/v12/weng11a.html)) badminton rating system for USAB tournaments (politely synced from [16feathers.org](https://www.16feathers.org)) and repo-managed club play.
 
 - **Live App**: [https://shuttleskill.org](https://shuttleskill.org)
 - **Specification**: [docs/SPEC.md](docs/SPEC.md)
@@ -9,6 +13,23 @@
 - **Azure Deployment Guide**: [infra/AZURE_SETUP.md](infra/AZURE_SETUP.md)
 - **Security Policy**: [SECURITY.md](SECURITY.md)
 - **License**: [MIT](LICENSE)
+
+## Why ShuttleSkill?
+
+Traditional badminton ranking systems (USAB, BWF) accumulate points across tournaments, which rewards travel volume as much as on-court strength and silos players by age group and gender. ShuttleSkill complements those rankings with a universal, match-based skill rating (similar to Chess Elo or Tennis UTR/WTN):
+
+- **Skill over travel volume**: Players are rated by *who they beat and how decisively*, rather than how many out-of-state tournaments they can fly to.
+- **One cross-age, cross-gender scale**: All juniors and adults share one Singles ladder and one Doubles ladder, tracking true progression as players play up age groups.
+- **Smarter partner scouting & club ladders**: Built-in 1v1 and 2v2 Matchup Predictor (calibrated `15-pt` / `21-pt` score bands + common opponents) helps families scout evenly matched doubles partners, and optional Git-managed club play lets clubs rate local ladders or newcomers alongside USAB results.
+
+<details>
+<summary><strong>Comic: Why USAB Rankings Can Fool You (click to expand)</strong></summary>
+
+<p align="center">
+  <img src="frontend/public/why-shuttleskill-comic.jpg" alt="Why USAB Rankings Can Fool You — 4-panel ShuttleSkill comic" width="600" />
+</p>
+
+</details>
 
 ## Architecture Highlights
 
