@@ -1,4 +1,4 @@
-use chrono::{DateTime, Datelike, Utc};
+use chrono::{DateTime, Utc};
 use db::DatabaseSnapshot;
 use domain::{
     Discipline, MatchRecord, MatchSource, MatchStatus, OpenSkillConfig, Player, PlayerRating,
@@ -24,17 +24,14 @@ pub struct RankingsCache {
     pub player_history: HashMap<(i64, RatingSet, Discipline), Vec<RatingHistoryPoint>>,
     pub facet_clubs: Vec<String>,
     pub facet_states: Vec<String>,
-    pub facet_age_groups: Vec<String>,
     pub sync_state: SyncState,
     pub openskill_config: OpenSkillConfig,
     pub loaded_at: DateTime<Utc>,
-    pub reference_year: i32,
 }
 
 impl RankingsCache {
     pub fn from_snapshot(mut snap: DatabaseSnapshot, openskill_config: OpenSkillConfig) -> Self {
         let now = Utc::now();
-        let reference_year = now.year();
 
         // Apply overrides in place to avoid cloning ~77k MatchRecord structs during hydration
         if !snap.overrides.is_empty() {
@@ -46,7 +43,6 @@ impl RankingsCache {
         let mut key_to_player_id = HashMap::with_capacity(snap.players.len() * 2);
         let mut clubs_set = BTreeSet::new();
         let mut states_set = BTreeSet::new();
-        let mut age_groups_set = BTreeSet::new();
 
         for p in snap.players {
             for c in &p.clubs {
@@ -59,7 +55,6 @@ impl RankingsCache {
                     states_set.insert(s.trim().to_string());
                 }
             }
-            age_groups_set.insert(p.derived_age_group(reference_year).to_string());
 
             let register_key = |map: &mut HashMap<String, i64>, k: String, pid: i64| {
                 if let Some(prev) = map.insert(k.clone(), pid)
@@ -185,13 +180,6 @@ impl RankingsCache {
             list.shrink_to_fit();
         }
 
-        let canonical_ages = ["U11", "U13", "U15", "U17", "U19", "open"];
-        let facet_age_groups: Vec<String> = canonical_ages
-            .iter()
-            .filter(|ag| age_groups_set.contains(**ag))
-            .map(|s| s.to_string())
-            .collect();
-
         Self {
             players,
             player_names_lower,
@@ -205,12 +193,33 @@ impl RankingsCache {
             player_history,
             facet_clubs: clubs_set.into_iter().collect(),
             facet_states: states_set.into_iter().collect(),
-            facet_age_groups,
             sync_state: snap.sync_state,
             openskill_config,
             loaded_at: now,
-            reference_year,
         }
+    }
+
+    /// Compute canonical age-group facets present in the cache for `reference_year`,
+    /// evaluated dynamically so age-group brackets roll over automatically on Jan 1.
+    pub fn facet_age_groups(&self, reference_year: i32) -> Vec<String> {
+        let mut present = [false; 6];
+        for p in self.players.values() {
+            match p.derived_age_group(reference_year) {
+                "U11" => present[0] = true,
+                "U13" => present[1] = true,
+                "U15" => present[2] = true,
+                "U17" => present[3] = true,
+                "U19" => present[4] = true,
+                _ => present[5] = true,
+            }
+        }
+        const CANONICAL: [&str; 6] = ["U11", "U13", "U15", "U17", "U19", "open"];
+        CANONICAL
+            .iter()
+            .zip(present)
+            .filter(|&(_, ok)| ok)
+            .map(|(ag, _)| (*ag).to_string())
+            .collect()
     }
 
     /// Look up a single player's rating delta for a specific match directly from `player_history`
@@ -254,5 +263,60 @@ impl RankingsCache {
             return Some(num);
         }
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn facet_age_groups_updates_across_calendar_years_without_rehydrating() {
+        let snap = DatabaseSnapshot {
+            players: vec![
+                Player {
+                    player_id: 1,
+                    usab_id: Some("100001".into()),
+                    club_player_key: None,
+                    international_key: None,
+                    name: "Junior Player".into(),
+                    gender: Some("F".into()),
+                    clubs: vec![],
+                    states: vec![],
+                    est_birth_year: Some(2016),
+                    country: Some("USA".into()),
+                    is_international: false,
+                    is_inactive: false,
+                    is_alumni: false,
+                    last_synced_at: None,
+                },
+                Player {
+                    player_id: 2,
+                    usab_id: None,
+                    club_player_key: Some("adult".into()),
+                    international_key: None,
+                    name: "Adult Player".into(),
+                    gender: Some("M".into()),
+                    clubs: vec![],
+                    states: vec![],
+                    est_birth_year: None,
+                    country: Some("USA".into()),
+                    is_international: false,
+                    is_inactive: false,
+                    is_alumni: false,
+                    last_synced_at: None,
+                },
+            ],
+            tournaments: vec![],
+            matches: vec![],
+            overrides: vec![],
+            ratings: vec![],
+            history: vec![],
+            sync_state: SyncState::default(),
+        };
+
+        let cache = RankingsCache::from_snapshot(snap, OpenSkillConfig::default());
+        assert_eq!(cache.facet_age_groups(2026), vec!["U11", "open"]);
+        assert_eq!(cache.facet_age_groups(2027), vec!["U13", "open"]);
     }
 }

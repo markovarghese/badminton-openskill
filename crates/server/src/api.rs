@@ -4,7 +4,7 @@ use axum::extract::{FromRequest, FromRequestParts, Path, Query, Request, State};
 use axum::http::StatusCode;
 use axum::http::request::Parts;
 use axum::response::{IntoResponse, Response};
-use chrono::{DateTime, NaiveDate, Utc};
+use chrono::{DateTime, Datelike, NaiveDate, Utc};
 use domain::{Discipline, MatchSource, MatchStatus, OpenSkillConfig, RatingSet, WinnerSide};
 use ratings::{
     ExpectedScoreProjection, ModelValidationSummary, PRODUCTION_MODEL_VALIDATION, Rating, ordinal,
@@ -167,7 +167,7 @@ pub async fn meta_handler(State(state): State<AppState>) -> Json<MetaResponse> {
         facets: MetaFacets {
             clubs: cache.facet_clubs.clone(),
             states: cache.facet_states.clone(),
-            age_groups: cache.facet_age_groups.clone(),
+            age_groups: cache.facet_age_groups(Utc::now().year()),
         },
         feathers_db_mtime: cache.sync_state.feathers_db_mtime.clone(),
         csv_bundle_hash: cache.sync_state.csv_bundle_hash.clone(),
@@ -283,7 +283,7 @@ pub async fn rankings_handler(
     let offset = (page - 1).saturating_mul(page_size);
 
     let cache = state.snapshot().await;
-    let reference_year = cache.reference_year;
+    let reference_year = Utc::now().year();
     let empty_vec: Vec<i64> = Vec::new();
     let ladder = cache
         .ladders
@@ -611,7 +611,7 @@ async fn build_player_detail(
     key_or_id: &str,
 ) -> Result<Json<PlayerDetailResponse>, ApiError> {
     let cache = state.snapshot().await;
-    let reference_year = cache.reference_year;
+    let reference_year = Utc::now().year();
     let player_id = cache
         .resolve_player_id(key_or_id)
         .ok_or_else(|| ApiError::not_found(format!("player '{key_or_id}' not found")))?;
@@ -1032,7 +1032,7 @@ pub async fn predict_handler(
     }
 
     let cache = state.snapshot().await;
-    let reference_year = cache.reference_year;
+    let reference_year = Utc::now().year();
     let ladder_total = cache
         .ladders
         .get(&(req.set, req.discipline))
