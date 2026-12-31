@@ -11,39 +11,160 @@
     label: string;
   }
 
+  interface DailyPoint {
+    ms: number;
+    pt: HistoryPoint;
+    matchCount: number;
+    dayDelta: number;
+  }
+
+  interface ChartCoord {
+    x: number;
+    y: number;
+    ms: number;
+    day: DailyPoint;
+  }
+
   let { points, label }: Props = $props();
   const gradId = `areaGrad-${++chartSeq}`;
+
+  type Timeframe = 'all' | '2y' | '1y' | '6m';
+  let timeframe = $state<Timeframe>('all');
   let hoveredIdx = $state<number | null>(null);
 
   $effect(() => {
     void points;
+    void timeframe;
     hoveredIdx = null;
   });
 
   const width = 760;
-  const height = 250;
-  const pad = { top: 20, right: 24, bottom: 34, left: 56 };
+  const height = 260;
+  const pad = { top: 20, right: 24, bottom: 36, left: 56 };
   const innerW = width - pad.left - pad.right;
   const innerH = height - pad.top - pad.bottom;
 
-  let stats = $derived.by(() => {
-    if (points.length === 0) {
-      return { minY: 1400, maxY: 1600, coords: [] as { x: number; y: number; pt: HistoryPoint }[] };
-    }
-    const vals = points.map((p) => p.ordinal_after);
-    const minV = Math.min(...vals);
-    const maxV = Math.max(...vals);
-    const span = Math.max(maxV - minV, 40);
-    const minY = Math.floor((minV - span * 0.15) / 10) * 10;
-    const maxY = Math.ceil((maxV + span * 0.15) / 10) * 10;
-    const denomX = Math.max(points.length - 1, 1);
+  function parseDateMs(iso: string): number {
+    return Date.parse(`${iso}T00:00:00Z`);
+  }
 
-    const coords = points.map((pt, i) => {
-      const x = pad.left + (points.length === 1 ? innerW / 2 : (i / denomX) * innerW);
-      const y = pad.top + innerH - ((pt.ordinal_after - minY) / (maxY - minY)) * innerH;
-      return { x, y, pt };
+  function formatShortDate(ms: number, includeDay = false): string {
+    const d = new Date(ms);
+    const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+    if (includeDay) {
+      return `${months[d.getUTCMonth()]} ${d.getUTCDate()}`;
+    }
+    return `${months[d.getUTCMonth()]} '${String(d.getUTCFullYear()).slice(2)}`;
+  }
+
+  let latestDateMs = $derived.by(() => {
+    let maxMs = 0;
+    for (const p of points) maxMs = Math.max(maxMs, parseDateMs(p.played_date));
+    return maxMs || Date.now();
+  });
+
+  let cutoffMs = $derived.by(() => {
+    if (timeframe === 'all') return 0;
+    const d = new Date(latestDateMs);
+    if (timeframe === '2y') d.setUTCFullYear(d.getUTCFullYear() - 2);
+    else if (timeframe === '1y') d.setUTCFullYear(d.getUTCFullYear() - 1);
+    else if (timeframe === '6m') d.setUTCMonth(d.getUTCMonth() - 6);
+    return d.getTime();
+  });
+
+  let visiblePoints = $derived(points.filter((p) => parseDateMs(p.played_date) >= cutoffMs));
+
+  /** Collapse multiple matches played on the same date into end-of-day state + net day delta. */
+  let dailyPoints = $derived.by(() => {
+    const out: DailyPoint[] = [];
+    for (const pt of visiblePoints) {
+      const ms = parseDateMs(pt.played_date);
+      const prev = out.length > 0 ? out[out.length - 1] : null;
+      if (prev && prev.ms === ms) {
+        prev.pt = pt;
+        prev.matchCount += 1;
+        prev.dayDelta += pt.delta_ordinal;
+      } else {
+        out.push({ ms, pt, matchCount: 1, dayDelta: pt.delta_ordinal });
+      }
+    }
+    return out;
+  });
+
+  let stats = $derived.by(() => {
+    if (dailyPoints.length === 0) {
+      return {
+        minY: 1400,
+        maxY: 1600,
+        coords: [] as ChartCoord[],
+        xTicks: [] as { x: number; label: string; anchor: 'start' | 'middle' | 'end' }[],
+        yTicks: [] as { val: number; y: number }[],
+      };
+    }
+
+    let minMs = Infinity;
+    let maxMs = -Infinity;
+    let minV = Infinity;
+    let maxV = -Infinity;
+    for (const d of dailyPoints) {
+      minMs = Math.min(minMs, d.ms);
+      maxMs = Math.max(maxMs, d.ms);
+      minV = Math.min(minV, d.pt.ordinal_after);
+      maxV = Math.max(maxV, d.pt.ordinal_after);
+    }
+
+    const singleDate = minMs === maxMs;
+    const axisMinMs = singleDate ? minMs - 86400000 * 15 : minMs;
+    const axisMaxMs = singleDate ? maxMs + 86400000 * 15 : maxMs;
+
+    const spanV = Math.max(maxV - minV, 40);
+    const minY = Math.floor((minV - spanV * 0.15) / 10) * 10;
+    const maxY = Math.ceil((maxV + spanV * 0.15) / 10) * 10;
+
+    const toX = (ms: number) =>
+      singleDate
+        ? pad.left + innerW / 2
+        : pad.left + ((ms - axisMinMs) / (axisMaxMs - axisMinMs)) * innerW;
+    const toY = (val: number) => pad.top + innerH - ((val - minY) / (maxY - minY)) * innerH;
+
+    const coords: ChartCoord[] = dailyPoints.map((day) => ({
+      x: toX(day.ms),
+      y: toY(day.pt.ordinal_after),
+      ms: day.ms,
+      day,
+    }));
+
+    const spanMs = axisMaxMs - axisMinMs;
+    const includeDay = spanMs < 120 * 86400000;
+    let xTicks: { x: number; label: string; anchor: 'start' | 'middle' | 'end' }[];
+    if (singleDate) {
+      xTicks = [{ x: pad.left + innerW / 2, label: dailyPoints[0].pt.played_date, anchor: 'middle' }];
+    } else if (spanMs < 4 * 86400000) {
+      xTicks = [
+        { x: toX(axisMinMs), label: formatShortDate(axisMinMs, true), anchor: 'start' },
+        { x: toX(axisMaxMs), label: formatShortDate(axisMaxMs, true), anchor: 'end' },
+      ];
+    } else {
+      const xTickCount = 5;
+      const rawTicks = Array.from({ length: xTickCount }, (_, i) => {
+        const ms = axisMinMs + (spanMs * i) / (xTickCount - 1);
+        const anchor: 'start' | 'middle' | 'end' =
+          i === 0 ? 'start' : i === xTickCount - 1 ? 'end' : 'middle';
+        return { x: toX(ms), label: formatShortDate(ms, includeDay), anchor };
+      });
+      // Drop duplicate middle labels if very short multi-week range rounds two ticks to the same label
+      xTicks = rawTicks.filter(
+        (t, i, arr) => i === 0 || i === arr.length - 1 || t.label !== arr[i - 1].label
+      );
+    }
+
+    const yTickCount = 5;
+    const yTicks = Array.from({ length: yTickCount }, (_, i) => {
+      const val = minY + ((maxY - minY) * i) / (yTickCount - 1);
+      return { val, y: toY(val) };
     });
-    return { minY, maxY, coords };
+
+    return { minY, maxY, coords, xTicks, yTicks };
   });
 
   let polyline = $derived(stats.coords.map((c) => `${c.x.toFixed(1)},${c.y.toFixed(1)}`).join(' '));
@@ -57,17 +178,6 @@
     return `M ${first.x.toFixed(1)} ${base} ${segs} L ${last.x.toFixed(1)} ${base} Z`;
   });
 
-  let yTicks = $derived.by(() => {
-    const ticks: { val: number; y: number }[] = [];
-    const steps = 4;
-    for (let i = 0; i <= steps; i++) {
-      const val = stats.minY + ((stats.maxY - stats.minY) * i) / steps;
-      const y = pad.top + innerH - ((val - stats.minY) / (stats.maxY - stats.minY)) * innerH;
-      ticks.push({ val, y });
-    }
-    return ticks;
-  });
-
   let activeCoord = $derived(
     hoveredIdx !== null && hoveredIdx < stats.coords.length
       ? stats.coords[hoveredIdx]
@@ -77,17 +187,27 @@
   );
 
   function scrubPointer(e: PointerEvent) {
-    if (stats.coords.length === 0) return;
+    const coords = stats.coords;
+    if (coords.length === 0) return;
     const svg = e.currentTarget as SVGSVGElement;
     const rect = svg.getBoundingClientRect();
     if (rect.width <= 0) return;
     const svgX = ((e.clientX - rect.left) / rect.width) * width;
-    if (stats.coords.length === 1) {
+    if (coords.length === 1) {
       hoveredIdx = 0;
       return;
     }
-    const frac = Math.max(0, Math.min(1, (svgX - pad.left) / innerW));
-    hoveredIdx = Math.round(frac * (stats.coords.length - 1));
+    // Snap to the nearest plotted date on the time-scaled X axis
+    let bestIdx = 0;
+    let bestDist = Math.abs(coords[0].x - svgX);
+    for (let i = 1; i < coords.length; i++) {
+      const d = Math.abs(coords[i].x - svgX);
+      if (d < bestDist) {
+        bestDist = d;
+        bestIdx = i;
+      }
+    }
+    hoveredIdx = bestIdx;
   }
 
   function onKeyScrub(e: KeyboardEvent) {
@@ -106,26 +226,43 @@
 </script>
 
 <div class="chart-box">
-  <div class="chart-header">
+  <div class="chart-top">
     <div class="chart-title-wrap">
-      <strong>{label} Rating Progression</strong>
+      <strong>{label} Rating History</strong>
       <span class="chart-dir-cue">Higher = stronger ↑</span>
     </div>
-    {#if activeCoord}
-      <span class="chart-readout mono" aria-live="polite">
-        {activeCoord.pt.played_date} · Rating <strong>{fmtOrdinal(activeCoord.pt.ordinal_after)}</strong>
-        (μ {activeCoord.pt.mu_after.toFixed(2)} ± σ {activeCoord.pt.sigma_after.toFixed(2)},
-        <span class={deltaClass(activeCoord.pt.delta_ordinal)}>
-          {fmtDelta(activeCoord.pt.delta_ordinal)}
-        </span>)
-      </span>
+    {#if points.length > 0}
+      <div class="segmented" role="group" aria-label="Chart timeframe">
+        <button type="button" aria-pressed={timeframe === 'all'} class={{ active: timeframe === 'all' }} onclick={() => (timeframe = 'all')}>All time</button>
+        <button type="button" aria-pressed={timeframe === '2y'} class={{ active: timeframe === '2y' }} onclick={() => (timeframe = '2y')}>2 yrs</button>
+        <button type="button" aria-pressed={timeframe === '1y'} class={{ active: timeframe === '1y' }} onclick={() => (timeframe = '1y')}>1 yr</button>
+        <button type="button" aria-pressed={timeframe === '6m'} class={{ active: timeframe === '6m' }} onclick={() => (timeframe = '6m')}>6 mos</button>
+      </div>
     {/if}
   </div>
 
+  {#if activeCoord}
+    <div class="chart-readout mono" aria-live="polite">
+      <span>{activeCoord.day.pt.played_date}</span>
+      {#if activeCoord.day.matchCount > 1}
+        <span class="match-count">({activeCoord.day.matchCount} matches)</span>
+      {/if}
+      <span>· Rating <strong>{fmtOrdinal(activeCoord.day.pt.ordinal_after)}</strong></span>
+      <span class="readout-detail">
+        (μ {activeCoord.day.pt.mu_after.toFixed(2)} ± σ {activeCoord.day.pt.sigma_after.toFixed(2)},
+        <span class={deltaClass(activeCoord.day.dayDelta)}>
+          {fmtDelta(activeCoord.day.dayDelta)}
+        </span>)
+      </span>
+    </div>
+  {/if}
+
   {#if points.length === 0}
     <p class="empty-chart">No rated matches recorded for this ladder yet.</p>
+  {:else if stats.coords.length === 0}
+    <p class="empty-chart">No rated match history in this timeframe.</p>
   {:else}
-    <!-- Single focusable chart container (use Left/Right arrow keys or pointer/touch to inspect matches) -->
+    <!-- Single focusable chart container (use Left/Right arrow keys or pointer/touch to inspect dates) -->
     <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
     <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
     <svg
@@ -133,7 +270,7 @@
       class="chart-svg"
       role="img"
       tabindex="0"
-      aria-label="{label} rating history chart. Use left and right arrow keys to inspect individual matches."
+      aria-label="{label} rating history chart. Use left and right arrow keys to inspect dates."
       onpointermove={scrubPointer}
       onpointerdown={scrubPointer}
       onpointerleave={() => (hoveredIdx = null)}
@@ -147,7 +284,7 @@
         </linearGradient>
       </defs>
 
-      {#each yTicks as tick}
+      {#each stats.yTicks as tick}
         <line x1={pad.left} x2={width - pad.right} y1={tick.y} y2={tick.y} stroke="#e2e8f0" stroke-dasharray="3 3" />
         <text x={pad.left - 8} y={tick.y + 4} text-anchor="end" class="axis-label">{Math.round(tick.val)}</text>
       {/each}
@@ -176,22 +313,19 @@
         <circle
           cx={c.x}
           cy={c.y}
-          r={hoveredIdx === idx ? 5.5 : 3.2}
+          r={hoveredIdx === idx ? 5.5 : stats.coords.length > 40 ? 2.5 : 3.2}
           fill={hoveredIdx === idx ? '#0d5e58' : '#0f766e'}
           stroke="#ffffff"
-          stroke-width="1.4"
+          stroke-width="1.3"
           class="chart-dot"
         />
       {/each}
 
-      {#if stats.coords.length > 0}
-        <text x={pad.left} y={height - 8} class="axis-label">{stats.coords[0].pt.played_date}</text>
-        {#if stats.coords.length > 1}
-          <text x={width - pad.right} y={height - 8} text-anchor="end" class="axis-label">
-            {stats.coords[stats.coords.length - 1].pt.played_date}
-          </text>
-        {/if}
-      {/if}
+      {#each stats.xTicks as xt}
+        <text x={xt.x} y={height - 10} text-anchor={xt.anchor} class="axis-label">
+          {xt.label}
+        </text>
+      {/each}
     </svg>
   {/if}
 </div>
@@ -200,20 +334,20 @@
   .chart-box {
     width: 100%;
   }
-  .chart-header {
+  .chart-top {
     display: flex;
     justify-content: space-between;
     align-items: center;
     flex-wrap: wrap;
-    gap: 8px;
-    margin-bottom: 10px;
-    font-size: 0.9rem;
+    gap: 10px;
+    margin-bottom: 8px;
   }
   .chart-title-wrap {
     display: flex;
     align-items: center;
     gap: 8px;
     flex-wrap: wrap;
+    font-size: 0.98rem;
   }
   .chart-dir-cue {
     font-size: 0.74rem;
@@ -225,8 +359,20 @@
     padding: 1px 8px;
   }
   .chart-readout {
+    display: flex;
+    align-items: baseline;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin-bottom: 8px;
     font-size: 0.84rem;
     color: var(--text-muted);
+  }
+  .match-count {
+    color: var(--text-subtle);
+    font-size: 0.8rem;
+  }
+  .readout-detail {
+    color: var(--text-subtle);
   }
   .chart-svg {
     width: 100%;

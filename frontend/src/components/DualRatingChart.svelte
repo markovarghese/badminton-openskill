@@ -269,7 +269,7 @@
       class="chart-svg"
       role="img"
       tabindex="0"
-      aria-label="{nameA} vs {nameB} rating progression chart. Use left and right arrow keys to inspect dates."
+      aria-label="{nameA} vs {nameB} rating history comparison chart. Use left and right arrow keys to inspect dates."
       onpointermove={onSvgPointer}
       onpointerdown={onSvgPointer}
       onpointerleave={() => (hoverDateMs = null)}
