@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.2.0](https://github.com/markovarghese/badminton-openskill/compare/v1.1.0...v1.2.0) (2026-12-31)
+
+
+### Features
+
+* **ui:** switch player Rating History chart to time-scaled axis with timeframe filter ([3d7eb27](https://github.com/markovarghese/badminton-openskill/commit/3d7eb27d03d741fa2b0d593384a45cd0c5d8a014))
+
 ## [1.1.0](https://github.com/markovarghese/badminton-openskill/compare/v1.0.0...v1.1.0) (2026-12-31)
 
 
