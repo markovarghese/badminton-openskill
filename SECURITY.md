@@ -16,4 +16,5 @@ Please include:
 ## Scope Notes
 
 - The production web server is read-only and serves traffic exclusively from an in-memory snapshot; it has no user authentication or write endpoints.
+- The JSON API is rate limited per visitor (IPv4 address or IPv6 /64 block; see `docs/SPEC.md` section 6.1) and returns only derived age groups, never birth years or exact ages.
 - Reports affecting dependency security, HTTP/CSP/header hardening, SQL/TDS client handling, or GitHub Actions workflow security are very welcome.

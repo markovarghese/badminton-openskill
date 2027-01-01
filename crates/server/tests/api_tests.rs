@@ -8,7 +8,10 @@ use domain::{
 };
 use ratings::{Rating, ordinal, replay_all};
 use serde_json::{Value, json};
-use server::{AppState, DateClock, RankingsCache, build_router, build_router_with_analytics};
+use server::{
+    AppState, DateClock, RankingsCache, RateLimitConfig, build_router, build_router_with_analytics,
+    build_router_with_options,
+};
 use std::path::Path;
 use std::sync::Arc;
 use tower::ServiceExt;
@@ -1149,4 +1152,66 @@ fn as_of_date_is_capped_at_today_and_falls_back_to_today_without_ratings() {
     );
     assert_eq!(empty.as_of_date(RatingSet::Usab), today);
     assert_eq!(empty.as_of_date(RatingSet::Club), today);
+}
+
+async fn get_from(app: &axum::Router, uri: &str, forwarded_for: &str) -> axum::response::Response {
+    app.clone()
+        .oneshot(
+            Request::builder()
+                .uri(uri)
+                .header("x-forwarded-for", forwarded_for)
+                .header("origin", "https://example.com")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn api_rate_limit_is_per_visitor_and_spares_health_checks() {
+    let app = build_router_with_options(
+        sample_app_state(),
+        Path::new("./nonexistent-dist"),
+        None,
+        Some(RateLimitConfig {
+            per_second: 0.001,
+            burst: 3.0,
+        }),
+    );
+
+    // The visitor is the proxy-appended (rightmost) address, so a forged left entry doesn't help.
+    for i in 0..3 {
+        let forged = format!("10.9.9.{i}, 203.0.113.5");
+        let resp = get_from(&app, "/api/meta", &forged).await;
+        assert_eq!(resp.status(), StatusCode::OK, "request {i}");
+    }
+    let resp = get_from(&app, "/api/rankings", "10.9.9.9, 203.0.113.5").await;
+    assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert!(resp.headers().contains_key("retry-after"));
+    assert!(resp.headers().contains_key("access-control-allow-origin"));
+    let bytes = to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
+    let body: Value = serde_json::from_slice(&bytes).unwrap();
+    assert!(
+        body["error"]
+            .as_str()
+            .unwrap()
+            .contains("Too many requests")
+    );
+
+    // Health checks are never limited, and other visitors are unaffected.
+    let resp = get_from(&app, "/api/health", "203.0.113.5").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let resp = get_from(&app, "/api/meta", "198.51.100.20").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    // IPv6 visitors are counted per /64, so rotating the interface bits doesn't help.
+    for i in 1..=3 {
+        let resp = get_from(&app, "/api/meta", &format!("2001:db8:5:6::{i}")).await;
+        assert_eq!(resp.status(), StatusCode::OK, "ipv6 request {i}");
+    }
+    let resp = get_from(&app, "/api/meta", "2001:db8:5:6:abcd::9").await;
+    assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+    let resp = get_from(&app, "/api/meta", "2001:db8:5:7::1").await;
+    assert_eq!(resp.status(), StatusCode::OK);
 }

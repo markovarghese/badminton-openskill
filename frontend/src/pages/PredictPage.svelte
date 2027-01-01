@@ -8,6 +8,7 @@
     fmtOrdinal,
     getPlayerDetail,
     isAbortError,
+    isRateLimited,
     predictMatchup,
     searchPlayers,
     type CommonOpponent,
@@ -48,6 +49,10 @@
 
   let prediction = $state<PredictResponse | null>(null);
   let predictError = $state<string | null>(null);
+  // Shown in place of "No players found" when a search fails (e.g. rate limited).
+  let searchError = $state<string | null>(null);
+  // Shown when a shared matchup link couldn't load its players for a reason other than a bad key.
+  let hydrateError = $state<string | null>(null);
   let predicting = $state(false);
   let hydratedFromUrl = $state(false);
 
@@ -111,7 +116,10 @@
         matches_played: card?.matches_played ?? 0,
         is_provisional: card?.is_provisional ?? true,
       };
-    } catch {
+    } catch (e) {
+      // An unknown player key just leaves the slot empty; being rate limited is passed up so the
+      // caller can keep the shared link intact and offer Retry.
+      if (isRateLimited(e)) throw e;
       return null;
     }
   }
@@ -124,6 +132,7 @@
     const controller = new AbortController();
     hydrateAbort = controller;
     const mySeq = ++hydrateSeq;
+    hydrateError = null;
     const qs = router.queryParams();
     const nextSet: RatingSet =
       qs.get('set') === 'club' && (meta === null || hasClubData) ? 'club' : 'usab';
@@ -143,9 +152,15 @@
     openSlot = null;
     activeOptIdx = -1;
 
+    let limitedMsg: string | null = null;
+    const loadSlot = (k: string) =>
+      fetchSlotItem(k, nextSet, nextDisc, controller.signal).catch((e: unknown) => {
+        limitedMsg = e instanceof Error ? e.message : String(e);
+        return null;
+      });
     const [aItems, bItems] = await Promise.all([
-      Promise.all(aInit.map((k) => fetchSlotItem(k, nextSet, nextDisc, controller.signal))),
-      Promise.all(bInit.map((k) => fetchSlotItem(k, nextSet, nextDisc, controller.signal))),
+      Promise.all(aInit.map(loadSlot)),
+      Promise.all(bInit.map(loadSlot)),
     ]);
     if (mySeq !== hydrateSeq || controller.signal.aborted) return;
 
@@ -174,6 +189,16 @@
     teamB = nextB;
     queriesA = nextQA;
     queriesB = nextQB;
+    // If any player was rate limited, show the ones that loaded but leave `hydratedFromUrl` off
+    // so the URL keeps the full shared matchup for Retry or a reload.
+    hydrateError = limitedMsg;
+    hydratedFromUrl = limitedMsg === null;
+  }
+
+  /** The visitor changed the matchup themselves, so the old link's error no longer applies. */
+  function leaveLinkError() {
+    if (hydrateError === null) return;
+    hydrateError = null;
     hydratedFromUrl = true;
   }
 
@@ -245,7 +270,9 @@
             })
           : Promise.resolve()
       ),
-    ]);
+    ]).catch(() => {
+      // A rate-limited refresh keeps the slots as they are; the next change retries.
+    });
     return () => controller.abort();
   });
 
@@ -258,6 +285,7 @@
       resultsA[1] = [];
       resultsB[1] = [];
     }
+    leaveLinkError();
     discipline = next;
     openSlot = null;
     activeOptIdx = -1;
@@ -287,12 +315,14 @@
         if (mySeq !== searchSeq || openSlot !== slotId) return;
         if (side === 'A') resultsA[idx] = items;
         else resultsB[idx] = items;
+        searchError = null;
         activeOptIdx = -1;
       } catch (e) {
         if (isAbortError(e)) return;
         if (mySeq !== searchSeq) return;
         if (side === 'A') resultsA[idx] = [];
         else resultsB[idx] = [];
+        searchError = e instanceof Error ? e.message : String(e);
         activeOptIdx = -1;
       } finally {
         if (mySeq === searchSeq) searchingSlot = null;
@@ -358,6 +388,7 @@
 
   function pickPlayer(side: 'A' | 'B', idx: number, p: PlayerSearchItem) {
     if (isAlreadySelectedElsewhere(p.player_id, side, idx)) return;
+    leaveLinkError();
     if (side === 'A') {
       teamA[idx] = p;
       queriesA[idx] = p.name;
@@ -373,6 +404,7 @@
   }
 
   function clearSlot(side: 'A' | 'B', idx: number) {
+    leaveLinkError();
     if (side === 'A') {
       teamA[idx] = null;
       queriesA[idx] = '';
@@ -388,6 +420,7 @@
   }
 
   function swapSides() {
+    leaveLinkError();
     const prevA = [...teamA];
     const prevQA = [...queriesA];
     teamA = [...teamB];
@@ -789,8 +822,14 @@
     {#if hasClubData}
       <div class="toggle-with-tip">
         <div class="segmented" role="group" aria-label="Rating set">
-          <button type="button" aria-pressed={ratingSet === 'usab'} class={{ active: ratingSet === 'usab' }} onclick={() => (ratingSet = 'usab')}>USAB Only</button>
-          <button type="button" aria-pressed={ratingSet === 'club'} class={{ active: ratingSet === 'club' }} onclick={() => (ratingSet = 'club')}>
+          <button type="button" aria-pressed={ratingSet === 'usab'} class={{ active: ratingSet === 'usab' }} onclick={() => {
+              leaveLinkError();
+              ratingSet = 'usab';
+            }}>USAB Only</button>
+          <button type="button" aria-pressed={ratingSet === 'club'} class={{ active: ratingSet === 'club' }} onclick={() => {
+              leaveLinkError();
+              ratingSet = 'club';
+            }}>
             + Club Matches
           </button>
         </div>
@@ -880,6 +919,8 @@
               {/each}
             {:else if searchingSlot === `A${idx}`}
               <div class="drop-empty">Searching…</div>
+            {:else if searchError}
+              <div class="drop-empty drop-error" role="alert">{searchError}</div>
             {:else}
               <div class="drop-empty">No players found</div>
             {/if}
@@ -972,6 +1013,8 @@
               {/each}
             {:else if searchingSlot === `B${idx}`}
               <div class="drop-empty">Searching…</div>
+            {:else if searchError}
+              <div class="drop-empty drop-error" role="alert">{searchError}</div>
             {:else}
               <div class="drop-empty">No players found</div>
             {/if}
@@ -986,6 +1029,13 @@
     {/each}
   </div>
 </div>
+
+{#if hydrateError}
+  <div class="alert-error error-row" role="alert">
+    <span>Couldn't load the players in this matchup link. {hydrateError}</span>
+    <button type="button" class="btn" onclick={() => hydrateFromCurrentUrl()}>Retry</button>
+  </div>
+{/if}
 
 {#if predictError}
   <div class="alert-error error-row">
@@ -1801,6 +1851,10 @@
     align-items: center;
     gap: 4px;
   }
+  .drop-error {
+    color: var(--loss);
+  }
+
   .error-row {
     display: flex;
     align-items: center;

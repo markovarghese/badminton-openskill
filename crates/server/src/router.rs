@@ -4,6 +4,7 @@ use crate::api::{
     player_search_handler, predict_handler, rankings_handler,
 };
 use crate::cache::RankingsCache;
+use crate::rate_limit::{RateLimitConfig, RateLimiter, rate_limit_middleware};
 use anyhow::{Context, Result};
 use axum::extract::DefaultBodyLimit;
 use axum::http::{HeaderName, HeaderValue, Method, StatusCode, header};
@@ -180,6 +181,21 @@ pub fn build_router_with_analytics(
     frontend_dist_dir: &Path,
     cf_web_analytics_token: Option<&str>,
 ) -> Router {
+    build_router_with_options(
+        state,
+        frontend_dist_dir,
+        cf_web_analytics_token,
+        RateLimitConfig::from_env(),
+    )
+}
+
+/// Like [`build_router_with_analytics`] with an explicit API rate limit (`None` turns it off).
+pub fn build_router_with_options(
+    state: AppState,
+    frontend_dist_dir: &Path,
+    cf_web_analytics_token: Option<&str>,
+    rate_limit: Option<RateLimitConfig>,
+) -> Router {
     let cf_token = sanitize_cf_web_analytics_token(cf_web_analytics_token);
     let cors = CorsLayer::new()
         .allow_origin(Any)
@@ -217,8 +233,26 @@ pub fn build_router_with_analytics(
                 StatusCode::NOT_FOUND,
                 Json(serde_json::json!({ "error": "API endpoint not found" })),
             )
-        })
-        .layer(cors);
+        });
+    // Rate limit inside CORS so 429 responses still carry CORS headers and preflights skip it.
+    let api = match rate_limit {
+        Some(cfg) => {
+            info!(
+                per_second = cfg.per_second,
+                burst = cfg.burst,
+                "API rate limit enabled"
+            );
+            api.layer(axum::middleware::from_fn_with_state(
+                RateLimiter::new(cfg),
+                rate_limit_middleware,
+            ))
+        }
+        None => {
+            info!("API rate limit disabled");
+            api
+        }
+    }
+    .layer(cors);
 
     let mut router = Router::new().nest("/api", api).with_state(state);
 
@@ -457,12 +491,15 @@ pub async fn run_server(db_cfg: DbConfig, server_cfg: ServerConfig) -> Result<()
 
     let listener = tokio::net::TcpListener::bind(addr).await?;
     let shutdown_tx_clone = shutdown_tx.clone();
-    axum::serve(listener, app)
-        .with_graceful_shutdown(async move {
-            shutdown_signal().await;
-            let _ = shutdown_tx_clone.send(true);
-        })
-        .await?;
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(async move {
+        shutdown_signal().await;
+        let _ = shutdown_tx_clone.send(true);
+    })
+    .await?;
 
     let _ = shutdown_tx.send(true);
     if let Some(handle) = sync_handle {

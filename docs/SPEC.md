@@ -187,6 +187,10 @@ All non-`16feathers.org` data lives in `data/` in Git (see **[docs/CLUB_DATA.md]
 ### 6.1 Read-Only JSON API (Served 100% From `Arc<RankingsCache>`)
 Ratings, `σ` and ranks in every response are **live**: stored ratings projected to the latest rated match date in the rating set, capped at the current US Central date (which is also the fallback when a set has no ratings). They are computed once when the cache loads, so nobody drifts while no matches are played. `/api/rankings` and `/api/predict` return the requested set's date as `as_of_date`; `/api/meta` and `/api/players/...` return `as_of_date` (USAB) and `club_as_of_date`. Age groups use the current US Central date. Birth years from `16feathers.org` are the earliest that fit the age groups entered, so a player who would turn 11 this year stays in U11 unless they played an ORC or Junior Nationals (minimum age 9) too early to be a year younger, or have entered only older age groups this year (`may_still_be_u11`). Audit timestamps stay in UTC.
 
+Responses expose only the derived `age_group`, never `est_birth_year`, a birth date or an exact age; `crates/server/tests/api_tests.rs` checks every public endpoint for this.
+
+Every `/api/*` route except `/api/health` is rate limited per visitor with a token bucket (`crates/server/src/rate_limit.rs`): bursts of 60 requests, then 5 per second (`RATE_LIMIT_PER_SECOND`, `RATE_LIMIT_BURST`; `RATE_LIMIT_PER_SECOND=0` disables it). The sustained rate is sized to the heaviest call, a full player page (up to ~0.5 MB of JSON) on 0.25 vCPU; the burst covers one person opening a shared doubles matchup (~10 calls). Over-limit requests get `429 Too Many Requests` with `Retry-After` and a JSON `error`, which every SPA page shows, including the predictor's search box and shared-link loading. The visitor's address is the rightmost `X-Forwarded-For` entry, which Azure Container Apps ingress appends, falling back to the TCP peer; IPv4 addresses count individually and IPv6 addresses by `/64` block. Counts are kept in memory, which works because `maxReplicas = 1`.
+
 - `GET /api/health` — `{ status, app_version, git_sha, cache_loaded, players_count, matches_count, last_sync_at }` (`Cache-Control: no-store`)
 - `GET /api/meta` — OpenSkill parameters, `model_validation` summary metrics, available filter facets (clubs, states, age groups), `16feathers.org` `db_mtime`, CSV hash, SemVer version.
 - `GET /api/rankings` — Query params: `set` (`usab`|`club`), `discipline` (`singles`|`doubles`), `gender` (`all`|`M`|`F`), `age_group` (`all`|`U11`..`U19`|`open`), `club`, `state`, `include_provisional` (`bool`), `include_international` (`bool`), `q` (name or USAB ID search), `page`, `page_size`.
@@ -206,6 +210,7 @@ Ratings, `σ` and ranks in every response are **live**: stored ratings projected
 
 - **Azure Subscription**: Configured via GitHub repository variable `AZURE_SUBSCRIPTION_ID`.
 - **Hosting**: **Azure Container Apps** (Consumption plan, `minReplicas = 1`, `maxReplicas = 1`, `0.25 vCPU / 0.5 GiB`, HTTPS ingress on port `8080`, health probe `/api/health`) — live at `https://shuttleskill.org`.
+- **DNS**: Cloudflare DNS only (grey cloud, no proxy) so Azure's managed certificate can renew. If the Cloudflare proxy is ever turned on, the API rate limit must read the visitor from `CF-Connecting-IP` instead of `X-Forwarded-For`, or every visitor would share Cloudflare's address.
 - **Database**: **Azure SQL Database** (Free Serverless tier, GP_S_Gen5, auto-pause enabled).
 - **Container Registry**: **GHCR** (`ghcr.io/markovarghese/badminton-openskill`).
 - **SemVer & `release-please`**:
