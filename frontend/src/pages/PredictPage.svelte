@@ -117,8 +117,9 @@
         is_provisional: card?.is_provisional ?? true,
       };
     } catch (e) {
-      // An unknown player key just leaves the slot empty; being rate limited is worth saying.
-      if (isRateLimited(e)) hydrateError = e.message;
+      // An unknown player key just leaves the slot empty; being rate limited is passed up so the
+      // caller can keep the shared link intact and offer Retry.
+      if (isRateLimited(e)) throw e;
       return null;
     }
   }
@@ -151,9 +152,15 @@
     openSlot = null;
     activeOptIdx = -1;
 
+    let limitedMsg: string | null = null;
+    const loadSlot = (k: string) =>
+      fetchSlotItem(k, nextSet, nextDisc, controller.signal).catch((e: unknown) => {
+        limitedMsg = e instanceof Error ? e.message : String(e);
+        return null;
+      });
     const [aItems, bItems] = await Promise.all([
-      Promise.all(aInit.map((k) => fetchSlotItem(k, nextSet, nextDisc, controller.signal))),
-      Promise.all(bInit.map((k) => fetchSlotItem(k, nextSet, nextDisc, controller.signal))),
+      Promise.all(aInit.map(loadSlot)),
+      Promise.all(bInit.map(loadSlot)),
     ]);
     if (mySeq !== hydrateSeq || controller.signal.aborted) return;
 
@@ -182,6 +189,16 @@
     teamB = nextB;
     queriesA = nextQA;
     queriesB = nextQB;
+    // If any player was rate limited, show the ones that loaded but leave `hydratedFromUrl` off
+    // so the URL keeps the full shared matchup for Retry or a reload.
+    hydrateError = limitedMsg;
+    hydratedFromUrl = limitedMsg === null;
+  }
+
+  /** The visitor changed the matchup themselves, so the old link's error no longer applies. */
+  function leaveLinkError() {
+    if (hydrateError === null) return;
+    hydrateError = null;
     hydratedFromUrl = true;
   }
 
@@ -253,7 +270,9 @@
             })
           : Promise.resolve()
       ),
-    ]);
+    ]).catch(() => {
+      // A rate-limited refresh keeps the slots as they are; the next change retries.
+    });
     return () => controller.abort();
   });
 
@@ -266,6 +285,7 @@
       resultsA[1] = [];
       resultsB[1] = [];
     }
+    leaveLinkError();
     discipline = next;
     openSlot = null;
     activeOptIdx = -1;
@@ -368,6 +388,7 @@
 
   function pickPlayer(side: 'A' | 'B', idx: number, p: PlayerSearchItem) {
     if (isAlreadySelectedElsewhere(p.player_id, side, idx)) return;
+    leaveLinkError();
     if (side === 'A') {
       teamA[idx] = p;
       queriesA[idx] = p.name;
@@ -383,6 +404,7 @@
   }
 
   function clearSlot(side: 'A' | 'B', idx: number) {
+    leaveLinkError();
     if (side === 'A') {
       teamA[idx] = null;
       queriesA[idx] = '';
@@ -398,6 +420,7 @@
   }
 
   function swapSides() {
+    leaveLinkError();
     const prevA = [...teamA];
     const prevQA = [...queriesA];
     teamA = [...teamB];
@@ -799,8 +822,14 @@
     {#if hasClubData}
       <div class="toggle-with-tip">
         <div class="segmented" role="group" aria-label="Rating set">
-          <button type="button" aria-pressed={ratingSet === 'usab'} class={{ active: ratingSet === 'usab' }} onclick={() => (ratingSet = 'usab')}>USAB Only</button>
-          <button type="button" aria-pressed={ratingSet === 'club'} class={{ active: ratingSet === 'club' }} onclick={() => (ratingSet = 'club')}>
+          <button type="button" aria-pressed={ratingSet === 'usab'} class={{ active: ratingSet === 'usab' }} onclick={() => {
+              leaveLinkError();
+              ratingSet = 'usab';
+            }}>USAB Only</button>
+          <button type="button" aria-pressed={ratingSet === 'club'} class={{ active: ratingSet === 'club' }} onclick={() => {
+              leaveLinkError();
+              ratingSet = 'club';
+            }}>
             + Club Matches
           </button>
         </div>
