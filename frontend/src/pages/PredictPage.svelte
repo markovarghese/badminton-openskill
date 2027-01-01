@@ -8,6 +8,7 @@
     fmtOrdinal,
     getPlayerDetail,
     isAbortError,
+    isRateLimited,
     predictMatchup,
     searchPlayers,
     type CommonOpponent,
@@ -48,6 +49,10 @@
 
   let prediction = $state<PredictResponse | null>(null);
   let predictError = $state<string | null>(null);
+  // Shown in place of "No players found" when a search fails (e.g. rate limited).
+  let searchError = $state<string | null>(null);
+  // Shown when a shared matchup link couldn't load its players for a reason other than a bad key.
+  let hydrateError = $state<string | null>(null);
   let predicting = $state(false);
   let hydratedFromUrl = $state(false);
 
@@ -111,7 +116,9 @@
         matches_played: card?.matches_played ?? 0,
         is_provisional: card?.is_provisional ?? true,
       };
-    } catch {
+    } catch (e) {
+      // An unknown player key just leaves the slot empty; being rate limited is worth saying.
+      if (isRateLimited(e)) hydrateError = e.message;
       return null;
     }
   }
@@ -124,6 +131,7 @@
     const controller = new AbortController();
     hydrateAbort = controller;
     const mySeq = ++hydrateSeq;
+    hydrateError = null;
     const qs = router.queryParams();
     const nextSet: RatingSet =
       qs.get('set') === 'club' && (meta === null || hasClubData) ? 'club' : 'usab';
@@ -287,12 +295,14 @@
         if (mySeq !== searchSeq || openSlot !== slotId) return;
         if (side === 'A') resultsA[idx] = items;
         else resultsB[idx] = items;
+        searchError = null;
         activeOptIdx = -1;
       } catch (e) {
         if (isAbortError(e)) return;
         if (mySeq !== searchSeq) return;
         if (side === 'A') resultsA[idx] = [];
         else resultsB[idx] = [];
+        searchError = e instanceof Error ? e.message : String(e);
         activeOptIdx = -1;
       } finally {
         if (mySeq === searchSeq) searchingSlot = null;
@@ -880,6 +890,8 @@
               {/each}
             {:else if searchingSlot === `A${idx}`}
               <div class="drop-empty">Searching…</div>
+            {:else if searchError}
+              <div class="drop-empty drop-error" role="alert">{searchError}</div>
             {:else}
               <div class="drop-empty">No players found</div>
             {/if}
@@ -972,6 +984,8 @@
               {/each}
             {:else if searchingSlot === `B${idx}`}
               <div class="drop-empty">Searching…</div>
+            {:else if searchError}
+              <div class="drop-empty drop-error" role="alert">{searchError}</div>
             {:else}
               <div class="drop-empty">No players found</div>
             {/if}
@@ -986,6 +1000,13 @@
     {/each}
   </div>
 </div>
+
+{#if hydrateError}
+  <div class="alert-error error-row" role="alert">
+    <span>Couldn't load the players in this matchup link. {hydrateError}</span>
+    <button type="button" class="btn" onclick={() => hydrateFromCurrentUrl()}>Retry</button>
+  </div>
+{/if}
 
 {#if predictError}
   <div class="alert-error error-row">
@@ -1801,6 +1822,10 @@
     align-items: center;
     gap: 4px;
   }
+  .drop-error {
+    color: var(--loss);
+  }
+
   .error-row {
     display: flex;
     align-items: center;

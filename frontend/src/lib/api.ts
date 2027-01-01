@@ -343,6 +343,21 @@ export function isAbortError(err: unknown): boolean {
   return err instanceof DOMException && err.name === 'AbortError';
 }
 
+/** An API request that the server answered with an error status. */
+export class ApiError extends Error {
+  readonly status: number;
+  constructor(message: string, status: number) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+  }
+}
+
+/** True when the server turned a request away for being over the per-visitor rate limit. */
+export function isRateLimited(err: unknown): err is ApiError {
+  return err instanceof ApiError && err.status === 429;
+}
+
 async function fetchJson<T>(url: string, init?: RequestInit): Promise<T> {
   const resp = await fetch(url, init);
   if (!resp.ok) {
@@ -353,7 +368,7 @@ async function fetchJson<T>(url: string, init?: RequestInit): Promise<T> {
     } catch {
       // ignore json parse failure
     }
-    throw new Error(msg);
+    throw new ApiError(msg, resp.status);
   }
   return (await resp.json()) as T;
 }

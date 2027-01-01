@@ -1204,4 +1204,14 @@ async fn api_rate_limit_is_per_visitor_and_spares_health_checks() {
     assert_eq!(resp.status(), StatusCode::OK);
     let resp = get_from(&app, "/api/meta", "198.51.100.20").await;
     assert_eq!(resp.status(), StatusCode::OK);
+
+    // IPv6 visitors are counted per /64, so rotating the interface bits doesn't help.
+    for i in 1..=3 {
+        let resp = get_from(&app, "/api/meta", &format!("2001:db8:5:6::{i}")).await;
+        assert_eq!(resp.status(), StatusCode::OK, "ipv6 request {i}");
+    }
+    let resp = get_from(&app, "/api/meta", "2001:db8:5:6:abcd::9").await;
+    assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+    let resp = get_from(&app, "/api/meta", "2001:db8:5:7::1").await;
+    assert_eq!(resp.status(), StatusCode::OK);
 }

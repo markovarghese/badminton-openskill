@@ -1,6 +1,6 @@
 //! Per-visitor rate limiting for the JSON API.
 //!
-//! Each client IP gets a token bucket: it may send `burst` requests at once, then refills at
+//! Each visitor gets a token bucket: it may send `burst` requests at once, then refills at
 //! `per_second` requests per second. Requests over the limit get `429 Too Many Requests` with a
 //! `Retry-After` header. `/api/health` is never limited so Azure's health probes keep working.
 //!
@@ -10,6 +10,9 @@
 //! client (anything a client sends itself sits further left). If a second proxy such as
 //! Cloudflare's orange-cloud proxy is ever put in front, the rightmost entry becomes that proxy's
 //! address and this must be revisited.
+//!
+//! A visitor is one IPv4 address, or one IPv6 `/64` block: a single home or phone is usually given
+//! a whole `/64`, so counting full IPv6 addresses would hand one person billions of allowances.
 
 use axum::Json;
 use axum::extract::{ConnectInfo, Request, State};
@@ -17,7 +20,7 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use std::collections::HashMap;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -31,13 +34,20 @@ pub struct RateLimitConfig {
 }
 
 impl RateLimitConfig {
-    /// 20 requests/second sustained with bursts of 100 per visitor. A page view makes 2-4 API
-    /// calls and search boxes are debounced (200-250 ms), so one person never gets close; the
-    /// headroom is for many families sharing one address (club or venue Wi-Fi, mobile carrier
-    /// NAT). A single script is held to ~72,000 requests/hour instead of as many as it can send.
+    /// 5 requests/second sustained with bursts of 60 per visitor.
+    ///
+    /// The heaviest call is a full player page (up to ~0.5 MB of JSON to serialize and gzip), and
+    /// the container has only 0.25 vCPU, so the sustained rate is what bounds how much of the
+    /// server one address can take. At 20/s a script fetching large player pages could use over
+    /// half of it; 5/s cuts that to a quarter of the earlier figure. People are unaffected: a
+    /// page view makes 2-4 API calls, opening a shared doubles matchup makes about 10, and search
+    /// boxes wait 200-250 ms after typing, so the burst of 60 covers any one person. The sustained
+    /// 5/s (300/minute) is shared by everyone behind one address, which still covers a busy club
+    /// or venue Wi-Fi where each person loads a page every minute or so. Raise it with the
+    /// settings below if a crowded venue starts seeing the "too many requests" message.
     pub const DEFAULT: Self = Self {
-        per_second: 20.0,
-        burst: 100.0,
+        per_second: 5.0,
+        burst: 60.0,
     };
 
     /// Reads `RATE_LIMIT_PER_SECOND` and `RATE_LIMIT_BURST`, falling back to [`Self::DEFAULT`]
@@ -96,8 +106,10 @@ impl RateLimiter {
         }
     }
 
-    /// Takes one token for `ip`, or returns how long until one is available.
+    /// Takes one token for the visitor at `ip` (see [`visitor_key`]), or returns how long until
+    /// one is available.
     pub fn check(&self, ip: IpAddr, now: Instant) -> Result<(), Duration> {
+        let ip = visitor_key(ip);
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let refill_secs = self.cfg.burst / self.cfg.per_second;
 
@@ -129,6 +141,21 @@ impl RateLimiter {
     #[cfg(test)]
     fn tracked(&self) -> usize {
         self.inner.lock().unwrap().by_ip.len()
+    }
+}
+
+/// The address a visitor is counted under: IPv4 addresses as they are, IPv6 addresses reduced to
+/// their `/64` network (and IPv4-mapped IPv6 addresses back to IPv4).
+pub fn visitor_key(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V4(_) => ip,
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => IpAddr::V4(v4),
+            None => {
+                let s = v6.segments();
+                IpAddr::V6(Ipv6Addr::new(s[0], s[1], s[2], s[3], 0, 0, 0, 0))
+            }
+        },
     }
 }
 
@@ -254,6 +281,28 @@ mod tests {
             Some(ip("10.0.0.1"))
         );
         assert_eq!(client_ip(&HeaderMap::new(), None), None);
+    }
+
+    #[test]
+    fn ipv6_visitors_share_a_64_block() {
+        assert_eq!(
+            visitor_key(ip("2001:db8:1:2:aaaa:bbbb:cccc:dddd")),
+            ip("2001:db8:1:2::")
+        );
+        assert_eq!(visitor_key(ip("::ffff:203.0.113.9")), ip("203.0.113.9"));
+        assert_eq!(visitor_key(ip("203.0.113.9")), ip("203.0.113.9"));
+
+        let limiter = RateLimiter::new(RateLimitConfig {
+            per_second: 1.0,
+            burst: 2.0,
+        });
+        let t0 = Instant::now();
+        // Rotating the last 64 bits doesn't earn new allowances...
+        assert!(limiter.check(ip("2001:db8:1:2::1"), t0).is_ok());
+        assert!(limiter.check(ip("2001:db8:1:2::2"), t0).is_ok());
+        assert!(limiter.check(ip("2001:db8:1:2:ffff::3"), t0).is_err());
+        // ...but a different /64 is a different visitor.
+        assert!(limiter.check(ip("2001:db8:1:3::1"), t0).is_ok());
     }
 
     #[test]
