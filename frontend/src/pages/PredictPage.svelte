@@ -15,12 +15,17 @@
     type CommonOpponentMatch,
     type Discipline,
     type MetaResponse,
+    type PlayerDetailResponse,
     type PlayerSearchItem,
     type PredictPlayerBreakdown,
     type PredictResponse,
     type RatingSet,
   } from '../lib/api';
   import { handleLinkClick, router } from '../lib/router.svelte';
+
+  type Ladder = `${RatingSet}_${Discipline}`;
+  /** A player in a slot or dropdown, with the ladder (set + discipline) their rating is for. */
+  type SlotPlayer = PlayerSearchItem & { ladder: Ladder };
 
   interface Props {
     meta?: MetaResponse | null;
@@ -35,13 +40,13 @@
   let discipline = $state<Discipline>(initQs.get('discipline') === 'doubles' ? 'doubles' : 'singles');
   let scoreFormat = $state<'15' | '21'>(initQs.get('format') === '21' ? '21' : '15');
 
-  let teamA = $state<(PlayerSearchItem | null)[]>([null, null]);
-  let teamB = $state<(PlayerSearchItem | null)[]>([null, null]);
+  let teamA = $state<(SlotPlayer | null)[]>([null, null]);
+  let teamB = $state<(SlotPlayer | null)[]>([null, null]);
 
   let queriesA = $state<string[]>(['', '']);
   let queriesB = $state<string[]>(['', '']);
-  let resultsA = $state<PlayerSearchItem[][]>([[], []]);
-  let resultsB = $state<PlayerSearchItem[][]>([[], []]);
+  let resultsA = $state<SlotPlayer[][]>([[], []]);
+  let resultsB = $state<SlotPlayer[][]>([[], []]);
   let searchingSlot = $state<string | null>(null);
   let openSlot = $state<string | null>(null);
   let activeOptIdx = $state<number>(-1);
@@ -53,6 +58,11 @@
   let searchError = $state<string | null>(null);
   // Shown when a shared matchup link couldn't load its players for a reason other than a bad key.
   let hydrateError = $state<string | null>(null);
+  // True while a shared link's players are loading (first load, Back/Forward or Retry).
+  let linkLoading = $state(false);
+  // Shown when a partial matchup's ratings couldn't be updated after switching ladders.
+  let refreshError = $state<string | null>(null);
+  let refreshNonce = $state(0);
   let predicting = $state(false);
   let hydratedFromUrl = $state(false);
 
@@ -65,6 +75,11 @@
   let reloadNonce = $state(0);
 
   let slotCount = $derived(discipline === 'singles' ? 1 : 2);
+  let ladder = $derived<Ladder>(`${ratingSet}_${discipline}`);
+  let visibleSlots = $derived([...teamA.slice(0, slotCount), ...teamB.slice(0, slotCount)]);
+  // Some players picked, but not all. Complete matchups get their ratings from /api/predict.
+  let isPartial = $derived(visibleSlots.some((p) => p !== null) && visibleSlots.includes(null));
+  let hasStaleSlot = $derived(visibleSlots.some((p) => p !== null && p.ladder !== ladder));
 
   function parseKeyList(raw: string | null): string[] {
     if (!raw) return [];
@@ -75,120 +90,123 @@
       .slice(0, 2);
   }
 
-  async function fetchSlotItem(
-    keyOrId: string,
-    set: RatingSet,
-    disc: Discipline,
-    signal?: AbortSignal
-  ): Promise<PlayerSearchItem | null> {
-    try {
-      const detail = await getPlayerDetail(keyOrId, signal);
-      const key = `${set}_${disc}` as
-        | 'usab_singles'
-        | 'usab_doubles'
-        | 'club_singles'
-        | 'club_doubles';
-      const card = detail.ratings[key];
-      const os = meta?.openskill;
-      const defaultMu = os?.mu ?? 25;
-      const defaultSig = os?.sigma ?? 25 / 3;
-      const intlMu = os?.international_mu ?? 25;
-      const intlSig = os?.international_sigma ?? 25 / 3;
-      const defaultOrd =
-        (os?.ordinal_target ?? 1500) +
-        (os?.ordinal_alpha ?? 20) * (defaultMu - (os?.ordinal_z ?? 3) * defaultSig);
-      const intlOrd =
-        (os?.ordinal_target ?? 1500) +
-        (os?.ordinal_alpha ?? 20) * (intlMu - (os?.ordinal_z ?? 3) * intlSig);
-      return {
-        player_id: detail.player_id,
-        player_key: detail.player_key,
-        player_url: detail.player_url,
-        usab_id: detail.usab_id,
-        name: detail.name,
-        clubs: detail.clubs,
-        states: detail.states,
-        country: detail.country,
-        is_international: detail.is_international,
-        ordinal: card?.ordinal ?? (detail.is_international ? intlOrd : defaultOrd),
-        mu: card?.mu ?? (detail.is_international ? intlMu : defaultMu),
-        sigma: card?.sigma ?? (detail.is_international ? intlSig : defaultSig),
-        matches_played: card?.matches_played ?? 0,
-        is_provisional: card?.is_provisional ?? true,
-      };
-    } catch (e) {
-      // An unknown player key just leaves the slot empty; being rate limited is passed up so the
-      // caller can keep the shared link intact and offer Retry.
-      if (isRateLimited(e)) throw e;
-      return null;
-    }
+  function toSlotPlayer(detail: PlayerDetailResponse, forLadder: Ladder): SlotPlayer {
+    const card = detail.ratings[forLadder];
+    const os = meta?.openskill;
+    const defaultMu = os?.mu ?? 25;
+    const defaultSig = os?.sigma ?? 25 / 3;
+    const intlMu = os?.international_mu ?? 25;
+    const intlSig = os?.international_sigma ?? 25 / 3;
+    const defaultOrd =
+      (os?.ordinal_target ?? 1500) +
+      (os?.ordinal_alpha ?? 20) * (defaultMu - (os?.ordinal_z ?? 3) * defaultSig);
+    const intlOrd =
+      (os?.ordinal_target ?? 1500) +
+      (os?.ordinal_alpha ?? 20) * (intlMu - (os?.ordinal_z ?? 3) * intlSig);
+    return {
+      player_id: detail.player_id,
+      player_key: detail.player_key,
+      player_url: detail.player_url,
+      usab_id: detail.usab_id,
+      name: detail.name,
+      clubs: detail.clubs,
+      states: detail.states,
+      country: detail.country,
+      is_international: detail.is_international,
+      ordinal: card?.ordinal ?? (detail.is_international ? intlOrd : defaultOrd),
+      mu: card?.mu ?? (detail.is_international ? intlMu : defaultMu),
+      sigma: card?.sigma ?? (detail.is_international ? intlSig : defaultSig),
+      matches_played: card?.matches_played ?? 0,
+      is_provisional: card?.is_provisional ?? true,
+      ladder: forLadder,
+    };
   }
+
+  // The shared link's player key for each slot, or null once the visitor has changed that slot
+  // themselves, so a slow load or Retry never replaces their choice.
+  let linkKeysA: (string | null)[] = [null, null];
+  let linkKeysB: (string | null)[] = [null, null];
 
   let hydrateSeq = 0;
   let hydrateAbort: AbortController | null = null;
 
-  async function hydrateFromCurrentUrl() {
-    hydrateAbort?.abort();
-    const controller = new AbortController();
-    hydrateAbort = controller;
-    const mySeq = ++hydrateSeq;
-    hydrateError = null;
+  /** Reset the page to the current URL, then load its players. */
+  function hydrateFromCurrentUrl() {
     const qs = router.queryParams();
-    const nextSet: RatingSet =
-      qs.get('set') === 'club' && (meta === null || hasClubData) ? 'club' : 'usab';
-    const nextDisc: Discipline = qs.get('discipline') === 'doubles' ? 'doubles' : 'singles';
-    const maxSlots = nextDisc === 'singles' ? 1 : 2;
-    ratingSet = nextSet;
-    discipline = nextDisc;
+    ratingSet = qs.get('set') === 'club' && (meta === null || hasClubData) ? 'club' : 'usab';
+    discipline = qs.get('discipline') === 'doubles' ? 'doubles' : 'singles';
     scoreFormat = qs.get('format') === '21' ? '21' : '15';
+    const maxSlots = discipline === 'singles' ? 1 : 2;
     const aInit = parseKeyList(qs.get('a')).slice(0, maxSlots);
     const bInit = parseKeyList(qs.get('b')).slice(0, maxSlots);
+    linkKeysA = [aInit[0] ?? null, aInit[1] ?? null];
+    linkKeysB = [bInit[0] ?? null, bInit[1] ?? null];
 
     teamA = [null, null];
     teamB = [null, null];
     queriesA = ['', ''];
     queriesB = ['', ''];
+    clearResults();
     prediction = null;
     openSlot = null;
     activeOptIdx = -1;
+    loadLinkPlayers();
+  }
 
-    let limitedMsg: string | null = null;
-    const loadSlot = (k: string) =>
-      fetchSlotItem(k, nextSet, nextDisc, controller.signal).catch((e: unknown) => {
-        limitedMsg = e instanceof Error ? e.message : String(e);
-        return null;
-      });
-    const [aItems, bItems] = await Promise.all([
-      Promise.all(aInit.map(loadSlot)),
-      Promise.all(bInit.map(loadSlot)),
-    ]);
+  /** Load the link's players into the slots that are still empty. Retry calls this again. */
+  async function loadLinkPlayers() {
+    hydrateAbort?.abort();
+    const controller = new AbortController();
+    hydrateAbort = controller;
+    const mySeq = ++hydrateSeq;
+    hydrateError = null;
+    linkLoading = true;
+
+    const keys = [
+      ...linkKeysA.filter((_, idx) => teamA[idx] === null),
+      ...linkKeysB.filter((_, idx) => teamB[idx] === null),
+    ].filter((k) => k !== null);
+    const loaded = new Map<string, PlayerDetailResponse>();
+    const limited = new Map<string, string>();
+    await Promise.all(
+      [...new Set(keys)].map(async (k) => {
+        try {
+          loaded.set(k, await getPlayerDetail(k, controller.signal));
+        } catch (e) {
+          // An unknown player key just leaves the slot empty; being rate limited keeps the shared
+          // link intact and offers Retry.
+          if (isRateLimited(e)) limited.set(k, e.message);
+        }
+      })
+    );
     if (mySeq !== hydrateSeq || controller.signal.aborted) return;
 
-    const seenIds = new Set<number>();
-    const nextA: (PlayerSearchItem | null)[] = [null, null];
-    const nextB: (PlayerSearchItem | null)[] = [null, null];
-    const nextQA: string[] = ['', ''];
-    const nextQB: string[] = ['', ''];
-
-    aItems.forEach((item, idx) => {
-      if (item && !seenIds.has(item.player_id)) {
-        seenIds.add(item.player_id);
-        nextA[idx] = item;
-        nextQA[idx] = item.name;
+    // The visitor may have picked players, swapped sides or switched ladders in the meantime, so
+    // fill only what's still waiting for the link, using the ladder that's selected now.
+    const nextA = [...teamA];
+    const nextB = [...teamB];
+    const picked = [...nextA, ...nextB].filter((p) => p !== null);
+    const pickedKeys = new Set(picked.map((p) => p.player_key));
+    const seenIds = new Set(picked.map((p) => p.player_id));
+    let limitedMsg: string | null = null;
+    const fill = (team: (SlotPlayer | null)[], linkKeys: (string | null)[], queries: string[]) => {
+      for (let idx = 0; idx < slotCount; idx++) {
+        const key = linkKeys[idx];
+        if (key === null || team[idx] !== null || pickedKeys.has(key)) continue;
+        limitedMsg ??= limited.get(key) ?? null;
+        const detail = loaded.get(key);
+        if (!detail || seenIds.has(detail.player_id)) continue;
+        seenIds.add(detail.player_id);
+        team[idx] = toSlotPlayer(detail, ladder);
+        queries[idx] = detail.name;
       }
-    });
-    bItems.forEach((item, idx) => {
-      if (item && !seenIds.has(item.player_id)) {
-        seenIds.add(item.player_id);
-        nextB[idx] = item;
-        nextQB[idx] = item.name;
-      }
-    });
-
-    teamA = nextA;
-    teamB = nextB;
-    queriesA = nextQA;
-    queriesB = nextQB;
+    };
+    fill(nextA, linkKeysA, queriesA);
+    fill(nextB, linkKeysB, queriesB);
+    // Reassigning an unchanged team would repeat the prediction request.
+    if (nextA.some((p, idx) => p !== teamA[idx])) teamA = nextA;
+    if (nextB.some((p, idx) => p !== teamB[idx])) teamB = nextB;
+    linkLoading = false;
     // If any player was rate limited, show the ones that loaded but leave `hydratedFromUrl` off
     // so the URL keeps the full shared matchup for Retry or a reload.
     hydrateError = limitedMsg;
@@ -200,6 +218,12 @@
     if (hydrateError === null) return;
     hydrateError = null;
     hydratedFromUrl = true;
+  }
+
+  /** The visitor is filling this slot themselves, so a link that's still loading must skip it. */
+  function releaseLinkSlot(side: 'A' | 'B', idx: number) {
+    if (side === 'A') linkKeysA[idx] = null;
+    else linkKeysB[idx] = null;
   }
 
   onMount(() => {
@@ -237,44 +261,51 @@
     }
   });
 
-  // Refresh single-side or partial slot metadata when switching USAB/Club or Singles/Doubles
+  // Update a partial matchup's ratings when they're for another ladder than the one selected, e.g.
+  // after switching USAB/Club or Singles/Doubles, or clearing a player after such a switch.
   $effect(() => {
-    const set = ratingSet;
-    const disc = discipline;
-    if (!hydratedFromUrl) return;
-    const count = disc === 'singles' ? 1 : 2;
-    const curA = untrack(() => teamA.slice(0, count));
-    const curB = untrack(() => teamB.slice(0, count));
-    const filledA = curA.filter((p) => p !== null).length;
-    const filledB = curB.filter((p) => p !== null).length;
-    // Complete matchups already refresh via /api/predict; only refresh partial selections here.
-    if ((filledA === 0 && filledB === 0) || (filledA === count && filledB === count)) return;
+    void refreshNonce;
+    const forLadder = ladder;
+    refreshError = null;
+    if (linkLoading || !isPartial) return;
+    const keys = untrack(() =>
+      visibleSlots.flatMap((p) => (p && p.ladder !== forLadder ? [p.player_key] : []))
+    );
 
     const controller = new AbortController();
-    Promise.all([
-      ...curA.map((p, idx) =>
-        p
-          ? fetchSlotItem(p.player_key, set, disc, controller.signal).then((item) => {
-              if (!controller.signal.aborted && item && teamA[idx]?.player_id === item.player_id) {
-                teamA[idx] = item;
-              }
-            })
-          : Promise.resolve()
-      ),
-      ...curB.map((p, idx) =>
-        p
-          ? fetchSlotItem(p.player_key, set, disc, controller.signal).then((item) => {
-              if (!controller.signal.aborted && item && teamB[idx]?.player_id === item.player_id) {
-                teamB[idx] = item;
-              }
-            })
-          : Promise.resolve()
-      ),
-    ]).catch(() => {
-      // A rate-limited refresh keeps the slots as they are; the next change retries.
+    let failedMsg: string | null = null;
+    const refresh = async (key: string) => {
+      try {
+        const fresh = toSlotPlayer(await getPlayerDetail(key, controller.signal), forLadder);
+        if (controller.signal.aborted) return;
+        for (const team of [teamA, teamB]) {
+          const idx = team.findIndex((p) => p?.player_id === fresh.player_id);
+          if (idx >= 0) team[idx] = fresh;
+        }
+      } catch (e) {
+        failedMsg = e instanceof Error ? e.message : String(e);
+      }
+    };
+    Promise.all(keys.map(refresh)).then(() => {
+      // Slots that failed hide their old rating (see slotStats) until Retry or the next change.
+      if (!controller.signal.aborted) refreshError = failedMsg;
     });
     return () => controller.abort();
   });
+
+  function selectRatingSet(next: RatingSet) {
+    leaveLinkError();
+    ratingSet = next;
+    clearResults();
+    openSlot = null;
+    activeOptIdx = -1;
+  }
+
+  /** Search results carry ratings for the ladder they were fetched for, so drop them on a switch. */
+  function clearResults() {
+    resultsA = [[], []];
+    resultsB = [[], []];
+  }
 
   function selectDiscipline(next: Discipline) {
     if (next === 'singles' && discipline === 'doubles') {
@@ -282,11 +313,12 @@
       teamB[1] = null;
       queriesA[1] = '';
       queriesB[1] = '';
-      resultsA[1] = [];
-      resultsB[1] = [];
+      releaseLinkSlot('A', 1);
+      releaseLinkSlot('B', 1);
     }
     leaveLinkError();
     discipline = next;
+    clearResults();
     openSlot = null;
     activeOptIdx = -1;
   }
@@ -311,7 +343,9 @@
       const mySeq = ++searchSeq;
       searchingSlot = slotId;
       try {
-        const items = await searchPlayers(q, ratingSet, discipline, 12, controller.signal);
+        const forLadder = ladder;
+        const found = await searchPlayers(q, ratingSet, discipline, 12, controller.signal);
+        const items = found.map((p) => ({ ...p, ladder: forLadder }));
         if (mySeq !== searchSeq || openSlot !== slotId) return;
         if (side === 'A') resultsA[idx] = items;
         else resultsB[idx] = items;
@@ -386,9 +420,12 @@
     return false;
   }
 
-  function pickPlayer(side: 'A' | 'B', idx: number, p: PlayerSearchItem) {
+  function pickPlayer(side: 'A' | 'B', idx: number, p: SlotPlayer) {
     if (isAlreadySelectedElsewhere(p.player_id, side, idx)) return;
     leaveLinkError();
+    releaseLinkSlot(side, idx);
+    // Picked from results that were fetched before a ladder switch.
+    if (p.ladder !== ladder) refreshNonce += 1;
     if (side === 'A') {
       teamA[idx] = p;
       queriesA[idx] = p.name;
@@ -405,6 +442,7 @@
 
   function clearSlot(side: 'A' | 'B', idx: number) {
     leaveLinkError();
+    releaseLinkSlot(side, idx);
     if (side === 'A') {
       teamA[idx] = null;
       queriesA[idx] = '';
@@ -427,6 +465,7 @@
     queriesA = [...queriesB];
     teamB = prevA;
     queriesB = prevQA;
+    [linkKeysA, linkKeysB] = [linkKeysB, linkKeysA];
     openSlot = null;
     activeOptIdx = -1;
   }
@@ -436,8 +475,8 @@
   // Sync shareable URL query params (including ?format=21 only when non-default)
   // without re-fetching /api/predict when switching scoring format client-side.
   $effect(() => {
-    const aPicked = teamA.slice(0, slotCount).filter((p): p is PlayerSearchItem => p !== null);
-    const bPicked = teamB.slice(0, slotCount).filter((p): p is PlayerSearchItem => p !== null);
+    const aPicked = teamA.slice(0, slotCount).filter((p): p is SlotPlayer => p !== null);
+    const bPicked = teamB.slice(0, slotCount).filter((p): p is SlotPlayer => p !== null);
     if (hydratedFromUrl) {
       router.replaceQuery({
         set: hasClubData && ratingSet !== 'usab' ? ratingSet : null,
@@ -451,8 +490,8 @@
 
   $effect(() => {
     void reloadNonce;
-    const aPicked = teamA.slice(0, slotCount).filter((p): p is PlayerSearchItem => p !== null);
-    const bPicked = teamB.slice(0, slotCount).filter((p): p is PlayerSearchItem => p !== null);
+    const aPicked = teamA.slice(0, slotCount).filter((p): p is SlotPlayer => p !== null);
+    const bPicked = teamB.slice(0, slotCount).filter((p): p is SlotPlayer => p !== null);
     const aIds = aPicked.map((p) => p.player_id);
     const bIds = bPicked.map((p) => p.player_id);
 
@@ -570,7 +609,8 @@
           : prediction.team_b_players[idx]
         : null;
     const picked = side === 'A' ? teamA[idx] : teamB[idx];
-    return live ?? picked;
+    // A rating for another ladder is hidden rather than shown as if it were for this one.
+    return live ?? (picked?.ladder === ladder ? picked : null);
   }
 
   let ladderLabel = $derived(
@@ -809,6 +849,18 @@
   }
 </script>
 
+{#snippet slotRating(stats: ReturnType<typeof slotStats>)}
+  <div class="selected-meta mono">
+    {#if stats}
+      Rating {fmtOrdinal(stats.ordinal)} (μ {stats.mu.toFixed(2)} ± σ {stats.sigma.toFixed(2)}, {stats.matches_played} matches)
+    {:else if refreshError || predictError}
+      Rating unavailable
+    {:else}
+      Loading rating…
+    {/if}
+  </div>
+{/snippet}
+
 <div class="page-header">
   <div>
     <h1 class="page-title">Head-to-Head &amp; Matchup Predictor</h1>
@@ -822,14 +874,8 @@
     {#if hasClubData}
       <div class="toggle-with-tip">
         <div class="segmented" role="group" aria-label="Rating set">
-          <button type="button" aria-pressed={ratingSet === 'usab'} class={{ active: ratingSet === 'usab' }} onclick={() => {
-              leaveLinkError();
-              ratingSet = 'usab';
-            }}>USAB Only</button>
-          <button type="button" aria-pressed={ratingSet === 'club'} class={{ active: ratingSet === 'club' }} onclick={() => {
-              leaveLinkError();
-              ratingSet = 'club';
-            }}>
+          <button type="button" aria-pressed={ratingSet === 'usab'} class={{ active: ratingSet === 'usab' }} onclick={() => selectRatingSet('usab')}>USAB Only</button>
+          <button type="button" aria-pressed={ratingSet === 'club'} class={{ active: ratingSet === 'club' }} onclick={() => selectRatingSet('club')}>
             + Club Matches
           </button>
         </div>
@@ -876,6 +922,7 @@
             oninput={(e) => {
               const val = (e.currentTarget as HTMLInputElement).value;
               queriesA[idx] = val;
+              if (linkLoading) releaseLinkSlot('A', idx);
               if (teamA[idx] && val !== teamA[idx]!.name) {
                 teamA[idx] = null;
               }
@@ -927,9 +974,7 @@
           </div>
         {/if}
         {#if teamA[idx]}
-          <div class="selected-meta mono">
-            Rating {fmtOrdinal(slotStats('A', idx)!.ordinal)} (μ {slotStats('A', idx)!.mu.toFixed(2)} ± σ {slotStats('A', idx)!.sigma.toFixed(2)}, {slotStats('A', idx)!.matches_played} matches)
-          </div>
+          {@render slotRating(slotStats('A', idx))}
         {/if}
       </div>
     {/each}
@@ -970,6 +1015,7 @@
             oninput={(e) => {
               const val = (e.currentTarget as HTMLInputElement).value;
               queriesB[idx] = val;
+              if (linkLoading) releaseLinkSlot('B', idx);
               if (teamB[idx] && val !== teamB[idx]!.name) {
                 teamB[idx] = null;
               }
@@ -1021,9 +1067,7 @@
           </div>
         {/if}
         {#if teamB[idx]}
-          <div class="selected-meta mono">
-            Rating {fmtOrdinal(slotStats('B', idx)!.ordinal)} (μ {slotStats('B', idx)!.mu.toFixed(2)} ± σ {slotStats('B', idx)!.sigma.toFixed(2)}, {slotStats('B', idx)!.matches_played} matches)
-          </div>
+          {@render slotRating(slotStats('B', idx))}
         {/if}
       </div>
     {/each}
@@ -1033,7 +1077,14 @@
 {#if hydrateError}
   <div class="alert-error error-row" role="alert">
     <span>Couldn't load the players in this matchup link. {hydrateError}</span>
-    <button type="button" class="btn" onclick={() => hydrateFromCurrentUrl()}>Retry</button>
+    <button type="button" class="btn" onclick={() => loadLinkPlayers()}>Retry</button>
+  </div>
+{/if}
+
+{#if refreshError && hasStaleSlot}
+  <div class="alert-error error-row" role="alert">
+    <span>Couldn't update the ratings for this matchup. {refreshError}</span>
+    <button type="button" class="btn" onclick={() => (refreshNonce += 1)}>Retry</button>
   </div>
 {/if}
 
