@@ -1,5 +1,13 @@
 # Changelog
 
+## [2.1.2](https://github.com/markovarghese/badminton-openskill/compare/v2.1.1...v2.1.2) (2027-01-01)
+
+
+### Bug Fixes
+
+* **api:** stop exposing estimated birth years in player detail ([b2ab158](https://github.com/markovarghese/badminton-openskill/commit/b2ab1584bc221cce05d4299941b6e6accef37cd1))
+* **api:** stop exposing estimated birth years in player detail ([2f063a2](https://github.com/markovarghese/badminton-openskill/commit/2f063a2d3a35160594c46e13eff2f9f706a1bbbf))
+
 ## [2.1.1](https://github.com/markovarghese/badminton-openskill/compare/v2.1.0...v2.1.1) (2027-01-01)
 
 
