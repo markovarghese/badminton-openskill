@@ -561,6 +561,30 @@
     };
   });
 
+  /**
+   * Win probability follows μ, but displayed ratings subtract 3σ, so the favored side can have
+   * the lower (combined) rating. Explains that case; null when the two agree.
+   */
+  let lowerRatedFavoriteNote = $derived.by(() => {
+    if (!prediction || !predSummary || predSummary.aTenths === 500) return null;
+    const aFavored = predSummary.aTenths > 500;
+    const fav = aFavored ? prediction.team_a_players : prediction.team_b_players;
+    const other = aFavored ? prediction.team_b_players : prediction.team_a_players;
+    const shownRating = (players: PredictPlayerBreakdown[]) =>
+      players.reduce((sum, p) => sum + Math.round(p.ordinal * 10), 0);
+    if (shownRating(fav) >= shownRating(other)) return null;
+
+    const favName = aFavored ? predSummary.labelA : predSummary.labelB;
+    if (prediction.discipline === 'doubles') {
+      return `${favName} have the higher estimated skill, but a lower combined rating because the model is less certain about them.`;
+    }
+    const reason =
+      fav[0].matches_played < other[0].matches_played
+        ? `of fewer rated matches (${fav[0].matches_played} vs. ${other[0].matches_played})`
+        : 'the model is less certain about them';
+    return `${favName} has the higher estimated skill, but a lower rating because ${reason}.`;
+  });
+
   let activeProjection = $derived.by(() => {
     if (!prediction || !predSummary) return null;
     const proj = scoreFormat === '21' ? prediction.expected_score.pt21 : prediction.expected_score.pt15;
@@ -1013,6 +1037,10 @@
       <div class="prob-fill-a" style="width: {predSummary.pA.toFixed(2)}%"></div>
       <div class="prob-fill-b" style="width: {predSummary.pB.toFixed(2)}%"></div>
     </div>
+
+    {#if lowerRatedFavoriteNote}
+      <p class="prob-note">{lowerRatedFavoriteNote}</p>
+    {/if}
 
     <!-- Expected Match Projection (Best-of-3 Set Breakdown & Typical Game Score Band) -->
     {#if activeProjection}
@@ -1871,6 +1899,16 @@
     font-size: 0.85rem;
     color: var(--text-subtle);
   }
+  .prob-note {
+    margin: 0.75rem auto 0;
+    max-width: 46rem;
+    text-align: center;
+    text-wrap: balance;
+    font-size: 0.85rem;
+    line-height: 1.5;
+    color: #475569;
+  }
+
   .sub {
     color: var(--text-subtle);
     font-size: 0.79rem;
