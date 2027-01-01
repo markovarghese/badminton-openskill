@@ -601,16 +601,17 @@
     return parts.join(' · ');
   }
 
-  function slotStats(side: 'A' | 'B', idx: number) {
+  function slotStats(picked: SlotPlayer) {
+    // Matched by player, not by slot: after a swap the prediction still has the old order until the
+    // new one arrives.
     const live =
       prediction && prediction.set === ratingSet && prediction.discipline === discipline
-        ? side === 'A'
-          ? prediction.team_a_players[idx]
-          : prediction.team_b_players[idx]
-        : null;
-    const picked = side === 'A' ? teamA[idx] : teamB[idx];
+        ? [...prediction.team_a_players, ...prediction.team_b_players].find(
+            (p) => p.player_id === picked.player_id
+          )
+        : undefined;
     // A rating for another ladder is hidden rather than shown as if it were for this one.
-    return live ?? (picked?.ladder === ladder ? picked : null);
+    return live ?? (picked.ladder === ladder ? picked : null);
   }
 
   let ladderLabel = $derived(
@@ -849,14 +850,18 @@
   }
 </script>
 
-{#snippet slotRating(stats: ReturnType<typeof slotStats>)}
+{#snippet ratingText(p: Pick<SlotPlayer, 'ordinal' | 'mu' | 'sigma' | 'matches_played'>)}
+  Rating {fmtOrdinal(p.ordinal)} (μ {p.mu.toFixed(2)} ± σ {p.sigma.toFixed(2)}, {p.matches_played} matches)
+{/snippet}
+
+{#snippet slotRating(picked: SlotPlayer, stats: ReturnType<typeof slotStats>)}
   <div class="selected-meta mono">
     {#if stats}
-      Rating {fmtOrdinal(stats.ordinal)} (μ {stats.mu.toFixed(2)} ± σ {stats.sigma.toFixed(2)}, {stats.matches_played} matches)
-    {:else if refreshError || predictError}
-      Rating unavailable
+      <span>{@render ratingText(stats)}</span>
     {:else}
-      Loading rating…
+      <!-- The slot's stored rating is invisible and only keeps the line's height, as it wraps on phones. -->
+      <span class="rating-spacer" aria-hidden="true">{@render ratingText(picked)}</span>
+      <span>{refreshError || predictError ? 'Rating unavailable' : 'Loading rating…'}</span>
     {/if}
   </div>
 {/snippet}
@@ -974,7 +979,7 @@
           </div>
         {/if}
         {#if teamA[idx]}
-          {@render slotRating(slotStats('A', idx))}
+          {@render slotRating(teamA[idx]!, slotStats(teamA[idx]!))}
         {/if}
       </div>
     {/each}
@@ -1067,7 +1072,7 @@
           </div>
         {/if}
         {#if teamB[idx]}
-          {@render slotRating(slotStats('B', idx))}
+          {@render slotRating(teamB[idx]!, slotStats(teamB[idx]!))}
         {/if}
       </div>
     {/each}
@@ -2026,6 +2031,13 @@
     margin-top: 5px;
     font-size: 0.8rem;
     color: var(--text-muted);
+    display: grid;
+  }
+  .selected-meta > span {
+    grid-area: 1 / 1;
+  }
+  .rating-spacer {
+    visibility: hidden;
   }
   .prob-header {
     display: flex;
