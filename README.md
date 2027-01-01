@@ -101,7 +101,7 @@ See **[docs/CLUB_DATA.md](docs/CLUB_DATA.md)** for full column schemas, player l
 - **Continuous Integration (`.github/workflows/ci.yml`)**: Runs on every push to `main` and pull request — Svelte typecheck & Vite build, `cargo fmt --check`, `cargo clippy -- -D warnings`, Rust unit & API tests, `data/*.csv` validation (`validate-csv`), and Docker image build verification.
 - **Automated SemVer Releases & Deploys (`.github/workflows/release-please.yml` → `.github/workflows/deploy.yml`)**:
   1. Push Conventional Commits (`feat:`, `fix:`, etc.) to `main`.
-  2. `release-please.yml` maintains a Release PR bumping `Cargo.toml`, `frontend/package.json`, and `CHANGELOG.md`.
+  2. `release-please.yml` maintains a Release PR bumping `Cargo.toml`, `frontend/package.json`, and `CHANGELOG.md`, and starts CI on it (GitHub doesn't do so itself for PRs opened by `GITHUB_TOKEN`).
   3. Merging the Release PR creates tag `vX.Y.Z` + a GitHub Release, then automatically invokes `deploy.yml` via `workflow_call` to build/push `ghcr.io/markovarghese/badminton-openskill:X.Y.Z` and update the Azure Container App via passwordless Entra ID OIDC.
 - **Manual Redeploy / Rollback**: Trigger `deploy.yml` directly via `workflow_dispatch` from the GitHub Actions UI or CLI:
   ```bash
