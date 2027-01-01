@@ -782,6 +782,12 @@ fn print_margin_rule_report(r: &MarginRuleReport) {
                 row.val_log_loss, row.val_ece, row.gamma, row.label
             );
         }
+        if let Some((row, _)) = &rule.best_with_standard_sigma {
+            println!(
+                "  best with PL sigma: LL {:.5}  ECE {:.5}  gamma {:.4}  {}",
+                row.val_log_loss, row.val_ece, row.gamma, row.label
+            );
+        }
         println!(
             "  meets the validation ECE gate: {}",
             rule.meets_validation_ece_gate

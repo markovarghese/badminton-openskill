@@ -754,6 +754,8 @@ pub struct MarginRuleResult {
     pub meets_validation_ece_gate: bool,
     /// Curves the selected config uses for its updates (B, C, D).
     pub curves: Option<MarginCurves>,
+    /// B, C and D: the best config that keeps Plackett-Luce's `σ`, and its curves. Validation only.
+    pub best_with_standard_sigma: Option<(SweepRow, MarginCurves)>,
     pub validation: MarginRuleSplit,
     /// Only filled when the test split was asked for.
     pub test: Option<MarginRuleSplit>,
@@ -1151,7 +1153,12 @@ pub fn run_margin_rule_experiment(
             fitted.config.base.beta,
             fitted.config.form,
         );
+        let best_with_standard_sigma = rows
+            .iter()
+            .find(|r| !r.config.margin_sigma && r.val_ece <= production_row.val_ece + 1e-9)
+            .and_then(|r| Some((r.clone(), exp.fit(&r.config).curves?)));
         MarginRuleResult {
+            best_with_standard_sigma,
             name: name.to_string(),
             candidates: rows.len(),
             meets_validation_ece_gate: selected.val_ece <= production_row.val_ece + 1e-9,
