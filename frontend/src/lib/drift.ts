@@ -40,15 +40,28 @@ export function driftPoint(points: HistoryPoint[], live: LiveRating | null): Dri
   };
 }
 
-/**
- * Matches on or after `cutoffMs`. When a drift segment is shown, the last match is always
- * kept so the segment has a starting point even if the whole timeframe was inactive.
- */
-export function pointsInTimeframe(
+/** Matches on or after `cutoffMs`. */
+export function pointsInTimeframe(points: HistoryPoint[], cutoffMs: number): HistoryPoint[] {
+  return points.filter((p) => parseDateMs(p.played_date) >= cutoffMs);
+}
+
+/** Where the dashed segment starts inside the selected timeframe. */
+export interface DriftStart {
+  ms: number;
+  ordinal: number;
+  /** True when the last match is before the timeframe, so the segment is cut at `cutoffMs`. */
+  clipped: boolean;
+}
+
+export function driftStart(
   points: HistoryPoint[],
   cutoffMs: number,
   drift: DriftPoint | null
-): HistoryPoint[] {
-  const visible = points.filter((p) => parseDateMs(p.played_date) >= cutoffMs);
-  return visible.length === 0 && drift ? points.slice(-1) : visible;
+): DriftStart | null {
+  const last = points.at(-1);
+  if (!last || !drift) return null;
+  const lastMs = parseDateMs(last.played_date);
+  if (lastMs >= cutoffMs) return { ms: lastMs, ordinal: last.ordinal_after, clipped: false };
+  const elapsed = (cutoffMs - lastMs) / (drift.ms - lastMs);
+  return { ms: cutoffMs, ordinal: last.ordinal_after + drift.change * elapsed, clipped: true };
 }

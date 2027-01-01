@@ -7,6 +7,7 @@
   import { deltaClass, fmtDelta, fmtOrdinal } from '../lib/api';
   import {
     driftPoint,
+    driftStart,
     parseDateMs,
     pointsInTimeframe,
     type DriftPoint,
@@ -83,7 +84,8 @@
     return d.getTime();
   });
 
-  let visiblePoints = $derived(pointsInTimeframe(points, cutoffMs, drift));
+  let visiblePoints = $derived(pointsInTimeframe(points, cutoffMs));
+  let tailStart = $derived(driftStart(points, cutoffMs, drift));
 
   /** Collapse multiple matches played on the same date into end-of-day state + net day delta. */
   let dailyPoints = $derived.by(() => {
@@ -103,12 +105,13 @@
   });
 
   let stats = $derived.by(() => {
-    if (dailyPoints.length === 0) {
+    if (dailyPoints.length === 0 && !tailStart) {
       return {
         minY: 1400,
         maxY: 1600,
         coords: [] as ChartCoord[],
         driftCoord: null as DriftCoord | null,
+        tailFrom: null as { x: number; y: number } | null,
         xTicks: [] as { x: number; label: string; anchor: 'start' | 'middle' | 'end' }[],
         yTicks: [] as { val: number; y: number }[],
       };
@@ -124,7 +127,10 @@
       minV = Math.min(minV, d.pt.ordinal_after);
       maxV = Math.max(maxV, d.pt.ordinal_after);
     }
-    if (drift) {
+    if (drift && tailStart) {
+      minMs = Math.min(minMs, tailStart.ms);
+      minV = Math.min(minV, tailStart.ordinal);
+      maxV = Math.max(maxV, tailStart.ordinal);
       maxMs = Math.max(maxMs, drift.ms);
       minV = Math.min(minV, drift.ordinal);
       maxV = Math.max(maxV, drift.ordinal);
@@ -152,6 +158,7 @@
     const driftCoord: DriftCoord | null = drift
       ? { x: toX(drift.ms), y: toY(drift.ordinal), drift }
       : null;
+    const tailFrom = tailStart ? { x: toX(tailStart.ms), y: toY(tailStart.ordinal) } : null;
 
     const spanMs = axisMaxMs - axisMinMs;
     const includeDay = spanMs < 120 * 86400000;
@@ -183,7 +190,7 @@
       return { val, y: toY(val) };
     });
 
-    return { minY, maxY, coords, driftCoord, xTicks, yTicks };
+    return { minY, maxY, coords, driftCoord, tailFrom, xTicks, yTicks };
   });
 
   let polyline = $derived(stats.coords.map((c) => `${c.x.toFixed(1)},${c.y.toFixed(1)}`).join(' '));
@@ -197,7 +204,6 @@
     return `M ${first.x.toFixed(1)} ${base} ${segs} L ${last.x.toFixed(1)} ${base} Z`;
   });
 
-  let lastMatch = $derived(stats.coords.at(-1));
   let driftCoord = $derived(stats.driftCoord);
 
   /** Everything the pointer and arrow keys can land on: match days, then the "As of" marker. */
@@ -290,7 +296,7 @@
 
   {#if points.length === 0}
     <p class="empty-chart">No rated matches recorded for this ladder yet.</p>
-  {:else if stats.coords.length === 0}
+  {:else if targets.length === 0}
     <p class="empty-chart">No rated match history in this timeframe.</p>
   {:else}
     <!-- Single focusable chart container (use Left/Right arrow keys or pointer/touch to inspect dates) -->
@@ -328,10 +334,10 @@
         <polyline fill="none" stroke="#0f766e" stroke-width="2.5" stroke-linejoin="round" points={polyline} />
       {/if}
 
-      {#if driftCoord && lastMatch}
+      {#if driftCoord && stats.tailFrom}
         <line
-          x1={lastMatch.x}
-          y1={lastMatch.y}
+          x1={stats.tailFrom.x}
+          y1={stats.tailFrom.y}
           x2={driftCoord.x}
           y2={driftCoord.y}
           stroke="#64748b"

@@ -3,9 +3,11 @@
   import { fmtDelta, fmtOrdinal } from '../lib/api';
   import {
     driftPoint,
+    driftStart,
     parseDateMs,
     pointsInTimeframe,
     type DriftPoint,
+    type DriftStart,
     type LiveRating,
   } from '../lib/drift';
 
@@ -34,6 +36,8 @@
     ms: number;
     ordinal: number;
     drift: DriftPoint | null;
+    /** Left edge of a dashed segment whose last match is before the timeframe; not a match. */
+    clipped?: boolean;
   }
 
   let {
@@ -96,8 +100,10 @@
     return d.getTime();
   });
 
-  let visA = $derived(pointsInTimeframe(pointsA, cutoffMs, driftA));
-  let visB = $derived(pointsInTimeframe(pointsB, cutoffMs, driftB));
+  let visA = $derived(pointsInTimeframe(pointsA, cutoffMs));
+  let visB = $derived(pointsInTimeframe(pointsB, cutoffMs));
+  let tailStartA = $derived(driftStart(pointsA, cutoffMs, driftA));
+  let tailStartB = $derived(driftStart(pointsB, cutoffMs, driftB));
 
   function collapseByDay(pts: HistoryPoint[]): { ms: number; pt: HistoryPoint }[] {
     const out: { ms: number; pt: HistoryPoint }[] = [];
@@ -117,7 +123,7 @@
 
   let chart = $derived.by(() => {
     const allPts = [...dailyA, ...dailyB];
-    if (allPts.length === 0) {
+    if (allPts.length === 0 && !tailStartA && !tailStartB) {
       return {
         minMs: 0,
         maxMs: 1,
@@ -141,8 +147,14 @@
       minV = Math.min(minV, item.pt.ordinal_after);
       maxV = Math.max(maxV, item.pt.ordinal_after);
     }
-    for (const drift of [driftA, driftB]) {
-      if (!drift) continue;
+    for (const [drift, start] of [
+      [driftA, tailStartA],
+      [driftB, tailStartB],
+    ] as const) {
+      if (!drift || !start) continue;
+      minMs = Math.min(minMs, start.ms);
+      minV = Math.min(minV, start.ordinal);
+      maxV = Math.max(maxV, start.ordinal);
       maxMs = Math.max(maxMs, drift.ms);
       minV = Math.min(minV, drift.ordinal);
       maxV = Math.max(maxV, drift.ordinal);
@@ -167,13 +179,18 @@
       ordinal,
       drift,
     });
-    const toCoords = (daily: typeof dailyA, drift: DriftPoint | null): Coord[] => {
+    const toCoords = (
+      daily: typeof dailyA,
+      drift: DriftPoint | null,
+      start: DriftStart | null
+    ): Coord[] => {
       const coords = daily.map((d) => toCoord(d.ms, d.pt.ordinal_after, null));
+      if (start?.clipped) coords.push({ ...toCoord(start.ms, start.ordinal, null), clipped: true });
       if (drift) coords.push(toCoord(drift.ms, drift.ordinal, drift));
       return coords;
     };
-    const coordsA = toCoords(dailyA, driftA);
-    const coordsB = toCoords(dailyB, driftB);
+    const coordsA = toCoords(dailyA, driftA, tailStartA);
+    const coordsB = toCoords(dailyB, driftB, tailStartB);
 
     // Stagger same-day H2H marker dots slightly vertically so multiple meetings on one day stay distinct
     const sameDayCount = new Map<string, number>();
@@ -207,11 +224,11 @@
       { coords: chart.coordsA, color: '#0f766e', name: nameA },
       { coords: chart.coordsB, color: '#1d4ed8', name: nameB },
     ].map((s) => {
-      const matches = s.coords.filter((c) => !c.drift);
+      const matches = s.coords.filter((c) => !c.drift && !c.clipped);
       return {
         ...s,
         matches,
-        last: matches.at(-1),
+        tailFrom: s.coords.filter((c) => !c.drift).at(-1) ?? null,
         end: s.coords.find((c) => c.drift) ?? null,
         poly: matches.map((c) => `${c.x.toFixed(1)},${c.y.toFixed(1)}`).join(' '),
       };
@@ -402,10 +419,10 @@
         {#if s.matches.length >= 2}
           <polyline fill="none" stroke={s.color} stroke-width="2.5" stroke-linejoin="round" points={s.poly} />
         {/if}
-        {#if s.end && s.last}
+        {#if s.end && s.tailFrom}
           <line
-            x1={s.last.x}
-            y1={s.last.y}
+            x1={s.tailFrom.x}
+            y1={s.tailFrom.y}
             x2={s.end.x}
             y2={s.end.y}
             stroke={s.color}
@@ -423,6 +440,7 @@
             fill={s.color}
             stroke="#ffffff"
             stroke-width="1.2"
+            class="match-dot"
           />
         {/each}
         {#if s.end?.drift}
