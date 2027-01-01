@@ -475,10 +475,15 @@
     return draw > closeDrawThreshold ? 'Solid Favorite' : 'Heavy Favorite';
   }
 
+  // Roughly the 25th and 62nd percentiles of live singles σ among active, non-provisional
+  // players (docs/TUNING_REPORT.md, section 5).
+  const CONFIDENCE_HIGH_MAX_SIGMA = 7.1;
+  const CONFIDENCE_MEDIUM_MAX_SIGMA = 8.0;
+
   function confidenceInfo(sigma: number, isProv: boolean): { label: string; cls: string } {
     if (isProv) return { label: 'Provisional', cls: 'conf-low' };
-    if (sigma <= 6.3) return { label: 'High', cls: 'conf-high' };
-    if (sigma <= 7.4) return { label: 'Medium', cls: 'conf-med' };
+    if (sigma <= CONFIDENCE_HIGH_MAX_SIGMA) return { label: 'High', cls: 'conf-high' };
+    if (sigma <= CONFIDENCE_MEDIUM_MAX_SIGMA) return { label: 'Medium', cls: 'conf-med' };
     return { label: 'Low', cls: 'conf-low' };
   }
 
@@ -681,7 +686,7 @@
       for (const m of co.b_matches)
         latestMs = Math.max(latestMs, Date.parse(`${m.played_date}T00:00:00Z`));
     }
-    const base = new Date(latestMs || Date.now());
+    const base = new Date(latestMs || Date.parse(`${prediction.as_of_date}T00:00:00Z`));
     if (commonTimeframe === '1y') base.setUTCFullYear(base.getUTCFullYear() - 1);
     else if (commonTimeframe === '6m') base.setUTCMonth(base.getUTCMonth() - 6);
     return base.toISOString().slice(0, 10);
@@ -1208,7 +1213,7 @@
                 <InfoTip
                   align="center"
                   label="About Rating Confidence"
-                  text="Based on uncertainty (σ) and matches played — not skill level. High (σ ≤ 6.3), Medium (σ ≤ 7.4), Low (σ > 7.4), or Provisional (< {provMin} rated matches)."
+                  text="Based on uncertainty (σ) and matches played — not skill level. σ grows after time away from competition. High (σ ≤ {CONFIDENCE_HIGH_MAX_SIGMA.toFixed(1)}), Medium (σ ≤ {CONFIDENCE_MEDIUM_MAX_SIGMA.toFixed(1)}), Low (above that), or Provisional (< {provMin} rated matches)."
                 />
               </td>
               <td class="cmp-val cmp-b">
@@ -1298,7 +1303,7 @@
             <InfoTip
               align="left"
               label="About Rating Confidence"
-              text="Confidence reflects rating uncertainty (σ) and matches played — not skill level. High (σ ≤ 6.3), Medium (σ ≤ 7.4), Low (σ > 7.4), or Provisional (< {provMin} rated matches)."
+              text="Confidence reflects rating uncertainty (σ) and matches played — not skill level. σ grows after time away from competition. High (σ ≤ {CONFIDENCE_HIGH_MAX_SIGMA.toFixed(1)}), Medium (σ ≤ {CONFIDENCE_MEDIUM_MAX_SIGMA.toFixed(1)}), Low (above that), or Provisional (< {provMin} rated matches)."
             />
           </h3>
           {#each doublesBreakdowns.teamA as { p, conf }}
@@ -1330,7 +1335,7 @@
             <InfoTip
               align="right"
               label="About Rating Confidence"
-              text="Confidence reflects rating uncertainty (σ) and matches played — not skill level. High (σ ≤ 6.3), Medium (σ ≤ 7.4), Low (σ > 7.4), or Provisional (< {provMin} rated matches)."
+              text="Confidence reflects rating uncertainty (σ) and matches played — not skill level. σ grows after time away from competition. High (σ ≤ {CONFIDENCE_HIGH_MAX_SIGMA.toFixed(1)}), Medium (σ ≤ {CONFIDENCE_MEDIUM_MAX_SIGMA.toFixed(1)}), Low (above that), or Provisional (< {provMin} rated matches)."
             />
           </h3>
           {#each doublesBreakdowns.teamB as { p, conf }}
@@ -1367,6 +1372,16 @@
         nameB={singlesContext.pB.name}
         pointsA={prediction.team_a_history}
         pointsB={prediction.team_b_history}
+        liveA={{
+          asOfDate: prediction.as_of_date,
+          ordinal: singlesContext.pA.ordinal,
+          sigma: singlesContext.pA.sigma,
+        }}
+        liveB={{
+          asOfDate: prediction.as_of_date,
+          ordinal: singlesContext.pB.ordinal,
+          sigma: singlesContext.pB.sigma,
+        }}
         h2hMarkers={h2hChartMarkers}
         label={ladderLabel}
       />

@@ -3,14 +3,14 @@ use axum::http::{Request, StatusCode};
 use chrono::{NaiveDate, Utc};
 use db::DatabaseSnapshot;
 use domain::{
-    Discipline, MatchRecord, MatchSource, MatchStatus, OpenSkillConfig, Player, SyncState,
-    Tournament, WinnerSide, us_central_date,
+    Discipline, MatchRecord, MatchSource, MatchStatus, OpenSkillConfig, Player, PlayerRating,
+    RatingSet, SyncState, Tournament, WinnerSide, us_central_date,
 };
-use ratings::replay_all;
+use ratings::{Rating, ordinal, replay_all};
 use serde_json::{Value, json};
 use server::{AppState, DateClock, RankingsCache, build_router, build_router_with_analytics};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use tower::ServiceExt;
 
 fn sample_app_state() -> AppState {
@@ -922,5 +922,106 @@ async fn endpoints_expose_as_of_date_and_roll_age_groups_at_us_central_midnight(
         .await;
         assert_eq!(pred["as_of_date"], date);
         assert_eq!(pred["team_a_players"][0]["age_group"], group);
+    }
+}
+
+/// Two USAB singles players with nearly equal ratings: player 1 leads but last played long
+/// before player 2.
+fn inactivity_cache() -> RankingsCache {
+    let base = sample_app_state();
+    let cache = base.cache.try_read().unwrap().clone();
+    let players: Vec<Player> = [1, 4].map(|id| cache.players[&id].clone()).into();
+    let cfg = OpenSkillConfig::default();
+    let rating = |player_id: i64, mu: f64, rank: i32, last: (i32, u32, u32)| PlayerRating {
+        rating_set: RatingSet::Usab,
+        discipline: Discipline::Singles,
+        player_id,
+        mu,
+        sigma: 5.0,
+        ordinal: ordinal(Rating::new(mu, 5.0), &cfg),
+        matches_played: 20,
+        wins: 15,
+        losses: 5,
+        last_match_date: NaiveDate::from_ymd_opt(last.0, last.1, last.2),
+        last_delta_ordinal: 4.0,
+        is_provisional: false,
+        rank_overall: rank,
+    };
+    RankingsCache::from_snapshot(
+        DatabaseSnapshot {
+            players,
+            tournaments: vec![],
+            matches: vec![],
+            overrides: vec![],
+            ratings: vec![
+                rating(1, 30.0, 1, (2026, 1, 10)),
+                rating(4, 29.5, 2, (2026, 6, 20)),
+            ],
+            history: vec![],
+            sync_state: SyncState::default(),
+        },
+        cfg,
+    )
+}
+
+#[tokio::test]
+async fn live_ratings_agree_across_endpoints_and_roll_over_without_rehydrating() {
+    let today = Arc::new(Mutex::new(NaiveDate::from_ymd_opt(2026, 1, 20).unwrap()));
+    let clock = Arc::clone(&today);
+    let state = AppState::new(Arc::new(inactivity_cache()), "2.0.0".into(), "test".into())
+        .with_clock(Arc::new(move || *clock.lock().unwrap()));
+    let app = build_router(state, Path::new("./nonexistent-dist"));
+
+    // (date, expected rank of player 1, whether player 1's rating has drifted)
+    for (date, rank, drifted) in [((2026, 1, 20), 1, false), ((2026, 7, 1), 2, true)] {
+        *today.lock().unwrap() = NaiveDate::from_ymd_opt(date.0, date.1, date.2).unwrap();
+
+        let (_, rankings) = get_json(&app, "/api/rankings?set=usab&discipline=singles").await;
+        let row = &rankings["items"][rank as usize - 1];
+        assert_eq!(row["player_id"], 1);
+        assert_eq!(row["rank_overall"], rank);
+        assert_eq!(row["mu"], 30.0);
+        assert_eq!(row["ordinal"].as_f64().unwrap() < 1799.0, drifted);
+        assert_eq!(row["sigma"].as_f64().unwrap() > 5.0, drifted);
+
+        let (_, detail) = get_json(&app, "/api/players/1").await;
+        let card = &detail["ratings"]["usab_singles"];
+        let (_, search) = get_json(
+            &app,
+            "/api/players/search?q=jordan&set=usab&discipline=singles",
+        )
+        .await;
+        let pred = post_predict(
+            &app,
+            json!({"set": "usab", "discipline": "singles", "team_a": [1], "team_b": [4]}),
+        )
+        .await;
+        let predicted = &pred["team_a_players"][0];
+        for other in [card, &search[0], predicted] {
+            assert_eq!(other["ordinal"], row["ordinal"]);
+            assert_eq!(other["sigma"], row["sigma"]);
+            assert_eq!(other["mu"], row["mu"]);
+        }
+        assert_eq!(card["rank_overall"], rank);
+        assert_eq!(predicted["rank_overall"], rank);
+
+        // Simulated stakes start from the live rating, so a win never costs points.
+        let stakes = &pred["rating_stakes"]["team_a"][0];
+        assert!(stakes["close_win_delta"].as_f64().unwrap() > 0.0);
+    }
+}
+
+#[test]
+fn live_snapshot_is_shared_within_a_day_and_matches_stored_ranks_without_decay() {
+    let cache = inactivity_cache();
+    let day = NaiveDate::from_ymd_opt(2026, 1, 20).unwrap();
+    let first = cache.live(day);
+    assert!(Arc::ptr_eq(&first, &cache.live(day)));
+    assert!(!Arc::ptr_eq(&first, &cache.live(day.succ_opt().unwrap())));
+    for (key, stored) in &cache.player_ratings {
+        let live = first.ratings[key];
+        assert_eq!(live.sigma.to_bits(), stored.sigma.to_bits());
+        assert_eq!(live.ordinal.to_bits(), stored.ordinal.to_bits());
+        assert_eq!(live.rank_overall, stored.rank_overall);
     }
 }

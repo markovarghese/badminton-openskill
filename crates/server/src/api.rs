@@ -1,4 +1,4 @@
-use crate::cache::RankingsCache;
+use crate::cache::{LiveSnapshot, RankingsCache};
 use axum::Json;
 use axum::extract::{FromRequest, FromRequestParts, Path, Query, Request, State};
 use axum::http::StatusCode;
@@ -315,16 +315,13 @@ pub async fn rankings_handler(
     let cache = state.snapshot().await;
     let as_of_date = state.as_of_date();
     let reference_year = as_of_date.year();
-    let empty_vec: Vec<i64> = Vec::new();
-    let ladder = cache
-        .ladders
-        .get(&(rating_set, discipline))
-        .unwrap_or(&empty_vec);
+    let live = cache.live(as_of_date);
 
     let mut total: usize = 0;
     let mut items: Vec<RankingRowDto> = Vec::with_capacity(page_size);
-    for &pid in ladder {
-        let Some(r) = cache.player_ratings.get(&(pid, rating_set, discipline)) else {
+    for &pid in live.ladder(rating_set, discipline) {
+        let key = (pid, rating_set, discipline);
+        let (Some(r), Some(now)) = (cache.player_ratings.get(&key), live.ratings.get(&key)) else {
             continue;
         };
         let Some(player) = cache.players.get(&pid) else {
@@ -379,7 +376,7 @@ pub async fn rankings_handler(
         total += 1;
         if matched_idx >= offset && items.len() < page_size {
             items.push(RankingRowDto {
-                rank_overall: r.rank_overall,
+                rank_overall: now.rank_overall,
                 filtered_rank: matched_idx + 1,
                 player_id: player.player_id,
                 player_key: player.stable_key(),
@@ -394,9 +391,9 @@ pub async fn rankings_handler(
                 country: player.country.clone(),
                 is_international: player.is_international,
                 is_provisional: r.is_provisional,
-                ordinal: r.ordinal,
+                ordinal: now.ordinal,
                 mu: r.mu,
-                sigma: r.sigma,
+                sigma: now.sigma,
                 matches_played: r.matches_played,
                 wins: r.wins,
                 losses: r.losses,
@@ -547,28 +544,27 @@ struct ResolvedRating {
     is_provisional: bool,
 }
 
+/// A player's live rating on a ladder, or their starting prior if they have no rated matches.
 fn resolve_player_rating(
     cache: &RankingsCache,
+    live: &LiveSnapshot,
     player: &domain::Player,
     set: RatingSet,
     disc: Discipline,
 ) -> ResolvedRating {
-    match cache.player_ratings.get(&(player.player_id, set, disc)) {
-        Some(pr) => ResolvedRating {
-            rating: Rating::new(pr.mu, pr.sigma),
-            ordinal: pr.ordinal,
-            rank_overall: Some(pr.rank_overall),
+    let key = (player.player_id, set, disc);
+    match cache.player_ratings.get(&key).zip(live.ratings.get(&key)) {
+        Some((pr, now)) => ResolvedRating {
+            rating: Rating::new(pr.mu, now.sigma),
+            ordinal: now.ordinal,
+            rank_overall: Some(now.rank_overall),
             matches_played: pr.matches_played,
             wins: pr.wins,
             losses: pr.losses,
             is_provisional: pr.is_provisional,
         },
         None => {
-            let base = if player.is_international {
-                Rating::international_prior(&cache.openskill_config)
-            } else {
-                Rating::default_newcomer(&cache.openskill_config)
-            };
+            let base = Rating::prior(player.is_international, &cache.openskill_config);
             ResolvedRating {
                 rating: base,
                 ordinal: ordinal(base, &cache.openskill_config),
@@ -654,28 +650,24 @@ async fn build_player_detail(
         .get(&player_id)
         .ok_or_else(|| ApiError::not_found(format!("player '{key_or_id}' not found")))?;
 
+    let live = cache.live(as_of_date);
     let card = |set: RatingSet, disc: Discipline| -> Option<RatingCardDto> {
-        let ladder_total = cache
-            .ladders
-            .get(&(set, disc))
-            .map(|v| v.len())
-            .unwrap_or(0);
-        cache
-            .player_ratings
-            .get(&(player_id, set, disc))
-            .map(|r| RatingCardDto {
-                ordinal: r.ordinal,
-                mu: r.mu,
-                sigma: r.sigma,
-                matches_played: r.matches_played,
-                wins: r.wins,
-                losses: r.losses,
-                is_provisional: r.is_provisional,
-                rank_overall: r.rank_overall,
-                ladder_total,
-                last_delta_ordinal: r.last_delta_ordinal,
-                last_match_date: r.last_match_date,
-            })
+        let key = (player_id, set, disc);
+        let r = cache.player_ratings.get(&key)?;
+        let now = live.ratings.get(&key)?;
+        Some(RatingCardDto {
+            ordinal: now.ordinal,
+            mu: r.mu,
+            sigma: now.sigma,
+            matches_played: r.matches_played,
+            wins: r.wins,
+            losses: r.losses,
+            is_provisional: r.is_provisional,
+            rank_overall: now.rank_overall,
+            ladder_total: live.ladder(set, disc).len(),
+            last_delta_ordinal: r.last_delta_ordinal,
+            last_match_date: r.last_match_date,
+        })
     };
 
     // Build small O(1) lookup tables for just this player's rating deltas
@@ -853,6 +845,7 @@ pub async fn player_search_handler(
             .to_ascii_lowercase();
 
     let cache = state.snapshot().await;
+    let live = cache.live(state.as_of_date());
     // Zero-allocation match check using precomputed `player_names_lower` + partial top-k selection.
     let mut candidates: Vec<(bool, f64, i64)> = cache
         .players
@@ -874,7 +867,7 @@ pub async fn player_search_handler(
                 }
                 lower.starts_with(&needle)
             };
-            let resolved = resolve_player_rating(&cache, p, rating_set, discipline);
+            let resolved = resolve_player_rating(&cache, &live, p, rating_set, discipline);
             Some((is_prefix, resolved.ordinal, p.player_id))
         })
         .collect();
@@ -894,7 +887,7 @@ pub async fn player_search_handler(
         .into_iter()
         .filter_map(|(_, _, pid)| {
             let p = cache.players.get(&pid)?;
-            let r = resolve_player_rating(&cache, p, rating_set, discipline);
+            let r = resolve_player_rating(&cache, &live, p, rating_set, discipline);
             Some(PlayerSearchItem {
                 player_id: p.player_id,
                 player_key: p.stable_key(),
@@ -1070,11 +1063,8 @@ pub async fn predict_handler(
     let cache = state.snapshot().await;
     let as_of_date = state.as_of_date();
     let reference_year = as_of_date.year();
-    let ladder_total = cache
-        .ladders
-        .get(&(req.set, req.discipline))
-        .map(|v| v.len())
-        .unwrap_or(0);
+    let live = cache.live(as_of_date);
+    let ladder_total = live.ladder(req.set, req.discipline).len();
 
     let resolve_team =
         |ids: &[i64]| -> Result<(Vec<Rating>, Vec<PredictPlayerBreakdown>), ApiError> {
@@ -1085,7 +1075,7 @@ pub async fn predict_handler(
                     .players
                     .get(&pid)
                     .ok_or_else(|| ApiError::not_found(format!("player {pid} not found")))?;
-                let r = resolve_player_rating(&cache, player, req.set, req.discipline);
+                let r = resolve_player_rating(&cache, &live, player, req.set, req.discipline);
                 ratings_vec.push(r.rating);
                 breakdowns.push(PredictPlayerBreakdown {
                     player_id: player.player_id,
@@ -1339,7 +1329,7 @@ pub async fn predict_handler(
             let Some(opp) = cache.players.get(&opp_id) else {
                 continue;
             };
-            let r = resolve_player_rating(&cache, opp, req.set, req.discipline);
+            let r = resolve_player_rating(&cache, &live, opp, req.set, req.discipline);
             common_opponents.push(CommonOpponentDto {
                 opponent: CommonOpponentInfo {
                     player_id: opp.player_id,

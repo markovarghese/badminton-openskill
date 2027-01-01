@@ -164,6 +164,12 @@
     ladderDefs.find((l) => l.key === selectedChart)?.label ?? ''
   );
 
+  let liveRating = $derived.by(() => {
+    const card = player ? getCard(player, selectedChart) : null;
+    if (!player || !card) return null;
+    return { asOfDate: player.as_of_date, ordinal: card.ordinal, sigma: card.sigma };
+  });
+
   let isUsabLadder = $derived(selectedChart.startsWith('usab_'));
   let showUsabDelta = $derived(showAllMatches || isUsabLadder);
   let showClubDelta = $derived(hasClubData && (showAllMatches || !isUsabLadder));
@@ -339,7 +345,7 @@
             <InfoTip
               align="left"
               label="About Skill and Uncertainty"
-              text="μ is estimated skill and σ is uncertainty (shrinks as more matches are played). Rating = 1500 + 20 × (μ − 3σ). Higher is stronger."
+              text="μ is estimated skill and σ is uncertainty (shrinks with matches played and grows after time away). Rating = 1500 + 20 × (μ − 3σ). Higher is stronger."
             />
           </div>
           <div class="rc-meta">
@@ -383,6 +389,7 @@
     <RatingChart
       points={getHistory(player, selectedChart)}
       label={selectedLadderLabel}
+      live={liveRating}
     />
   </div>
 

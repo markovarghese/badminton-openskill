@@ -1,12 +1,40 @@
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, NaiveDate, Utc};
 use db::DatabaseSnapshot;
 use domain::{
     Discipline, MatchRecord, MatchSource, MatchStatus, OpenSkillConfig, Player, PlayerRating,
     RatingHistoryPoint, RatingSet, SyncState, Tournament,
 };
-use ratings::apply_overrides_in_place;
+use ratings::{Rating, apply_inactivity_sigma_growth, apply_overrides_in_place, ordinal};
 use std::collections::{BTreeSet, HashMap};
+use std::sync::{Arc, PoisonError, RwLock};
 use tracing::warn;
+
+type LadderKey = (RatingSet, Discipline);
+
+/// A stored rating projected to a calendar day. `μ` does not change with inactivity.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LiveRating {
+    pub sigma: f64,
+    pub ordinal: f64,
+    pub rank_overall: i32,
+}
+
+/// Every rating and ladder order as of one US Central day, including inactivity growth.
+#[derive(Debug)]
+pub struct LiveSnapshot {
+    pub as_of_date: NaiveDate,
+    pub ratings: HashMap<(i64, RatingSet, Discipline), LiveRating>,
+    /// `player_id`s in rank order per `(RatingSet, Discipline)`.
+    pub ladders: HashMap<LadderKey, Vec<i64>>,
+}
+
+impl LiveSnapshot {
+    pub fn ladder(&self, set: RatingSet, discipline: Discipline) -> &[i64] {
+        self.ladders
+            .get(&(set, discipline))
+            .map_or(&[], Vec::as_slice)
+    }
+}
 
 #[derive(Debug)]
 pub struct RankingsCache {
@@ -18,8 +46,7 @@ pub struct RankingsCache {
     /// Number of active (non-nullified) club matches in `matches_by_id`.
     pub club_matches_count: usize,
     pub player_matches: HashMap<i64, Vec<i64>>,
-    /// Sorted `player_id`s per `(RatingSet, Discipline)` (avoids duplicating `PlayerRating` structs).
-    pub ladders: HashMap<(RatingSet, Discipline), Vec<i64>>,
+    /// Ratings as stored after each player's last match. Read endpoints use [`Self::live`].
     pub player_ratings: HashMap<(i64, RatingSet, Discipline), PlayerRating>,
     pub player_history: HashMap<(i64, RatingSet, Discipline), Vec<RatingHistoryPoint>>,
     pub facet_clubs: Vec<String>,
@@ -27,6 +54,7 @@ pub struct RankingsCache {
     pub sync_state: SyncState,
     pub openskill_config: OpenSkillConfig,
     pub loaded_at: DateTime<Utc>,
+    live: RwLock<Option<Arc<LiveSnapshot>>>,
 }
 
 impl RankingsCache {
@@ -134,24 +162,11 @@ impl RankingsCache {
             list.shrink_to_fit();
         }
 
-        let mut ladders_with_rank: HashMap<(RatingSet, Discipline), Vec<(i32, i64)>> =
-            HashMap::new();
-        let mut player_ratings: HashMap<(i64, RatingSet, Discipline), PlayerRating> =
-            HashMap::with_capacity(snap.ratings.len());
-        for r in snap.ratings {
-            ladders_with_rank
-                .entry((r.rating_set, r.discipline))
-                .or_default()
-                .push((r.rank_overall, r.player_id));
-            player_ratings.insert((r.player_id, r.rating_set, r.discipline), r);
-        }
-        let mut ladders: HashMap<(RatingSet, Discipline), Vec<i64>> = HashMap::new();
-        for (k, mut entries) in ladders_with_rank {
-            entries.sort_by_key(|&(rank, pid)| (rank, pid));
-            let mut ids: Vec<i64> = entries.into_iter().map(|(_, pid)| pid).collect();
-            ids.shrink_to_fit();
-            ladders.insert(k, ids);
-        }
+        let player_ratings: HashMap<(i64, RatingSet, Discipline), PlayerRating> = snap
+            .ratings
+            .into_iter()
+            .map(|r| ((r.player_id, r.rating_set, r.discipline), r))
+            .collect();
 
         let mut player_history: HashMap<(i64, RatingSet, Discipline), Vec<RatingHistoryPoint>> =
             HashMap::new();
@@ -188,7 +203,6 @@ impl RankingsCache {
             matches_by_id,
             club_matches_count,
             player_matches,
-            ladders,
             player_ratings,
             player_history,
             facet_clubs: clubs_set.into_iter().collect(),
@@ -196,6 +210,86 @@ impl RankingsCache {
             sync_state: snap.sync_state,
             openskill_config,
             loaded_at: now,
+            live: RwLock::new(None),
+        }
+    }
+
+    /// Ratings and ranks as of `as_of_date`. Computed on the first request of each day and
+    /// shared by all later ones, so the site rolls over at midnight without touching the DB.
+    pub fn live(&self, as_of_date: NaiveDate) -> Arc<LiveSnapshot> {
+        let is_current = |slot: &Option<Arc<LiveSnapshot>>| {
+            slot.as_ref()
+                .filter(|s| s.as_of_date == as_of_date)
+                .cloned()
+        };
+        let cached = is_current(&self.live.read().unwrap_or_else(PoisonError::into_inner));
+        if let Some(snapshot) = cached {
+            return snapshot;
+        }
+        let mut slot = self.live.write().unwrap_or_else(PoisonError::into_inner);
+        // Another request may have computed it while this one waited for the lock.
+        if let Some(snapshot) = is_current(&slot) {
+            return snapshot;
+        }
+        let snapshot = Arc::new(self.project_live(as_of_date));
+        *slot = Some(Arc::clone(&snapshot));
+        snapshot
+    }
+
+    fn project_live(&self, as_of_date: NaiveDate) -> LiveSnapshot {
+        let cfg = &self.openskill_config;
+        let mut ratings = HashMap::with_capacity(self.player_ratings.len());
+        let mut entries: HashMap<LadderKey, Vec<(f64, f64, i64)>> = HashMap::new();
+        for (&key, r) in &self.player_ratings {
+            let (player_id, set, discipline) = key;
+            let is_intl = self
+                .players
+                .get(&player_id)
+                .is_some_and(|p| p.is_international);
+            let live = apply_inactivity_sigma_growth(
+                Rating::new(r.mu, r.sigma),
+                Rating::prior(is_intl, cfg).sigma,
+                r.last_match_date,
+                as_of_date,
+                cfg,
+            );
+            let live_ordinal = ordinal(live, cfg);
+            ratings.insert(
+                key,
+                LiveRating {
+                    sigma: live.sigma,
+                    ordinal: live_ordinal,
+                    rank_overall: 0,
+                },
+            );
+            entries
+                .entry((set, discipline))
+                .or_default()
+                .push((live_ordinal, r.mu, player_id));
+        }
+
+        // Same ordering as replay: ordinal DESC, mu DESC, stable_key ASC.
+        let stable_key = |pid: i64| self.players.get(&pid).map(Player::stable_key);
+        let mut ladders = HashMap::with_capacity(entries.len());
+        for ((set, discipline), mut list) in entries {
+            list.sort_unstable_by(|a, b| {
+                b.0.total_cmp(&a.0)
+                    .then_with(|| b.1.total_cmp(&a.1))
+                    .then_with(|| stable_key(a.2).cmp(&stable_key(b.2)))
+            });
+            for (idx, &(_, _, pid)) in list.iter().enumerate() {
+                if let Some(r) = ratings.get_mut(&(pid, set, discipline)) {
+                    r.rank_overall = (idx + 1) as i32;
+                }
+            }
+            let ids = list.into_iter().map(|(_, _, pid)| pid).collect();
+            ladders.insert((set, discipline), ids);
+        }
+
+        LiveSnapshot {
+            as_of_date,
+            ratings,
+            ladders,
         }
     }
 

@@ -89,7 +89,9 @@
         <strong>μ</strong> (mu) is our estimate of a player's true skill, and <strong>σ</strong>
         (sigma) is uncertainty. Players with fewer than {provMin} rated matches show a
         <span class="badge badge-prov">Prov</span> badge and have higher uncertainty, so their
-        rating moves faster early on and stabilizes as they play more matches.
+        rating moves faster early on and stabilizes as they play more matches. After
+        {meta?.openskill.sigma_decay_grace_days ?? 30} days without a match, σ slowly grows again, so
+        a rating eases down during a break even though μ stays the same.
       </p>
     </div>
     <div>
@@ -122,7 +124,8 @@
         <div class="val-kpi-label">Pick Accuracy</div>
         <div class="val-kpi-value mono">{(mv.openskill_pick_accuracy * 100).toFixed(2)}%</div>
         <div class="val-kpi-cmp">
-          vs. {(mv.elo_pick_accuracy * 100).toFixed(2)}% Elo (K={mv.elo_best_k})
+          vs. {(mv.v1_openskill_pick_accuracy * 100).toFixed(2)}% v1.0.0 ·
+          {(mv.elo_pick_accuracy * 100).toFixed(2)}% Elo (K={mv.elo_best_k})
         </div>
       </div>
 
@@ -130,7 +133,7 @@
         <div class="val-kpi-label">Log-Loss (lower ↓)</div>
         <div class="val-kpi-value mono">{mv.openskill_log_loss.toFixed(4)}</div>
         <div class="val-kpi-cmp">
-          vs. {mv.stock_openskill_log_loss.toFixed(4)} stock · {mv.elo_log_loss.toFixed(4)} Elo
+          vs. {mv.v1_openskill_log_loss.toFixed(4)} v1.0.0 · {mv.elo_log_loss.toFixed(4)} Elo
         </div>
       </div>
 
@@ -138,7 +141,7 @@
         <div class="val-kpi-label">Calibration Error (ECE ↓)</div>
         <div class="val-kpi-value mono">{(mv.openskill_ece * 100).toFixed(2)}%</div>
         <div class="val-kpi-cmp">
-          vs. {(mv.stock_openskill_ece * 100).toFixed(2)}% stock · {(mv.elo_ece * 100).toFixed(2)}% Elo
+          vs. {(mv.v1_openskill_ece * 100).toFixed(2)}% v1.0.0 · {(mv.elo_ece * 100).toFixed(2)}% Elo
         </div>
       </div>
 
@@ -179,11 +182,22 @@
     </p>
     <p>
       Hyperparameters are empirically tuned for USAB junior badminton: match spread
-      <code>β = {(meta?.openskill.beta ?? 9.0).toFixed(2)}</code> calibrates win probabilities for
-      score-margin dispersion, pre-match dynamics
-      <code>τ = {(meta?.openskill.tau ?? 0.5).toFixed(2)}</code> keeps σ responsive as juniors
-      improve across seasons, and <code>limitSigma = {String(meta?.openskill.limit_sigma ?? true)}</code>
+      <code>β = {(meta?.openskill.beta ?? 8.0).toFixed(2)}</code> calibrates win probabilities for
+      score-margin dispersion, and <code>limitSigma = {String(meta?.openskill.limit_sigma ?? true)}</code>
       ensures winning a match never lowers a player's leaderboard ordinal.
+    </p>
+    <p>
+      <strong>Time away from play:</strong> Each match makes us more certain about a player, and time
+      without matches makes us less certain. After
+      {meta?.openskill.sigma_decay_grace_days ?? 30} days without a rated match, σ grows with each further day as
+      <code>√(σ² + {(meta?.openskill.sigma_decay_annual_tau ?? 6.0).toFixed(1)}² × years)</code>, up
+      to the newcomer value. The skill estimate μ never changes from inactivity, so the displayed
+      rating drifts down only because we are less sure of it, and the first matches back move it
+      faster. This replaces the fixed per-match <code>τ</code> used in v1.0.0.
+    </p>
+    <p>
+      <strong>Daily updates:</strong> Live ratings, ranks and junior age groups roll over at midnight
+      US Central Time{#if meta}{' '}(currently <span class="mono">{meta.as_of_date}</span>){/if}.
     </p>
     <p>
       <strong>Display Ordinal:</strong>
@@ -201,9 +215,9 @@
         clamped to <code>[0, 1]</code> so a best-of-3 winner with fewer total points is never inverted.
       </li>
       <li>
-        <strong>Dominance Threshold:</strong> Close wins (≤ ~25% point margin, e.g., 21–16 or 15–12)
+        <strong>Dominance Threshold:</strong> Close wins (≤ ~{Math.round((meta?.openskill.margin ?? 3.5) * 10)}% point margin, e.g., 21–14 or 15–10)
         apply a standard <code>1.0×</code> update. Dominant wins beyond
-        <code>margin = {meta?.openskill.margin ?? 2.5}</code> amplify μ logarithmically while keeping
+        <code>margin = {meta?.openskill.margin ?? 3.5}</code> amplify μ logarithmically while keeping
         σ unaffected.
       </li>
       <li>

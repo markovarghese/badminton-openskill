@@ -5,10 +5,18 @@
 <script lang="ts">
   import type { HistoryPoint } from '../lib/api';
   import { deltaClass, fmtDelta, fmtOrdinal } from '../lib/api';
+  import {
+    driftPoint,
+    parseDateMs,
+    pointsInTimeframe,
+    type DriftPoint,
+    type LiveRating,
+  } from '../lib/drift';
 
   interface Props {
     points: HistoryPoint[];
     label: string;
+    live?: LiveRating | null;
   }
 
   interface DailyPoint {
@@ -21,11 +29,16 @@
   interface ChartCoord {
     x: number;
     y: number;
-    ms: number;
     day: DailyPoint;
   }
 
-  let { points, label }: Props = $props();
+  interface DriftCoord {
+    x: number;
+    y: number;
+    drift: DriftPoint;
+  }
+
+  let { points, label, live = null }: Props = $props();
   const gradId = `areaGrad-${++chartSeq}`;
 
   type Timeframe = 'all' | '2y' | '1y' | '6m';
@@ -44,10 +57,6 @@
   const innerW = width - pad.left - pad.right;
   const innerH = height - pad.top - pad.bottom;
 
-  function parseDateMs(iso: string): number {
-    return Date.parse(`${iso}T00:00:00Z`);
-  }
-
   function formatShortDate(ms: number, includeDay = false): string {
     const d = new Date(ms);
     const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
@@ -57,8 +66,10 @@
     return `${months[d.getUTCMonth()]} '${String(d.getUTCFullYear()).slice(2)}`;
   }
 
+  let drift = $derived(driftPoint(points, live));
+
   let latestDateMs = $derived.by(() => {
-    let maxMs = 0;
+    let maxMs = drift?.ms ?? 0;
     for (const p of points) maxMs = Math.max(maxMs, parseDateMs(p.played_date));
     return maxMs || Date.now();
   });
@@ -72,7 +83,7 @@
     return d.getTime();
   });
 
-  let visiblePoints = $derived(points.filter((p) => parseDateMs(p.played_date) >= cutoffMs));
+  let visiblePoints = $derived(pointsInTimeframe(points, cutoffMs, drift));
 
   /** Collapse multiple matches played on the same date into end-of-day state + net day delta. */
   let dailyPoints = $derived.by(() => {
@@ -97,6 +108,7 @@
         minY: 1400,
         maxY: 1600,
         coords: [] as ChartCoord[],
+        driftCoord: null as DriftCoord | null,
         xTicks: [] as { x: number; label: string; anchor: 'start' | 'middle' | 'end' }[],
         yTicks: [] as { val: number; y: number }[],
       };
@@ -111,6 +123,11 @@
       maxMs = Math.max(maxMs, d.ms);
       minV = Math.min(minV, d.pt.ordinal_after);
       maxV = Math.max(maxV, d.pt.ordinal_after);
+    }
+    if (drift) {
+      maxMs = Math.max(maxMs, drift.ms);
+      minV = Math.min(minV, drift.ordinal);
+      maxV = Math.max(maxV, drift.ordinal);
     }
 
     const singleDate = minMs === maxMs;
@@ -130,9 +147,11 @@
     const coords: ChartCoord[] = dailyPoints.map((day) => ({
       x: toX(day.ms),
       y: toY(day.pt.ordinal_after),
-      ms: day.ms,
       day,
     }));
+    const driftCoord: DriftCoord | null = drift
+      ? { x: toX(drift.ms), y: toY(drift.ordinal), drift }
+      : null;
 
     const spanMs = axisMaxMs - axisMinMs;
     const includeDay = spanMs < 120 * 86400000;
@@ -164,7 +183,7 @@
       return { val, y: toY(val) };
     });
 
-    return { minY, maxY, coords, xTicks, yTicks };
+    return { minY, maxY, coords, driftCoord, xTicks, yTicks };
   });
 
   let polyline = $derived(stats.coords.map((c) => `${c.x.toFixed(1)},${c.y.toFixed(1)}`).join(' '));
@@ -178,16 +197,19 @@
     return `M ${first.x.toFixed(1)} ${base} ${segs} L ${last.x.toFixed(1)} ${base} Z`;
   });
 
-  let activeCoord = $derived(
-    hoveredIdx !== null && hoveredIdx < stats.coords.length
-      ? stats.coords[hoveredIdx]
-      : stats.coords.length > 0
-        ? stats.coords[stats.coords.length - 1]
-        : null
+  let lastMatch = $derived(stats.coords.at(-1));
+  let driftCoord = $derived(stats.driftCoord);
+
+  /** Everything the pointer and arrow keys can land on: match days, then "Today". */
+  let targets = $derived<(ChartCoord | DriftCoord)[]>(
+    driftCoord ? [...stats.coords, driftCoord] : stats.coords
   );
+  let hovered = $derived(hoveredIdx === null ? null : (targets[hoveredIdx] ?? null));
+  let active = $derived(hovered ?? targets.at(-1) ?? null);
+  let driftActive = $derived(hovered !== null && hovered === driftCoord);
 
   function scrubPointer(e: PointerEvent) {
-    const coords = stats.coords;
+    const coords = targets;
     if (coords.length === 0) return;
     const svg = e.currentTarget as SVGSVGElement;
     const rect = svg.getBoundingClientRect();
@@ -211,7 +233,7 @@
   }
 
   function onKeyScrub(e: KeyboardEvent) {
-    const len = stats.coords.length;
+    const len = targets.length;
     if (len === 0) return;
     if (e.key === 'ArrowLeft') {
       e.preventDefault();
@@ -241,19 +263,28 @@
     {/if}
   </div>
 
-  {#if activeCoord}
+  {#if active}
     <div class="chart-readout mono" aria-live="polite">
-      <span>{activeCoord.day.pt.played_date}</span>
-      {#if activeCoord.day.matchCount > 1}
-        <span class="match-count">({activeCoord.day.matchCount} matches)</span>
+      {#if 'drift' in active}
+        <span>Today ({active.drift.asOfDate} US Central)</span>
+        <span>· Rating <strong>{fmtOrdinal(active.drift.ordinal)}</strong></span>
+        <span class="readout-detail">
+          (σ {active.drift.sigma.toFixed(2)}, {fmtDelta(active.drift.change)} from inactivity since
+          {active.drift.lastMatchDate})
+        </span>
+      {:else}
+        <span>{active.day.pt.played_date}</span>
+        {#if active.day.matchCount > 1}
+          <span class="match-count">({active.day.matchCount} matches)</span>
+        {/if}
+        <span>· Rating <strong>{fmtOrdinal(active.day.pt.ordinal_after)}</strong></span>
+        <span class="readout-detail">
+          (μ {active.day.pt.mu_after.toFixed(2)} ± σ {active.day.pt.sigma_after.toFixed(2)},
+          <span class={deltaClass(active.day.dayDelta)}>
+            {fmtDelta(active.day.dayDelta)}
+          </span>)
+        </span>
       {/if}
-      <span>· Rating <strong>{fmtOrdinal(activeCoord.day.pt.ordinal_after)}</strong></span>
-      <span class="readout-detail">
-        (μ {activeCoord.day.pt.mu_after.toFixed(2)} ± σ {activeCoord.day.pt.sigma_after.toFixed(2)},
-        <span class={deltaClass(activeCoord.day.dayDelta)}>
-          {fmtDelta(activeCoord.day.dayDelta)}
-        </span>)
-      </span>
     </div>
   {/if}
 
@@ -297,10 +328,23 @@
         <polyline fill="none" stroke="#0f766e" stroke-width="2.5" stroke-linejoin="round" points={polyline} />
       {/if}
 
-      {#if hoveredIdx !== null && stats.coords[hoveredIdx]}
+      {#if driftCoord && lastMatch}
         <line
-          x1={stats.coords[hoveredIdx].x}
-          x2={stats.coords[hoveredIdx].x}
+          x1={lastMatch.x}
+          y1={lastMatch.y}
+          x2={driftCoord.x}
+          y2={driftCoord.y}
+          stroke="#64748b"
+          stroke-width="2"
+          stroke-dasharray="6 5"
+          class="drift-line"
+        />
+      {/if}
+
+      {#if hovered}
+        <line
+          x1={hovered.x}
+          x2={hovered.x}
           y1={pad.top}
           y2={pad.top + innerH}
           stroke="#94a3b8"
@@ -320,6 +364,26 @@
           class="chart-dot"
         />
       {/each}
+
+      {#if driftCoord}
+        <circle
+          cx={driftCoord.x}
+          cy={driftCoord.y}
+          r={driftActive ? 6 : 4.5}
+          fill="#ffffff"
+          stroke="#64748b"
+          stroke-width="2"
+          class="drift-today"
+        >
+          <title>
+            Today ({driftCoord.drift.asOfDate} US Central): rating {fmtOrdinal(
+              driftCoord.drift.ordinal
+            )}, {fmtDelta(driftCoord.drift.change)} from inactivity since {driftCoord.drift
+              .lastMatchDate}
+          </title>
+        </circle>
+        <text x={driftCoord.x} y={driftCoord.y - 11} text-anchor="end" class="axis-label">Today</text>
+      {/if}
 
       {#each stats.xTicks as xt}
         <text x={xt.x} y={height - 10} text-anchor={xt.anchor} class="axis-label">

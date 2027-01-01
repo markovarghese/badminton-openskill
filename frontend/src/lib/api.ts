@@ -16,6 +16,8 @@ export interface OpenSkillParams {
   international_mu: number;
   international_sigma: number;
   provisional_min_matches: number;
+  sigma_decay_annual_tau: number;
+  sigma_decay_grace_days: number;
 }
 
 export interface ModelValidationSummary {
@@ -26,6 +28,9 @@ export interface ModelValidationSummary {
   openskill_brier: number;
   openskill_pick_accuracy: number;
   openskill_ece: number;
+  v1_openskill_log_loss: number;
+  v1_openskill_pick_accuracy: number;
+  v1_openskill_ece: number;
   stock_openskill_log_loss: number;
   stock_openskill_ece: number;
   elo_best_k: number;
