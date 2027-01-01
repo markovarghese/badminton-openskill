@@ -534,8 +534,20 @@ async fn openskill_config_hash_auto_recomputes_on_change_and_skips_when_unchange
         .ordinal;
     assert_ne!(p1_stock_ord.to_bits(), p1_prod_ord.to_bits());
 
-    // 4. Subsequent check with production config is a no-op
-    let noop_prod = ensure_openskill_config_recomputed(&mut conn, &prod_cfg)
+    // 4. Upgrading v1.0.0 -> v2.0.0 is also detected and recomputed
+    let v2_cfg = OpenSkillConfig::production_v2_0_0();
+    let upgrade_run = ensure_openskill_config_recomputed(&mut conn, &v2_cfg)
+        .await
+        .expect("v2 config recompute");
+    assert!(upgrade_run.is_some());
+    let st3 = load_sync_state(&mut conn).await.unwrap();
+    assert_eq!(
+        st3.openskill_config_hash.as_deref(),
+        Some(v2_cfg.config_hash_sha256().as_str())
+    );
+
+    // 5. Subsequent check with production config is a no-op
+    let noop_prod = ensure_openskill_config_recomputed(&mut conn, &v2_cfg)
         .await
         .expect("noop prod check");
     assert!(noop_prod.is_none());

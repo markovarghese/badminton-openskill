@@ -2,11 +2,11 @@ use anyhow::{Result, anyhow};
 use chrono::NaiveDate;
 use clap::{Parser, Subcommand};
 use db::{DbConfig, DbConn, load_replay_inputs, run_migrations};
-use domain::{OpenSkillConfig, RatingSet, load_and_validate_csv_dir};
+use domain::{Discipline, OpenSkillConfig, RatingSet, load_and_validate_csv_dir, us_central_today};
 use ratings::{
     CalibrationFitReport, EvalMetrics, EvaluateOptions, EvaluationReport, OpenSkillSweepEntry,
-    SplitMetrics, TuningSweepReport, evaluate_walk_forward, fit_calibration_curves,
-    run_tuning_sweep,
+    RatingDistribution, SplitMetrics, TuningSweepReport, evaluate_walk_forward,
+    fit_calibration_curves, rating_distributions, replay_ratings_in_place, run_tuning_sweep,
 };
 use server::{ServerConfig, run_server};
 use std::path::PathBuf;
@@ -436,6 +436,22 @@ async fn main() -> Result<()> {
                 &eval_opts,
             );
 
+            let (player_ratings, _) = replay_ratings_in_place(
+                &inputs.players,
+                &mut inputs.matches.clone(),
+                &inputs.overrides,
+                &cfg,
+            );
+            let as_of = us_central_today();
+            let distributions = rating_distributions(
+                &inputs.players,
+                &player_ratings,
+                rating_set,
+                Discipline::Singles,
+                as_of,
+                &cfg,
+            );
+
             if compare_wl {
                 let mut wl_cfg = cfg.clone();
                 wl_cfg.margin = None;
@@ -460,9 +476,17 @@ async fn main() -> Result<()> {
                     print_eval_report("Pure W/L Baseline (no margin)", &wl_report);
                 }
             } else if json {
-                println!("{}", serde_json::to_string_pretty(&report)?);
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "evaluation": report,
+                        "as_of_date": as_of,
+                        "singles_rating_distribution": distributions,
+                    }))?
+                );
             } else {
                 print_eval_report("Walk-Forward Evaluation", &report);
+                print_rating_distributions(as_of, &distributions);
             }
         }
     }
@@ -528,6 +552,31 @@ fn print_eval_report(title: &str, r: &EvaluationReport) {
     }
 }
 
+fn print_rating_distributions(as_of: NaiveDate, groups: &[RatingDistribution]) {
+    for g in groups {
+        println!(
+            "\nSingles ratings as of {as_of}, {} (n={}, {:.1}% at prior sigma):",
+            g.group,
+            g.players,
+            g.share_at_prior_sigma * 100.0
+        );
+        println!(
+            "{:<14} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8}",
+            "", "p05", "p10", "p25", "p50", "p75", "p90", "p95", "p99", "max"
+        );
+        for (name, p) in [
+            ("Stored sigma", &g.stored_sigma),
+            ("Live sigma", &g.live_sigma),
+            ("Live ordinal", &g.live_ordinal),
+        ] {
+            println!(
+                "{:<14} {:>8.2} {:>8.2} {:>8.2} {:>8.2} {:>8.2} {:>8.2} {:>8.2} {:>8.2} {:>8.2}",
+                name, p.p05, p.p10, p.p25, p.p50, p.p75, p.p90, p.p95, p.p99, p.max
+            );
+        }
+    }
+}
+
 fn print_sweep_row(label: &str, val: &EvalMetrics, test: &EvalMetrics) {
     println!(
         "{:<52} {:>9.5} {:>9.5} {:>7.2}% {:>9.5} | {:>9.5} {:>9.5} {:>7.2}% {:>9.5}",
@@ -567,6 +616,11 @@ fn print_slices(title: &str, slices: impl Fn(&SplitMetrics) -> EvalMetrics, r: &
             &r.v1_baseline.label,
             &r.v1_baseline.validation,
             &r.v1_baseline.test,
+        ),
+        (
+            &r.v2_production.label,
+            &r.v2_production.validation,
+            &r.v2_production.test,
         ),
         (&top.label, &top.validation, &top.test),
     ] {
@@ -612,7 +666,7 @@ fn print_tuning_report(r: &TuningSweepReport) {
             print_sweep_row(&e.label, &e.validation.overall, &e.test.overall);
         }
     };
-    print_entries(&mut [&r.stock_baseline, &r.v1_baseline].into_iter());
+    print_entries(&mut [&r.stock_baseline, &r.v1_baseline, &r.v2_production].into_iter());
 
     println!("\n--- Single-Axis Sweeps Around v1.0.0 ---");
     print_entries(&mut r.axis_sweeps.iter());
@@ -627,7 +681,7 @@ fn print_tuning_report(r: &TuningSweepReport) {
     print_entries(&mut r.linear_growth_diagnostics.iter());
     print_entries(&mut r.best_limit_sigma_false_diagnostic.iter());
 
-    println!("\n--- Slices: best Elo, stock, v1.0.0, top candidate ---");
+    println!("\n--- Slices: best Elo, stock, v1.0.0, v2.0.0, top candidate ---");
     print_slices("Overall", |s| s.overall.clone(), r);
     print_slices("Singles", |s| s.singles.clone(), r);
     print_slices("Doubles", |s| s.doubles.clone(), r);
@@ -640,8 +694,11 @@ fn print_tuning_report(r: &TuningSweepReport) {
     print_slices("Gap >=365d", |s| s.comeback_gaps.ge_365d.clone(), r);
 
     println!("\n=== Decision Rule (SPEC Section 10.2.3) ===");
-    println!("Adopt new config: {}", r.decision.adopt_new_config);
-    println!("Selected: {}", r.decision.selected_label);
+    println!(
+        "Production v2.0.0 meets all gates on validation and test: {}",
+        r.v2_meets_all_gates
+    );
+    println!("Automatic selection: {}", r.decision.selected_label);
     println!("{}", r.decision.reason);
 }
 

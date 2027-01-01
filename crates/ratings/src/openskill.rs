@@ -710,11 +710,47 @@ mod tests {
     }
 
     #[test]
+    fn production_v2_0_0_is_default_and_winning_never_lowers_ordinal() {
+        let v2 = OpenSkillConfig::production_v2_0_0();
+        assert_eq!(OpenSkillConfig::default(), v2);
+        assert_eq!((v2.margin, v2.beta, v2.tau), (Some(3.5), 8.0, 0.0));
+        assert_eq!(v2.sigma_decay_annual_tau, 6.0);
+        assert_eq!(v2.sigma_decay_grace_days, 30);
+        assert!(v2.limit_sigma);
+        assert_ne!(
+            v2.config_hash_sha256(),
+            OpenSkillConfig::production_v1_0_0().config_hash_sha256()
+        );
+
+        let last = NaiveDate::from_ymd_opt(2025, 1, 1).unwrap();
+        let back = NaiveDate::from_ymd_opt(2026, 1, 1).unwrap();
+        for (mu, sigma) in [(36.0, 5.0), (25.0, 7.0), (15.0, 8.0)] {
+            let rested = apply_inactivity_sigma_growth(
+                Rating::new(mu, sigma),
+                v2.sigma,
+                Some(last),
+                back,
+                &v2,
+            );
+            assert!(rested.sigma > sigma && rested.sigma <= v2.sigma);
+            let out = rate_plackett_luce(
+                &[vec![rested], vec![Rating::new(20.0, 6.0)]],
+                &[1, 2],
+                None,
+                &v2,
+            );
+            assert!(out[0][0].sigma <= rested.sigma);
+            assert!(ordinal(out[0][0], &v2) >= ordinal(rested, &v2));
+        }
+    }
+
+    #[test]
     fn production_v1_0_0_config_invariants_and_hash_distinct_from_stock() {
-        let prod = OpenSkillConfig::default();
+        let prod = OpenSkillConfig::production_v1_0_0();
         let stock = OpenSkillConfig::stock_v5_2_0();
 
-        assert_eq!(prod, OpenSkillConfig::production_v1_0_0());
+        assert_eq!(prod.sigma_decay_annual_tau, 0.0);
+        assert_eq!(stock.sigma_decay_annual_tau, 0.0);
         assert_eq!(prod.beta, 9.0);
         assert_eq!(prod.tau, 0.5);
         assert_eq!(prod.margin, Some(2.5));

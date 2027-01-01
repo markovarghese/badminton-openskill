@@ -536,6 +536,22 @@ impl OpenSkillConfig {
         }
     }
 
+    /// Production v2.0.0 hyperparameters from the Milestone 3 study (`docs/TUNING_REPORT.md`).
+    /// Uncertainty grows with calendar time away from play instead of by a fixed `tau` per match:
+    /// - `tau = 0.0`, `sigma_decay_annual_tau = 6.0`, `sigma_decay_grace_days = 30`
+    /// - `margin = Some(3.5)`, `beta = 8.0` (re-tuned jointly with the growth parameters)
+    /// - international prior unchanged from v1.0.0
+    pub fn production_v2_0_0() -> Self {
+        Self {
+            margin: Some(3.5),
+            beta: 8.0,
+            tau: 0.0,
+            sigma_decay_annual_tau: 6.0,
+            sigma_decay_grace_days: 30,
+            ..Self::production_v1_0_0()
+        }
+    }
+
     /// Deterministic SHA-256 fingerprint of all rating hyperparameters so server startup
     /// can detect config changes and trigger an automatic recomputation.
     pub fn config_hash_sha256(&self) -> String {
@@ -577,6 +593,6 @@ impl OpenSkillConfig {
 
 impl Default for OpenSkillConfig {
     fn default() -> Self {
-        Self::production_v1_0_0()
+        Self::production_v2_0_0()
     }
 }

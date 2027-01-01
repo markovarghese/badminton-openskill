@@ -144,6 +144,9 @@ pub struct TuningSweepReport {
     pub elo_baselines: Vec<EloSweepEntry>,
     pub stock_baseline: OpenSkillSweepEntry,
     pub v1_baseline: OpenSkillSweepEntry,
+    /// The adopted production config, and whether it meets the gates on both windows.
+    pub v2_production: OpenSkillSweepEntry,
+    pub v2_meets_all_gates: bool,
     pub axis_sweeps: Vec<OpenSkillSweepEntry>,
     pub joint_candidates: Vec<OpenSkillSweepEntry>,
     /// Alternative growth law (`σ` linear in days) applied to the best joint candidate.
@@ -726,7 +729,7 @@ fn joint_grid_specs(v1: &OpenSkillConfig) -> Vec<SweepSpec> {
     for margin in [2.5, 3.0, 3.5, 4.0, 5.0] {
         for beta in [6.0, 7.0, 7.5, 8.0, 8.5, 9.0, 10.0] {
             for tau in [0.0, 0.25, 0.5] {
-                for annual_tau in [3.0, 4.0, 6.0, 8.0, 10.0, 12.0, 16.0] {
+                for annual_tau in [3.0, 4.0, 5.0, 6.0, 8.0, 10.0, 12.0, 16.0] {
                     for grace in [0, 14, 30, 45, 60, 90] {
                         for (imu, isig) in [v1_intl, (32.0, 6.0)] {
                             let cfg = OpenSkillConfig {
@@ -753,23 +756,36 @@ fn joint_grid_specs(v1: &OpenSkillConfig) -> Vec<SweepSpec> {
     specs
 }
 
+const MIN_LOG_LOSS_GAIN: f64 = 0.002;
+
+/// Overall Log-Loss gain and ECE change of a candidate relative to a baseline on one window.
+#[derive(Clone, Copy)]
+struct AdoptionGates {
+    log_loss_gain: f64,
+    ece_delta: f64,
+}
+
+impl AdoptionGates {
+    fn compare(base: &SplitMetrics, candidate: &SplitMetrics) -> Self {
+        Self {
+            log_loss_gain: base.overall.log_loss - candidate.overall.log_loss,
+            ece_delta: candidate.overall.ece - base.overall.ece,
+        }
+    }
+
+    fn pass(self) -> bool {
+        self.log_loss_gain >= MIN_LOG_LOSS_GAIN && self.ece_delta <= 1e-9
+    }
+}
+
 /// Apply the Section 10.2.3 adoption rule. `candidates` must be sorted by validation Log-Loss.
 ///
 /// As in the v1.0.0 study, the single best candidate that meets the gates on validation is
 /// selected first, and only that one is then checked against the same gates on the held-out
 /// test window. A failure there rejects it without trying the next candidate.
 fn decide_adoption(v1: &OpenSkillSweepEntry, candidates: &[OpenSkillSweepEntry]) -> TuningDecision {
-    const MIN_LOG_LOSS_GAIN: f64 = 0.002;
-    let gain_and_ece_delta = |base: &SplitMetrics, cand: &SplitMetrics| {
-        (
-            base.overall.log_loss - cand.overall.log_loss,
-            cand.overall.ece - base.overall.ece,
-        )
-    };
-    let passes = |(gain, ece_delta): (f64, f64)| gain >= MIN_LOG_LOSS_GAIN && ece_delta <= 1e-9;
-
     let Some(selected) = candidates.iter().find(|c| {
-        c.config.limit_sigma && passes(gain_and_ece_delta(&v1.validation, &c.validation))
+        c.config.limit_sigma && AdoptionGates::compare(&v1.validation, &c.validation).pass()
     }) else {
         return TuningDecision {
             adopt_new_config: false,
@@ -783,22 +799,22 @@ fn decide_adoption(v1: &OpenSkillSweepEntry, candidates: &[OpenSkillSweepEntry])
         };
     };
 
-    let val = gain_and_ece_delta(&v1.validation, &selected.validation);
-    let test = gain_and_ece_delta(&v1.test, &selected.test);
-    let adopt = passes(test);
+    let val = AdoptionGates::compare(&v1.validation, &selected.validation);
+    let test = AdoptionGates::compare(&v1.test, &selected.test);
+    let adopt = test.pass();
     let winner = if adopt { selected } else { v1 };
     let verdict = if adopt { "Adopted" } else { "Rejected" };
     TuningDecision {
         adopt_new_config: adopt,
         selected_label: winner.label.clone(),
         selected_config: winner.config.clone(),
-        val_log_loss_gain_vs_v1: val.0,
-        test_log_loss_gain_vs_v1: test.0,
-        val_ece_delta_vs_v1: val.1,
-        test_ece_delta_vs_v1: test.1,
+        val_log_loss_gain_vs_v1: val.log_loss_gain,
+        test_log_loss_gain_vs_v1: test.log_loss_gain,
+        val_ece_delta_vs_v1: val.ece_delta,
+        test_ece_delta_vs_v1: test.ece_delta,
         reason: format!(
             "{verdict} '{}', the best candidate meeting the validation gates. Log-Loss gain over v1.0.0: {:+.5} validation, {:+.5} test (both must be >= {MIN_LOG_LOSS_GAIN}). ECE change: {:+.5} validation, {:+.5} test (neither may increase).",
-            selected.label, val.0, test.0, val.1, test.1
+            selected.label, val.log_loss_gain, test.log_loss_gain, val.ece_delta, test.ece_delta
         ),
     }
 }
@@ -865,6 +881,15 @@ pub fn run_tuning_sweep(
         v1_cfg.clone(),
     ));
 
+    let v2_production = eval_os(&SweepSpec::new(
+        "Production v2.0.0",
+        "production",
+        OpenSkillConfig::production_v2_0_0(),
+    ));
+    let v2_meets_all_gates = v2_production.config.limit_sigma
+        && AdoptionGates::compare(&v1_baseline.validation, &v2_production.validation).pass()
+        && AdoptionGates::compare(&v1_baseline.test, &v2_production.test).pass();
+
     let axis_sweeps = parallel_map(&single_axis_specs(&v1_cfg), eval_os);
     let mut joint_candidates = parallel_map(&joint_grid_specs(&v1_cfg), eval_os);
     joint_candidates.sort_by(|a, b| {
@@ -913,6 +938,8 @@ pub fn run_tuning_sweep(
         elo_baselines,
         stock_baseline,
         v1_baseline,
+        v2_production,
+        v2_meets_all_gates,
         axis_sweeps,
         joint_candidates,
         linear_growth_diagnostics,
