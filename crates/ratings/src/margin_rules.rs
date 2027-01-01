@@ -11,7 +11,7 @@ use crate::evaluate::{
     prepare_rated_matches,
 };
 use crate::openskill::{Rating, apply_inactivity_sigma_growth, phi_major, rate_plackett_luce};
-use chrono::NaiveDate;
+use chrono::{Datelike, NaiveDate};
 use domain::{
     Discipline, MatchOverride, MatchRecord, MatchStatus, OpenSkillConfig, Player, RatingSet,
     ScoringFormat, WinnerSide, parse_score,
@@ -19,8 +19,12 @@ use domain::{
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
+mod locked;
 mod round2;
+mod round3;
+pub use locked::*;
 pub use round2::*;
+pub use round3::*;
 
 const MIN_VARIANCE: f64 = 0.005;
 const MIN_SLOPE: f64 = 1e-4;
@@ -1075,6 +1079,11 @@ impl Experiment {
 
 /// 95% percentile interval for the mean gain, resampling whole groups of `(sum, count)`.
 fn bootstrap(groups: &[(f64, usize)]) -> ConfidenceInterval {
+    bootstrap_at(groups, 25)
+}
+
+/// As [`bootstrap`], leaving `tail` thousandths out on each side.
+fn bootstrap_at(groups: &[(f64, usize)], tail: usize) -> ConfidenceInterval {
     let mean_of = |sum: f64, n: usize| if n == 0 { 0.0 } else { sum / n as f64 };
     let (sum, n) = groups
         .iter()
@@ -1109,8 +1118,8 @@ fn bootstrap(groups: &[(f64, usize)]) -> ConfidenceInterval {
     means.sort_by(f64::total_cmp);
     ConfidenceInterval {
         mean: mean_of(sum, n),
-        low: means[BOOTSTRAP_SAMPLES * 25 / 1000],
-        high: means[BOOTSTRAP_SAMPLES * 975 / 1000 - 1],
+        low: means[BOOTSTRAP_SAMPLES * tail / 1000],
+        high: means[BOOTSTRAP_SAMPLES * (1000 - tail) / 1000 - 1],
     }
 }
 

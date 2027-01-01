@@ -58,7 +58,7 @@ pub struct Round2Result {
 }
 
 /// Round 1's selected rule C.
-fn round1_c() -> MarginRuleConfig {
+pub(super) fn round1_c() -> MarginRuleConfig {
     let mut c = MarginRuleConfig::spec_default(MarginRule::C);
     c.base.beta = 5.0;
     c.lambda = 1.5;
@@ -97,7 +97,7 @@ impl Point {
     }
 }
 
-fn experiment(
+pub(super) fn experiment(
     players: &[Player],
     matches: &[MatchRecord],
     overrides: &[MatchOverride],
@@ -169,7 +169,7 @@ impl Experiment {
     }
 
     /// Mean validation Log-Loss for singles and doubles.
-    fn by_discipline(&self, f: &Fitted) -> [f64; 2] {
+    pub(super) fn by_discipline(&self, f: &Fitted) -> [f64; 2] {
         let (mut sum, mut n) = ([0.0; 2], [0usize; 2]);
         for s in &f.val {
             let p = phi_major(f.gamma[s.discipline] * s.z(f.config.base.beta));
@@ -192,7 +192,7 @@ impl Experiment {
     }
 }
 
-fn describe(exp: &Experiment, name: String, config: &MarginRuleConfig) -> Round2Config {
+pub(super) fn describe(exp: &Experiment, name: String, config: &MarginRuleConfig) -> Round2Config {
     let f = exp.fit(config);
     let row = exp.row(&f);
     let production = OpenSkillConfig::production_v2_0_0();
@@ -424,7 +424,7 @@ fn median(mut v: Vec<f64>) -> f64 {
     }
 }
 
-fn doubles_slots(exp: &Experiment) -> Vec<bool> {
+pub(super) fn doubles_slots(exp: &Experiment) -> Vec<bool> {
     let mut out = vec![false; exp.data.is_intl.len()];
     for m in &exp.data.matches {
         for &slot in m.a.iter().chain(&m.b) {
@@ -435,7 +435,7 @@ fn doubles_slots(exp: &Experiment) -> Vec<bool> {
 }
 
 /// Score a config with its stored constants on the matches from `from` up to index `until`.
-fn score(
+pub(super) fn score(
     exp: &Experiment,
     c: &Round2Config,
     until: usize,

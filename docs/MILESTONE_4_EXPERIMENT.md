@@ -6,6 +6,8 @@
 
 **Round 2 ([Section 9](#9-round-2-slower-σ-shrinkage)) did not produce a config to adopt.** Its best config on validation fails badly on test.
 
+**Round 3 ([Section 10](#10-round-3-the-blend-and-three-locked-versions)) locked three versions** to be judged once, on matches played after 2027-01-01.
+
 **Not settled yet:** the club simulation has to be rerun with these constants. The USAB data has no near-daily opponents, so it cannot test that case.
 
 ## 1. Against the pass marks
@@ -263,3 +265,98 @@ cargo run --release --bin badminton-openskill -- tune-margin-round2 --score docs
 ```
 
 Round 1's command still gives its published validation results with the round 2 code, to within 2e-14.
+
+## 10. Round 3: the blend, and three locked versions
+
+Plan and choice rule, committed before any result: [SPEC Section 11.9](SPEC.md). Everything here uses 2021–2024 only. The blend was **not** scored on 2025–2026, and that split is retired.
+
+**Result:** the choice rule picks **`tau = 0.75`**, `λ = 1.7`. It gains 0.047 over today's rule on validation, a little more than round 1. It is now locked with round 1's rule C and round 2's `tau = 0.8`, to be judged on matches played after 2027-01-01 ([SPEC Section 11.10](SPEC.md)).
+
+| Rule | λ | Log-Loss | Gain over today (95% by match day) | Gain 2021–22 | Gain 2023–24 | Accuracy | ECE | ECE singles | ECE doubles | ECE repeat pairs |
+|---|---:|---:|---|---:|---:|---:|---:|---:|---:|---:|
+| today (v2.0.0) | – | `0.48095` | – | `+0.0000` | `+0.0000` | `76.80%` | `0.01492` | `0.0072` | `0.0309` | `0.0056` |
+| round 1 C | 1.5 | `0.43777` | `+0.0432` (`+0.0394` to `+0.0473`) | `+0.0416` | `+0.0438` | `79.24%` | `0.01425` | `0.0291` | `0.0168` | `0.0327` |
+| round 2, tau 0.8 | 0.72 / 0.53 | `0.40700` | `+0.0739` (`+0.0677` to `+0.0807`) | `+0.0680` | `+0.0763` | `80.70%` | `0.00902` | `0.0108` | `0.0096` | `0.0093` |
+| blend tau=0 | 1.9 | `0.43310` | `+0.0479` (`+0.0436` to `+0.0525`) | `+0.0477` | `+0.0479` | `79.37%` | `0.01090` | `0.0124` | `0.0091` | `0.0151` |
+| blend tau=0.3 | 1.8 | `0.43316` | `+0.0478` (`+0.0436` to `+0.0523`) | `+0.0476` | `+0.0479` | `79.38%` | `0.01064` | `0.0124` | `0.0087` | `0.0157` |
+| blend tau=0.5 | 1.8 | `0.43350` | `+0.0475` (`+0.0431` to `+0.0520`) | `+0.0476` | `+0.0474` | `79.38%` | `0.01005` | `0.0114` | `0.0085` | `0.0144` |
+| **blend tau=0.75** | 1.7 | `0.43433` | `+0.0466` (`+0.0422` to `+0.0511`) | `+0.0470` | `+0.0465` | `79.37%` | `0.00988` | `0.0116` | `0.0079` | `0.0119` |
+| blend tau=1 | 1.6 | `0.43558` | `+0.0454` (`+0.0410` to `+0.0498`) | `+0.0458` | `+0.0452` | `79.27%` | `0.00956` | `0.0109` | `0.0081` | `0.0105` |
+| blend tau=1.25 | 1.6 | `0.43701` | `+0.0439` (`+0.0395` to `+0.0484`) | `+0.0447` | `+0.0436` | `79.12%` | `0.00918` | `0.0101` | `0.0081` | `0.0109` |
+| blend tau=1.5 | 1.5 | `0.43852` | `+0.0424` (`+0.0380` to `+0.0469`) | `+0.0429` | `+0.0423` | `79.01%` | `0.00854` | `0.0100` | `0.0080` | `0.0091` |
+| blend tau=2 | 1.5 | `0.44155` | `+0.0394` (`+0.0348` to `+0.0442`) | `+0.0398` | `+0.0392` | `78.73%` | `0.00826` | `0.0103` | `0.0085` | `0.0053` |
+| blend tau=2.5 | 1.2 / 1.6 | `0.44282` | `+0.0381` (`+0.0337` to `+0.0428`) | `+0.0370` | `+0.0386` | `78.70%` | `0.00797` | `0.0100` | `0.0066` | `0.0069` |
+| blend tau=3 | 1.2 / 1.6 | `0.44395` | `+0.0370` (`+0.0324` to `+0.0418`) | `+0.0359` | `+0.0374` | `78.70%` | `0.00933` | `0.0116` | `0.0066` | `0.0065` |
+
+| Rule | Favorites over 99% | Upsets | Expected | Most by chance | Ratio | Median `σ`, singles / doubles | Winners whose rating fell | Median / largest drop |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| today (v2.0.0) | 2,278 | 40 | 7.5 | 12.0 | `5.32` | `7.84` / `7.83` | `0.0%` | `0` / `0` |
+| round 1 C | 2,659 | 16 | 7.8 | 12.4 | `2.04` | `4.50` / `5.76` | `16.8%` | `8` / `168` |
+| round 2, tau 0.8 | 3,904 | 17 | 10.6 | 15.9 | `1.61` | `1.32` / `1.84` | `31.3%` | `47` / `258` |
+| blend tau=0 | 2,746 | 17 | 8.6 | 13.5 | `1.97` | `4.55` / `5.86` | `20.8%` | `10` / `199` |
+| blend tau=0.3 | 2,738 | 17 | 8.7 | 13.5 | `1.95` | `4.58` / `5.92` | `20.9%` | `10` / `207` |
+| blend tau=0.5 | 2,718 | 17 | 8.6 | 13.4 | `1.97` | `4.66` / `6.07` | `22.1%` | `11` / `217` |
+| **blend tau=0.75** | 2,679 | 16 | 8.6 | 13.4 | `1.86` | `4.82` / `6.30` | `22.7%` | `12` / `233` |
+| blend tau=1 | 2,637 | 15 | 8.6 | 13.4 | `1.74` | `5.02` / `6.63` | `23.1%` | `13` / `246` |
+| blend tau=1.25 | 2,603 | 20 | 8.6 | 13.4 | `2.32` | `5.28` / `7.03` | `24.0%` | `14` / `261` |
+| blend tau=1.5 | 2,521 | 20 | 8.3 | 13.0 | `2.42` | `5.54` / `7.41` | `23.9%` | `15` / `268` |
+| blend tau=2 | 2,426 | 20 | 7.9 | 12.5 | `2.53` | `6.19` / `8.01` | `24.9%` | `16` / `291` |
+| blend tau=2.5 | 2,386 | 19 | 7.8 | 12.4 | `2.42` | `6.80` / `8.06` | `24.7%` | `16` / `309` |
+| blend tau=3 | 2,366 | 18 | 7.8 | 12.4 | `2.31` | `7.41` / `8.06` | `25.1%` | `17` / `292` |
+
+Two values of `λ` are singles / doubles. Drops are in points that mean what they do today.
+
+### How the choice rule applied
+
+1. **Marks:** every blend passes.
+2. **Overconfidence:** every blend fails, and so does today's rule (40 upsets where 7.5 were expected). The fallback written down in advance therefore applied: a ratio no higher than today's. Every blend passes that.
+3. **Getting worse over time:** every blend passes.
+4. **`tau` of at least 0.5**, then the largest within 0.001 of the best Log-Loss (`0.43350` at `tau = 0.5`): **`tau = 0.75`** at `0.43433`. `tau = 1.0`, the simulation's favorite, is at `0.43558`, just too far.
+
+The rule was followed without changes. **Checks 2 and 3 turned out weak:** round 2's `tau = 0`, which failed badly on test, would have passed the fallback (ratio 3.38) and check 3. They would not have caught that failure. Holding the scale fixed is what separates the blend from it.
+
+### How fast a wrong rating recovers
+
+The rating of 128 players was made 200 points too low at the start of 2023. Median share of the error still left:
+
+| Rule | After 10 matches | After 20 matches |
+|---|---:|---:|
+| today (v2.0.0) | 67% | 47% |
+| round 1 C | 48% | 29% |
+| **blend, `tau = 0.75`** | 42% | 23% |
+| round 2, `tau = 0.8` | 40% | 20% |
+| round 2, `tau = 0` | 46% | 25% |
+
+111 of them had played 20 matches by the end of 2024. Round 2's `tau = 0` recovers normally from an error of this size, so this does not measure the rarer, larger errors that made it fail.
+
+### The blend's constants
+
+`beta = 5`, starting `μ = 25`, starting `σ = 25/3`, `κ = 0.0001`, `tau = 0.75`, `λ = 1.7`, yearly growth 6 after 30 days, `E(z) = a (2Φ(bz) − 1)`, `V(z) = max(0.005, v0 + v1 z²)`, `p = Φ(γz)`. 15-point matches use the same curves.
+
+| | a | b | v0 | v1 | γ | Points per `μ` |
+|---|---:|---:|---:|---:|---:|---:|
+| Singles | `0.7079144129954619` | `0.44108777007728805` | `0.07530880857157596` | `-0.0038374167984521683` | `0.861378487259771` | `28.442312624013926` |
+| Doubles | `0.6786681431656778` | `0.3310513682596211` | `0.06317718274562809` | `-0.001826234437185698` | `0.6752667596584776` | `19.222149820088198` |
+
+### Checks
+
+- Round 1's config run through the round 3 code gives its published result, to within 2e-16.
+- A separate Python version gives the same validation Log-Loss for all four locked rules, to within 0.00007.
+- `judge-locked-rules` reports 0 scored matches today. `--check` confirms all four rules on 2021–2024.
+
+### The 10 club matches in the local database
+
+They are test data: the sample rows that the first version of the app shipped in `data/club_matches.csv` (commit `0e8d169`), removed in `6170c74`. The next import marked them as nullified. They have no rating history, and rounds 1 to 3 use USAB matches only, so they reached none of the results here. The counts in Section 2 include them: 77,124 of the 77,134 matches and 4,824 of the 4,829 players are real.
+
+### Not tested
+
+- The blend in the club simulation, with these exact constants.
+- The inactivity settings, the starting `σ`, and values of `tau` between the grid's steps.
+- 15-point curves of their own.
+
+### Reproduce
+
+```bash
+cargo run --release --bin badminton-openskill -- tune-margin-round3
+cargo run --release --bin badminton-openskill -- judge-locked-rules --check
+```

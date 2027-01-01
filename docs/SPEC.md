@@ -586,3 +586,42 @@ If step 2 leaves nothing, replace it by: drop the config if its ratio of upsets 
 Step 2 allows for chance because a strict comparison would reject about half of all perfectly calibrated configs. Step 5 leans towards a larger `tau` because recovery from a wrong rating is what validation was shown to miss, and 0.001 is half of the smallest difference that counts as an improvement.
 
 **Reported, but not used to choose:** how fast a wrong rating recovers. Some established players' `μ` is shifted down by 10 at the start of 2021, and the share of the shift left after 10 and 20 more matches is measured.
+
+> [!NOTE]
+> **Changed while running.** The stored matches start in 2021, so no player is established by then. The shift was made at the start of 2023 instead, and its size was 200 of today's points for every rule, because rounds 1 and 2 use different `μ` scales.
+
+### 11.10 Judging the Locked Versions
+
+Locked on 2027-01-01 in `crates/cli/src/milestone4_locked.json`: today's rule (v2.0.0), and three candidates, with every constant.
+
+- **Checksum (SHA-256):** `cd254eb7fd2a3431df59544c5da256ba41b53767759d7499c534b6993b312688`, also in `milestone4_locked.sha256` beside the file. Check it with `sha256sum -c milestone4_locked.sha256`.
+- A unit test fails if the file or the rating code changes what the four rules predict.
+
+**Which matches count.** Rated USAB matches played **after 2027-01-01**, where everyone has at least 5 earlier ones. The cutoff is the lock date, because the newest match in the database (2026-12-20) is older. All history is replayed in date order first. An older match that arrives late is therefore used for the ratings of all four rules, but is never scored.
+
+**One look, at 10,000 scored matches.** The command prints only the count until then. It judges the first 10,000, to the end of that match day, so waiting longer does not change which matches count. The first run that shows scores is the result: save its output. A later sync could still add or correct matches inside the window.
+
+**Why 10,000.** The spread of paired differences on validation, with whole match days resampled, gives:
+
+- about 90% power to show a gain of 0.02 over today's rule, for every candidate. That is half or less of each one's validation gain.
+- about 80% power to show a difference of 0.01 between round 2's version and either of the others.
+
+The blend and round 1 differ by only 0.003 on validation, so they will probably be a tie.
+
+**How long that takes.** Validation had about 585 scored matches a month, which makes 17 months. 2025 and 2026 had about 1,000 a month, which makes 10. Expect roughly November 2027 to mid-2028.
+
+**Marks.** A candidate passes if all of these hold on the new matches:
+
+1. **Primary:** mean paired Log-Loss gain over today's rule of at least 0.002, with the lower end of its interval above 0. The interval resamples whole match days and is widened (98.4% instead of 95%) because three candidates share one test.
+2. Overall ECE no worse than today's rule on the same matches.
+3. Among favorites given more than 99%, no more upsets than chance explains, or a ratio of upsets to expected upsets no higher than today's rule.
+
+**Picking the winner.** The passing candidate with the lowest Log-Loss, unless another passing one is not clearly worse (the 95% interval of their paired difference includes 0). Among such ties the order is: the blend, round 1's rule C, round 2's `tau = 0.8`. The first two keep a points scale close to today's, and the blend corrects wrong ratings faster than round 1. If none passes, today's rule stays.
+
+Passing here is necessary but not enough. The winner also has to meet the club simulation mark (Section 11.5).
+
+```bash
+# After syncing new matches. Reads the database, writes nothing.
+badminton-openskill judge-locked-rules
+badminton-openskill judge-locked-rules --check   # code and data still give the locked 2021-2024 results
+```

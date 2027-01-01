@@ -1,0 +1,392 @@
+{
+  "cutoff": "2027-01-01",
+  "matches_needed": 10000,
+  "versions": [
+    {
+      "name": "today (v2.0.0)",
+      "config": {
+        "rule": "A",
+        "base": {
+          "mu": 25.0,
+          "sigma": 8.333333333333334,
+          "beta": 8.0,
+          "tau": 0.0,
+          "kappa": 0.0001,
+          "limit_sigma": true,
+          "pairwise_margin": false,
+          "margin": 3.5,
+          "ordinal_z": 3.0,
+          "ordinal_alpha": 20.0,
+          "ordinal_target": 1500.0,
+          "international_mu": 25.0,
+          "international_sigma": 8.333333333333334,
+          "provisional_min_matches": 5,
+          "sigma_decay_annual_tau": 6.0,
+          "sigma_decay_grace_days": 30
+        },
+        "lambda": 1.0,
+        "margin_sigma": false,
+        "refit": false,
+        "form": {
+          "mean": "Tanh",
+          "variance": "Quadratic"
+        },
+        "history_half": 10.0,
+        "weight": {
+          "num": 5.0,
+          "den": 4.0
+        },
+        "pair_window_days": null,
+        "fit_gamma": false,
+        "tau": 0.0,
+        "lambda_doubles": null,
+        "split_gamma": false,
+        "slope": null,
+        "sigma_weight": null
+      },
+      "gamma_singles": 1.0,
+      "gamma_doubles": 1.0,
+      "points_singles": 20.0,
+      "points_doubles": 20.0,
+      "curves": {
+        "singles_15": {
+          "form": {
+            "mean": "Tanh",
+            "variance": "Quadratic"
+          },
+          "a": 0.6631700981521333,
+          "b": 0.4527106073986099,
+          "v0": 0.09208761150314677,
+          "v1": -0.008048021462635214,
+          "matches": 3
+        },
+        "singles_21": {
+          "form": {
+            "mean": "Tanh",
+            "variance": "Quadratic"
+          },
+          "a": 0.6631700981521333,
+          "b": 0.4527106073986099,
+          "v0": 0.09208761150314677,
+          "v1": -0.008048021462635214,
+          "matches": 14987
+        },
+        "doubles_15": {
+          "form": {
+            "mean": "Tanh",
+            "variance": "Quadratic"
+          },
+          "a": 0.6277320991307634,
+          "b": 0.35550649191608985,
+          "v0": 0.07685195547927562,
+          "v1": -0.004013636944949953,
+          "matches": 1
+        },
+        "doubles_21": {
+          "form": {
+            "mean": "Tanh",
+            "variance": "Quadratic"
+          },
+          "a": 0.6277320991307634,
+          "b": 0.35550649191608985,
+          "v0": 0.07685195547927562,
+          "v1": -0.004013636944949953,
+          "matches": 12962
+        }
+      },
+      "val_log_loss": 0.48095190052689074,
+      "val_ece": 0.01491636821208216
+    },
+    {
+      "name": "blend (round 3, tau 0.75)",
+      "config": {
+        "rule": "C",
+        "base": {
+          "mu": 25.0,
+          "sigma": 8.333333333333334,
+          "beta": 5.0,
+          "tau": 0.0,
+          "kappa": 0.0001,
+          "limit_sigma": true,
+          "pairwise_margin": false,
+          "margin": 3.5,
+          "ordinal_z": 3.0,
+          "ordinal_alpha": 20.0,
+          "ordinal_target": 1500.0,
+          "international_mu": 25.0,
+          "international_sigma": 8.333333333333334,
+          "provisional_min_matches": 5,
+          "sigma_decay_annual_tau": 6.0,
+          "sigma_decay_grace_days": 30
+        },
+        "lambda": 1.7,
+        "margin_sigma": true,
+        "refit": true,
+        "form": {
+          "mean": "Erf",
+          "variance": "Quadratic"
+        },
+        "history_half": 10.0,
+        "weight": {
+          "num": 5.0,
+          "den": 4.0
+        },
+        "pair_window_days": null,
+        "fit_gamma": true,
+        "tau": 0.75,
+        "lambda_doubles": null,
+        "split_gamma": true,
+        "slope": [
+          0.44108777007728805,
+          0.3310513682596211
+        ],
+        "sigma_weight": null
+      },
+      "gamma_singles": 0.861378487259771,
+      "gamma_doubles": 0.6752667596584776,
+      "points_singles": 28.442312624013926,
+      "points_doubles": 19.222149820088198,
+      "curves": {
+        "singles_15": {
+          "form": {
+            "mean": "Erf",
+            "variance": "Quadratic"
+          },
+          "a": 0.7079144129954619,
+          "b": 0.44108777007728805,
+          "v0": 0.07530880857157596,
+          "v1": -0.0038374167984521683,
+          "matches": 3
+        },
+        "singles_21": {
+          "form": {
+            "mean": "Erf",
+            "variance": "Quadratic"
+          },
+          "a": 0.7079144129954619,
+          "b": 0.44108777007728805,
+          "v0": 0.07530880857157596,
+          "v1": -0.0038374167984521683,
+          "matches": 14987
+        },
+        "doubles_15": {
+          "form": {
+            "mean": "Erf",
+            "variance": "Quadratic"
+          },
+          "a": 0.6786681431656778,
+          "b": 0.3310513682596211,
+          "v0": 0.06317718274562809,
+          "v1": -0.001826234437185698,
+          "matches": 1
+        },
+        "doubles_21": {
+          "form": {
+            "mean": "Erf",
+            "variance": "Quadratic"
+          },
+          "a": 0.6786681431656778,
+          "b": 0.3310513682596211,
+          "v0": 0.06317718274562809,
+          "v1": -0.001826234437185698,
+          "matches": 12962
+        }
+      },
+      "val_log_loss": 0.4343307882564666,
+      "val_ece": 0.00988011051838658
+    },
+    {
+      "name": "round 1 rule C",
+      "config": {
+        "rule": "C",
+        "base": {
+          "mu": 25.0,
+          "sigma": 8.333333333333334,
+          "beta": 5.0,
+          "tau": 0.0,
+          "kappa": 0.0001,
+          "limit_sigma": true,
+          "pairwise_margin": false,
+          "margin": 3.5,
+          "ordinal_z": 3.0,
+          "ordinal_alpha": 20.0,
+          "ordinal_target": 1500.0,
+          "international_mu": 25.0,
+          "international_sigma": 8.333333333333334,
+          "provisional_min_matches": 5,
+          "sigma_decay_annual_tau": 6.0,
+          "sigma_decay_grace_days": 30
+        },
+        "lambda": 1.5,
+        "margin_sigma": true,
+        "refit": true,
+        "form": {
+          "mean": "Erf",
+          "variance": "Quadratic"
+        },
+        "history_half": 10.0,
+        "weight": {
+          "num": 5.0,
+          "den": 4.0
+        },
+        "pair_window_days": null,
+        "fit_gamma": true,
+        "tau": 0.0,
+        "lambda_doubles": null,
+        "split_gamma": false,
+        "slope": null,
+        "sigma_weight": null
+      },
+      "gamma_singles": 0.7859687506202823,
+      "gamma_doubles": 0.7859687506202823,
+      "points_singles": 27.20315279106577,
+      "points_doubles": 25.18262769245759,
+      "curves": {
+        "singles_15": {
+          "form": {
+            "mean": "Erf",
+            "variance": "Quadratic"
+          },
+          "a": 0.707914412995462,
+          "b": 0.44108777007728805,
+          "v0": 0.07795320623816497,
+          "v1": -0.00453655064188112,
+          "matches": 3
+        },
+        "singles_21": {
+          "form": {
+            "mean": "Erf",
+            "variance": "Quadratic"
+          },
+          "a": 0.707914412995462,
+          "b": 0.44108777007728805,
+          "v0": 0.07795320623816497,
+          "v1": -0.00453655064188112,
+          "matches": 14987
+        },
+        "doubles_15": {
+          "form": {
+            "mean": "Erf",
+            "variance": "Quadratic"
+          },
+          "a": 0.6786681431656778,
+          "b": 0.3310513682596211,
+          "v0": 0.06465575501654726,
+          "v1": -0.0021719022561717755,
+          "matches": 1
+        },
+        "doubles_21": {
+          "form": {
+            "mean": "Erf",
+            "variance": "Quadratic"
+          },
+          "a": 0.6786681431656778,
+          "b": 0.3310513682596211,
+          "v0": 0.06465575501654726,
+          "v1": -0.0021719022561717755,
+          "matches": 12962
+        }
+      },
+      "val_log_loss": 0.43777059718951217,
+      "val_ece": 0.014251791519282023
+    },
+    {
+      "name": "round 2 tau 0.8",
+      "config": {
+        "rule": "C",
+        "base": {
+          "mu": 25.0,
+          "sigma": 8.333333333333334,
+          "beta": 5.0,
+          "tau": 0.0,
+          "kappa": 0.0001,
+          "limit_sigma": true,
+          "pairwise_margin": false,
+          "margin": 3.5,
+          "ordinal_z": 3.0,
+          "ordinal_alpha": 20.0,
+          "ordinal_target": 1500.0,
+          "international_mu": 25.0,
+          "international_sigma": 8.333333333333334,
+          "provisional_min_matches": 5,
+          "sigma_decay_annual_tau": 0.0,
+          "sigma_decay_grace_days": 15
+        },
+        "lambda": 0.72,
+        "margin_sigma": true,
+        "refit": true,
+        "form": {
+          "mean": "Tanh",
+          "variance": "Constant"
+        },
+        "history_half": 10.0,
+        "weight": {
+          "num": 5.0,
+          "den": 4.0
+        },
+        "pair_window_days": null,
+        "fit_gamma": true,
+        "tau": 0.8,
+        "lambda_doubles": 0.53,
+        "split_gamma": true,
+        "slope": [
+          2.0,
+          2.007
+        ],
+        "sigma_weight": null
+      },
+      "gamma_singles": 4.8520645094422274,
+      "gamma_doubles": 4.720707881587592,
+      "points_singles": 201.19078763238736,
+      "points_doubles": 211.45200912722828,
+      "curves": {
+        "singles_15": {
+          "form": {
+            "mean": "Tanh",
+            "variance": "Constant"
+          },
+          "a": 0.7079144129954619,
+          "b": 2.0,
+          "v0": 0.05686675143811541,
+          "v1": 0.0,
+          "matches": 3
+        },
+        "singles_21": {
+          "form": {
+            "mean": "Tanh",
+            "variance": "Constant"
+          },
+          "a": 0.7079144129954619,
+          "b": 2.0,
+          "v0": 0.05686675143811541,
+          "v1": 0.0,
+          "matches": 14987
+        },
+        "doubles_15": {
+          "form": {
+            "mean": "Tanh",
+            "variance": "Constant"
+          },
+          "a": 0.6786681431656778,
+          "b": 2.007,
+          "v0": 0.051747271998262546,
+          "v1": 0.0,
+          "matches": 1
+        },
+        "doubles_21": {
+          "form": {
+            "mean": "Tanh",
+            "variance": "Constant"
+          },
+          "a": 0.6786681431656778,
+          "b": 2.007,
+          "v0": 0.051747271998262546,
+          "v1": 0.0,
+          "matches": 12962
+        }
+      },
+      "val_log_loss": 0.4070039305600251,
+      "val_ece": 0.009015251205725069
+    }
+  ]
+}

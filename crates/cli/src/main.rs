@@ -1,3 +1,5 @@
+mod locked_rules;
+
 use anyhow::{Result, anyhow};
 use chrono::NaiveDate;
 use clap::{Parser, Subcommand};
@@ -6,9 +8,9 @@ use domain::{Discipline, OpenSkillConfig, RatingSet, load_and_validate_csv_dir, 
 use ratings::{
     CalibrationFitReport, EvalMetrics, EvaluateOptions, EvaluationReport, MarginRuleOptions,
     MarginRuleReport, MarginRuleSplit, OpenSkillSweepEntry, RatingDistribution, Round2Config,
-    SplitMetrics, TuningSweepReport, evaluate_walk_forward, fit_calibration_curves,
-    live_as_of_date, rating_distributions, replay_ratings_in_place, run_margin_rule_experiment,
-    run_tuning_sweep, score_round2, tune_round2,
+    SplitMetrics, TuningSweepReport, evaluate_walk_forward, fit_calibration_curves, judge_locked,
+    live_as_of_date, rating_distributions, rehearse_locked, replay_ratings_in_place,
+    run_margin_rule_experiment, run_tuning_sweep, score_round2, tune_round2, tune_round3,
 };
 use server::{ServerConfig, run_server};
 use std::path::PathBuf;
@@ -155,6 +157,20 @@ enum Commands {
         /// Without it, sweep on validation and print the selected configs as JSON.
         #[arg(long)]
         score: Option<PathBuf>,
+    },
+    /// Milestone 4 experiment, round 3: tune rule C with round 1's scale and a per-match tau, on
+    /// 2021-2024 only (read-only)
+    TuneMarginRound3 {
+        /// Configs to compare with, as written by round 2
+        #[arg(long)]
+        compare: Option<PathBuf>,
+    },
+    /// Milestone 4: judge the three locked rating rules against today's, once enough matches have
+    /// been played after the lock date. Until then, print only the count (read-only)
+    JudgeLockedRules {
+        /// Check instead that code and data still give the locked results on 2021-2024
+        #[arg(long)]
+        check: bool,
     },
     /// Fit calibrated Best-of-3 set breakdown and game score-band curves via walk-forward pass
     Calibrate {
@@ -367,15 +383,7 @@ async fn main() -> Result<()> {
                 Some(path) => Some(serde_json::from_str(&std::fs::read_to_string(path)?)?),
                 None => None,
             };
-            let day = |y, m, d| NaiveDate::from_ymd_opt(y, m, d).expect("valid date");
-            let options = MarginRuleOptions {
-                rating_set: RatingSet::Usab,
-                warmup_matches: 5,
-                val_from: day(2021, 1, 1),
-                val_to: day(2024, 12, 31),
-                test_from: day(2025, 1, 1),
-                score_test: selected.is_some(),
-            };
+            let options = milestone4_options(selected.is_some());
             let db_cfg = DbConfig::from_env()?;
             let mut conn = DbConn::connect(&db_cfg).await?;
             let i = load_replay_inputs(&mut conn).await?;
@@ -395,6 +403,67 @@ async fn main() -> Result<()> {
                 ))?,
             };
             println!("{out}");
+        }
+        Commands::TuneMarginRound3 { compare } => {
+            let others: Vec<Round2Config> = match &compare {
+                Some(path) => serde_json::from_str(&std::fs::read_to_string(path)?)?,
+                None => Vec::new(),
+            };
+            let db_cfg = DbConfig::from_env()?;
+            let mut conn = DbConn::connect(&db_cfg).await?;
+            let i = load_replay_inputs(&mut conn).await?;
+            let report = tune_round3(
+                &i.players,
+                &i.matches,
+                &i.overrides,
+                &milestone4_options(false),
+                &others,
+            );
+            println!("{}", serde_json::to_string_pretty(&report)?);
+        }
+        Commands::JudgeLockedRules { check } => {
+            let locked = locked_rules::load();
+            let options = milestone4_options(false);
+            let db_cfg = DbConfig::from_env()?;
+            let mut conn = DbConn::connect(&db_cfg).await?;
+            let i = load_replay_inputs(&mut conn).await?;
+            if check {
+                let scores =
+                    rehearse_locked(&i.players, &i.matches, &i.overrides, &options, &locked);
+                println!("{}", serde_json::to_string_pretty(&scores)?);
+                for (v, l) in scores.versions.iter().zip(&locked.versions) {
+                    let now = v.result.split.metrics.overall.log_loss;
+                    if (now - l.val_log_loss).abs() > 1e-6 {
+                        return Err(anyhow!(
+                            "{}: log-loss on 2021-2024 is {now}, but it was locked at {}",
+                            l.name,
+                            l.val_log_loss
+                        ));
+                    }
+                }
+                eprintln!("OK: all four rules give their locked results on 2021-2024");
+                return Ok(());
+            }
+            let r = judge_locked(&i.players, &i.matches, &i.overrides, &options, &locked);
+            eprintln!(
+                "Matches after {}: {} rated, {} scored of {} needed (newest match in the database: {})",
+                r.cutoff,
+                r.new_rated_matches,
+                r.scored_matches,
+                r.matches_needed,
+                r.newest_match.map_or("none".to_string(), |d| d.to_string())
+            );
+            match &r.scores {
+                None => eprintln!("Not enough matches yet, so no scores are shown."),
+                Some(s) => eprintln!(
+                    "Judged on {} matches, {} to {}. Winner: {}",
+                    s.matches,
+                    s.first_day,
+                    s.last_day,
+                    s.winner.as_deref().unwrap_or("none, keep today's rule")
+                ),
+            }
+            println!("{}", serde_json::to_string_pretty(&r)?);
         }
         Commands::Calibrate { set, warmup, json } => {
             let rating_set = RatingSet::from_str(&set).map_err(|e| anyhow!(e))?;
@@ -799,6 +868,19 @@ fn print_tuning_report(r: &TuningSweepReport) {
     );
     println!("Automatic selection: {}", r.decision.selected_label);
     println!("{}", r.decision.reason);
+}
+
+/// The splits every round of the Milestone 4 experiment uses.
+fn milestone4_options(score_test: bool) -> MarginRuleOptions {
+    let day = |y, m, d| NaiveDate::from_ymd_opt(y, m, d).expect("valid date");
+    MarginRuleOptions {
+        rating_set: RatingSet::Usab,
+        warmup_matches: 5,
+        val_from: day(2021, 1, 1),
+        val_to: day(2024, 12, 31),
+        test_from: day(2025, 1, 1),
+        score_test,
+    }
 }
 
 fn print_margin_rule_report(r: &MarginRuleReport) {
