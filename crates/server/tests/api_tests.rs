@@ -240,6 +240,9 @@ async fn serves_all_read_only_api_endpoints_from_in_memory_cache() {
     let (st, by_usab) = get_json(&app, "/api/players/usab/100001").await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(by_usab["player_id"], 1);
+    // Estimated birth years stay internal: the public API exposes only the age group.
+    assert!(by_usab.get("est_birth_year").is_none());
+    assert!(by_usab.get("age_group").is_some());
 
     let (st, by_club) = get_json(&app, "/api/players/club/alex").await;
     assert_eq!(st, StatusCode::OK);
