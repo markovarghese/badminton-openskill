@@ -491,6 +491,10 @@ pub struct OpenSkillConfig {
     pub international_mu: f64,
     pub international_sigma: f64,
     pub provisional_min_matches: i32,
+    /// Standard deviation added to `σ` (in variance) per year of inactivity; `0.0` disables it.
+    pub sigma_decay_annual_tau: f64,
+    /// Days of inactivity before `σ` starts growing; `0` grows from the first day.
+    pub sigma_decay_grace_days: u32,
 }
 
 impl OpenSkillConfig {
@@ -511,6 +515,8 @@ impl OpenSkillConfig {
             international_mu: 32.0,
             international_sigma: 6.0,
             provisional_min_matches: 5,
+            sigma_decay_annual_tau: 0.0,
+            sigma_decay_grace_days: 0,
         }
     }
 
@@ -545,7 +551,7 @@ impl OpenSkillConfig {
             None => "none".to_string(),
         };
         let canonical = format!(
-            "v1|mu={:016x}|sigma={:016x}|beta={:016x}|tau={:016x}|kappa={:016x}|limit_sigma={}|pairwise_margin={}|margin={}|z={:016x}|alpha={:016x}|target={:016x}|intl_mu={:016x}|intl_sigma={:016x}|prov={}",
+            "v2|mu={:016x}|sigma={:016x}|beta={:016x}|tau={:016x}|kappa={:016x}|limit_sigma={}|pairwise_margin={}|margin={}|z={:016x}|alpha={:016x}|target={:016x}|intl_mu={:016x}|intl_sigma={:016x}|prov={}|decay_tau={:016x}|decay_grace={}",
             norm_bits(self.mu),
             norm_bits(self.sigma),
             norm_bits(self.beta),
@@ -560,6 +566,8 @@ impl OpenSkillConfig {
             norm_bits(self.international_mu),
             norm_bits(self.international_sigma),
             self.provisional_min_matches,
+            norm_bits(self.sigma_decay_annual_tau),
+            self.sigma_decay_grace_days,
         );
         let mut hasher = Sha256::new();
         hasher.update(canonical.as_bytes());

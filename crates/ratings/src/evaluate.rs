@@ -1,4 +1,4 @@
-use crate::openskill::{Rating, predict_win, rate_plackett_luce};
+use crate::openskill::{Rating, apply_inactivity_sigma_growth, predict_win, rate_plackett_luce};
 use crate::replay::{
     apply_overrides, has_duplicate_participants, match_openskill_scores,
     sort_matches_deterministically,
@@ -9,7 +9,9 @@ use domain::{
     RatingSet, ScoringFormat, WinnerSide, classify_bo3_format, parse_score,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EvaluateOptions {
@@ -51,6 +53,17 @@ pub struct EvalMetrics {
     pub calibration_buckets: Vec<CalibrationBucket>,
 }
 
+/// Metrics for matches where at least one participant returned after a layoff. The gap is the
+/// longest time since any participant's previous rated match in the discipline; the `ge_*`
+/// slices are nested.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ComebackGapMetrics {
+    pub lt_90d: EvalMetrics,
+    pub ge_90d: EvalMetrics,
+    pub ge_180d: EvalMetrics,
+    pub ge_365d: EvalMetrics,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SplitMetrics {
     pub overall: EvalMetrics,
@@ -59,6 +72,7 @@ pub struct SplitMetrics {
     pub international: EvalMetrics,
     pub pt15_2026: EvalMetrics,
     pub pt21_2026: EvalMetrics,
+    pub comeback_gaps: ComebackGapMetrics,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -71,6 +85,7 @@ pub struct EvaluationReport {
     pub international: EvalMetrics,
     pub pt15_2026: EvalMetrics,
     pub pt21_2026: EvalMetrics,
+    pub comeback_gaps: ComebackGapMetrics,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -84,6 +99,7 @@ pub struct EloEvaluationReport {
     pub international: EvalMetrics,
     pub pt15_2026: EvalMetrics,
     pub pt21_2026: EvalMetrics,
+    pub comeback_gaps: ComebackGapMetrics,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -108,10 +124,10 @@ pub struct TuningDecision {
     pub adopt_new_config: bool,
     pub selected_label: String,
     pub selected_config: OpenSkillConfig,
-    pub val_log_loss_gain_vs_stock: f64,
-    pub test_log_loss_gain_vs_stock: f64,
-    pub val_ece_delta_vs_stock: f64,
-    pub test_ece_delta_vs_stock: f64,
+    pub val_log_loss_gain_vs_v1: f64,
+    pub test_log_loss_gain_vs_v1: f64,
+    pub val_ece_delta_vs_v1: f64,
+    pub test_ece_delta_vs_v1: f64,
     pub reason: String,
 }
 
@@ -127,9 +143,11 @@ pub struct TuningSweepReport {
     pub total_matches: usize,
     pub elo_baselines: Vec<EloSweepEntry>,
     pub stock_baseline: OpenSkillSweepEntry,
-    pub pure_wl_baseline: OpenSkillSweepEntry,
+    pub v1_baseline: OpenSkillSweepEntry,
     pub axis_sweeps: Vec<OpenSkillSweepEntry>,
     pub joint_candidates: Vec<OpenSkillSweepEntry>,
+    /// Alternative growth law (`σ` linear in days) applied to the best joint candidate.
+    pub linear_growth_diagnostics: Vec<OpenSkillSweepEntry>,
     pub best_limit_sigma_false_diagnostic: Option<OpenSkillSweepEntry>,
     pub decision: TuningDecision,
 }
@@ -234,29 +252,41 @@ struct SplitAccumulators {
     international: MetricsAccumulator,
     pt15_2026: MetricsAccumulator,
     pt21_2026: MetricsAccumulator,
+    gap_lt_90d: MetricsAccumulator,
+    gap_ge_90d: MetricsAccumulator,
+    gap_ge_180d: MetricsAccumulator,
+    gap_ge_365d: MetricsAccumulator,
 }
 
 impl SplitAccumulators {
-    fn record(
-        &mut self,
-        discipline: Discipline,
-        has_intl: bool,
-        format_2026: Option<ScoringFormat>,
-        p_a: f64,
-        a_won: bool,
-    ) {
+    fn record(&mut self, m: &PreparedMatch, p_a: f64) {
+        let a_won = m.winner_side == WinnerSide::A;
         self.overall.record(p_a, a_won);
-        match discipline {
+        match m.discipline {
             Discipline::Singles => self.singles.record(p_a, a_won),
             Discipline::Doubles => self.doubles.record(p_a, a_won),
         }
-        if has_intl {
+        if m.has_intl {
             self.international.record(p_a, a_won);
         }
-        match format_2026 {
+        match m.format_2026 {
             Some(ScoringFormat::Pt15) => self.pt15_2026.record(p_a, a_won),
             Some(ScoringFormat::Pt21) => self.pt21_2026.record(p_a, a_won),
             None => {}
+        }
+        if let Some(gap) = m.max_gap_days {
+            if gap < 90 {
+                self.gap_lt_90d.record(p_a, a_won);
+            }
+            for (min_gap, acc) in [
+                (90, &mut self.gap_ge_90d),
+                (180, &mut self.gap_ge_180d),
+                (365, &mut self.gap_ge_365d),
+            ] {
+                if gap >= min_gap {
+                    acc.record(p_a, a_won);
+                }
+            }
         }
     }
 
@@ -268,6 +298,12 @@ impl SplitAccumulators {
             international: self.international.finalize(),
             pt15_2026: self.pt15_2026.finalize(),
             pt21_2026: self.pt21_2026.finalize(),
+            comeback_gaps: ComebackGapMetrics {
+                lt_90d: self.gap_lt_90d.finalize(),
+                ge_90d: self.gap_ge_90d.finalize(),
+                ge_180d: self.gap_ge_180d.finalize(),
+                ge_365d: self.gap_ge_365d.finalize(),
+            },
         }
     }
 }
@@ -281,6 +317,9 @@ struct PreparedMatch {
     scores: Option<[f64; 2]>,
     has_intl: bool,
     format_2026: Option<ScoringFormat>,
+    /// Longest time since any participant's previous rated match in this discipline
+    /// (`None` when no participant has played before).
+    max_gap_days: Option<i64>,
 }
 
 fn prepare_rated_matches(
@@ -298,6 +337,7 @@ fn prepare_rated_matches(
     sort_matches_deterministically(&mut effective);
 
     let mut prepared = Vec::with_capacity(effective.len());
+    let mut last_played: HashMap<(Discipline, i64), NaiveDate> = HashMap::new();
     for m in &effective {
         if rating_set == RatingSet::Usab && m.source != MatchSource::Usab {
             continue;
@@ -328,6 +368,13 @@ fn prepare_rated_matches(
             None
         };
 
+        let max_gap_days = team_a_ids
+            .iter()
+            .chain(team_b_ids.iter())
+            .filter_map(|&pid| last_played.insert((m.discipline, pid), m.played_date))
+            .map(|last| (m.played_date - last).num_days())
+            .max();
+
         prepared.push(PreparedMatch {
             played_date: m.played_date,
             discipline: m.discipline,
@@ -337,6 +384,7 @@ fn prepare_rated_matches(
             scores: match_openskill_scores(m),
             has_intl,
             format_2026,
+            max_gap_days,
         });
     }
 
@@ -347,48 +395,67 @@ fn date_in_window(d: NaiveDate, from: Option<NaiveDate>, to: Option<NaiveDate>) 
     from.is_none_or(|f| d >= f) && to.is_none_or(|t| d <= t)
 }
 
+/// How `σ` grows between matches during evaluation.
+#[derive(Clone, Copy)]
+enum InactivityGrowth {
+    /// The production model: variance grows linearly with time, per the config.
+    Variance,
+    /// Diagnostic alternative: `σ` itself grows by a fixed amount per day.
+    LinearSigma { per_day: f64 },
+}
+
+impl InactivityGrowth {
+    fn apply(
+        self,
+        rating: Rating,
+        prior_sigma: f64,
+        last: Option<NaiveDate>,
+        date: NaiveDate,
+        config: &OpenSkillConfig,
+    ) -> Rating {
+        match self {
+            Self::Variance => {
+                apply_inactivity_sigma_growth(rating, prior_sigma, last, date, config)
+            }
+            Self::LinearSigma { per_day } => {
+                let days = last.map_or(0, |l| (date - l).num_days()).max(0) as f64;
+                let grown = (rating.sigma + per_day * days).min(prior_sigma);
+                Rating::new(rating.mu, grown.max(rating.sigma))
+            }
+        }
+    }
+}
+
 fn evaluate_openskill_windows(
     intl_map: &HashMap<i64, bool>,
     prepared: &[PreparedMatch],
     config: &OpenSkillConfig,
+    growth: InactivityGrowth,
     warmup_matches: i32,
     windows: &[(Option<NaiveDate>, Option<NaiveDate>)],
 ) -> Vec<SplitMetrics> {
     let mut accs: Vec<SplitAccumulators> = (0..windows.len())
         .map(|_| SplitAccumulators::default())
         .collect();
-    let mut states: HashMap<(Discipline, i64), (Rating, i32)> = HashMap::new();
+    let mut states: HashMap<(Discipline, i64), (Rating, i32, Option<NaiveDate>)> = HashMap::new();
 
     for m in prepared {
-        let mut team_a_ratings = Vec::with_capacity(m.team_a_ids.len());
-        let mut team_b_ratings = Vec::with_capacity(m.team_b_ids.len());
         let mut min_prior = i32::MAX;
-
-        for &pid in &m.team_a_ids {
-            let entry = states.entry((m.discipline, pid)).or_insert_with(|| {
-                let r = if intl_map.get(&pid).copied().unwrap_or(false) {
-                    Rating::international_prior(config)
-                } else {
-                    Rating::default_newcomer(config)
-                };
-                (r, 0)
-            });
-            min_prior = min_prior.min(entry.1);
-            team_a_ratings.push(entry.0);
-        }
-
-        for &pid in &m.team_b_ids {
-            let entry = states.entry((m.discipline, pid)).or_insert_with(|| {
-                let r = if intl_map.get(&pid).copied().unwrap_or(false) {
-                    Rating::international_prior(config)
-                } else {
-                    Rating::default_newcomer(config)
-                };
-                (r, 0)
-            });
-            min_prior = min_prior.min(entry.1);
-            team_b_ratings.push(entry.0);
-        }
+        let mut ratings_before = |ids: &[i64]| -> Vec<Rating> {
+            ids.iter()
+                .map(|&pid| {
+                    let is_intl = intl_map.get(&pid).copied().unwrap_or(false);
+                    let prior = Rating::prior(is_intl, config);
+                    let st = states
+                        .entry((m.discipline, pid))
+                        .or_insert((prior, 0, None));
+                    min_prior = min_prior.min(st.1);
+                    growth.apply(st.0, prior.sigma, st.2, m.played_date, config)
+                })
+                .collect()
+        };
+        let team_a_ratings = ratings_before(&m.team_a_ids);
+        let team_b_ratings = ratings_before(&m.team_b_ids);
 
         // STRICT PREQUENTIAL EVALUATION: predict BEFORE updating ratings!
         if min_prior >= warmup_matches {
@@ -398,10 +465,9 @@ fn evaluate_openskill_windows(
             if any_window {
                 let probs = predict_win(&[team_a_ratings.clone(), team_b_ratings.clone()], config);
                 let p_a = probs[0];
-                let a_won = m.winner_side == WinnerSide::A;
                 for (w_idx, &(from, to)) in windows.iter().enumerate() {
                     if date_in_window(m.played_date, from, to) {
-                        accs[w_idx].record(m.discipline, m.has_intl, m.format_2026, p_a, a_won);
+                        accs[w_idx].record(m, p_a);
                     }
                 }
             }
@@ -422,11 +488,13 @@ fn evaluate_openskill_windows(
             let entry = states.get_mut(&(m.discipline, pid)).unwrap();
             entry.0 = updated[0][idx];
             entry.1 += 1;
+            entry.2 = Some(m.played_date);
         }
         for (idx, &pid) in m.team_b_ids.iter().enumerate() {
             let entry = states.get_mut(&(m.discipline, pid)).unwrap();
             entry.0 = updated[1][idx];
             entry.1 += 1;
+            entry.2 = Some(m.played_date);
         }
     }
 
@@ -473,7 +541,7 @@ fn evaluate_elo_windows(
         if min_prior >= warmup_matches {
             for (w_idx, &(from, to)) in windows.iter().enumerate() {
                 if date_in_window(m.played_date, from, to) {
-                    accs[w_idx].record(m.discipline, m.has_intl, m.format_2026, p_a, a_won);
+                    accs[w_idx].record(m, p_a);
                 }
             }
         }
@@ -515,6 +583,7 @@ pub fn evaluate_walk_forward(
         &intl_map,
         &prepared,
         config,
+        InactivityGrowth::Variance,
         options.warmup_matches,
         &[(options.eval_from, options.eval_to)],
     );
@@ -529,6 +598,7 @@ pub fn evaluate_walk_forward(
         international: split.international,
         pt15_2026: split.pt15_2026,
         pt21_2026: split.pt21_2026,
+        comeback_gaps: split.comeback_gaps,
     }
 }
 
@@ -563,12 +633,179 @@ pub fn evaluate_elo_walk_forward(
         international: split.international,
         pt15_2026: split.pt15_2026,
         pt21_2026: split.pt21_2026,
+        comeback_gaps: split.comeback_gaps,
     }
 }
 
-/// Run the Milestone 2 Section 9.1 parameter tuning sweep across Elo baselines,
-/// stock OpenSkill v5.2.0, Pure W/L, single-axis sweeps (`margin`, `tau`, `beta`,
-/// `limit_sigma`, `intl_prior`), and a joint grid over top validation candidates.
+/// Map `f` over `items` on up to half of the available cores, preserving input order.
+fn parallel_map<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let workers = (cores / 2).clamp(1, items.len().max(1));
+    let next = AtomicUsize::new(0);
+    let results: Mutex<Vec<(usize, R)>> = Mutex::new(Vec::with_capacity(items.len()));
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| {
+                loop {
+                    let idx = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(item) = items.get(idx) else { break };
+                    let result = f(item);
+                    results.lock().unwrap().push((idx, result));
+                }
+            });
+        }
+    });
+    let mut results = results.into_inner().unwrap();
+    results.sort_by_key(|&(idx, _)| idx);
+    results.into_iter().map(|(_, r)| r).collect()
+}
+
+struct SweepSpec {
+    label: String,
+    axis: &'static str,
+    config: OpenSkillConfig,
+    growth: InactivityGrowth,
+}
+
+impl SweepSpec {
+    fn new(label: impl Into<String>, axis: &'static str, config: OpenSkillConfig) -> Self {
+        Self {
+            label: label.into(),
+            axis,
+            config,
+            growth: InactivityGrowth::Variance,
+        }
+    }
+}
+
+/// One-parameter variations around production v1.0.0, showing each parameter's own effect.
+fn single_axis_specs(v1: &OpenSkillConfig) -> Vec<SweepSpec> {
+    let mut specs = Vec::new();
+    let mut add = |label: String, axis, edit: &dyn Fn(&mut OpenSkillConfig)| {
+        let mut cfg = v1.clone();
+        edit(&mut cfg);
+        specs.push(SweepSpec::new(label, axis, cfg));
+    };
+    add("margin=None (pure W/L)".into(), "margin", &|c| {
+        c.margin = None;
+    });
+    for v in [1.5, 2.5, 3.5, 5.0] {
+        add(format!("margin={v:.1}"), "margin", &|c| c.margin = Some(v));
+    }
+    for v in [0.0, 0.25, 0.5, 0.75, 1.0] {
+        add(format!("tau={v:.2}"), "tau", &|c| c.tau = v);
+    }
+    for v in [7.0, 8.0, 9.0, 10.0, 11.0] {
+        add(format!("beta={v:.1}"), "beta", &|c| c.beta = v);
+    }
+    for v in [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 8.0] {
+        add(
+            format!("annual_tau={v:.1}"),
+            "sigma_decay_annual_tau",
+            &|c| {
+                c.sigma_decay_annual_tau = v;
+            },
+        );
+    }
+    for v in [(28.0, 7.0), (32.0, 6.0)] {
+        add(
+            format!("intl=({:.0},{:.1})", v.0, v.1),
+            "intl_prior",
+            &|c| {
+                (c.international_mu, c.international_sigma) = v;
+            },
+        );
+    }
+    specs
+}
+
+/// Joint grid over `(margin, beta, tau, annual_tau, grace_days, intl_prior)`.
+fn joint_grid_specs(v1: &OpenSkillConfig) -> Vec<SweepSpec> {
+    let mut specs = Vec::new();
+    let v1_intl = (v1.international_mu, v1.international_sigma);
+    for margin in [2.5, 3.0, 3.5, 4.0, 5.0] {
+        for beta in [6.0, 7.0, 7.5, 8.0, 8.5, 9.0, 10.0] {
+            for tau in [0.0, 0.25, 0.5] {
+                for annual_tau in [3.0, 4.0, 6.0, 8.0, 10.0, 12.0, 16.0] {
+                    for grace in [0, 14, 30, 45, 60, 90] {
+                        for (imu, isig) in [v1_intl, (32.0, 6.0)] {
+                            let cfg = OpenSkillConfig {
+                                margin: Some(margin),
+                                beta,
+                                tau,
+                                sigma_decay_annual_tau: annual_tau,
+                                sigma_decay_grace_days: grace,
+                                international_mu: imu,
+                                international_sigma: isig,
+                                limit_sigma: true,
+                                ..v1.clone()
+                            };
+                            let label = format!(
+                                "m={margin:.1}, b={beta:.1}, t={tau:.2}, at={annual_tau:.1}, g={grace}, intl=({imu:.0},{isig:.1})"
+                            );
+                            specs.push(SweepSpec::new(label, "joint", cfg));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    specs
+}
+
+/// Apply the Section 10.2.3 adoption rule. `candidates` must be sorted by validation Log-Loss.
+///
+/// As in the v1.0.0 study, the single best candidate that meets the gates on validation is
+/// selected first, and only that one is then checked against the same gates on the held-out
+/// test window. A failure there rejects it without trying the next candidate.
+fn decide_adoption(v1: &OpenSkillSweepEntry, candidates: &[OpenSkillSweepEntry]) -> TuningDecision {
+    const MIN_LOG_LOSS_GAIN: f64 = 0.002;
+    let gain_and_ece_delta = |base: &SplitMetrics, cand: &SplitMetrics| {
+        (
+            base.overall.log_loss - cand.overall.log_loss,
+            cand.overall.ece - base.overall.ece,
+        )
+    };
+    let passes = |(gain, ece_delta): (f64, f64)| gain >= MIN_LOG_LOSS_GAIN && ece_delta <= 1e-9;
+
+    let Some(selected) = candidates.iter().find(|c| {
+        c.config.limit_sigma && passes(gain_and_ece_delta(&v1.validation, &c.validation))
+    }) else {
+        return TuningDecision {
+            adopt_new_config: false,
+            selected_label: v1.label.clone(),
+            selected_config: v1.config.clone(),
+            val_log_loss_gain_vs_v1: 0.0,
+            test_log_loss_gain_vs_v1: 0.0,
+            val_ece_delta_vs_v1: 0.0,
+            test_ece_delta_vs_v1: 0.0,
+            reason: "No candidate meets the validation gates; v1.0.0 is retained.".to_string(),
+        };
+    };
+
+    let val = gain_and_ece_delta(&v1.validation, &selected.validation);
+    let test = gain_and_ece_delta(&v1.test, &selected.test);
+    let adopt = passes(test);
+    let winner = if adopt { selected } else { v1 };
+    let verdict = if adopt { "Adopted" } else { "Rejected" };
+    TuningDecision {
+        adopt_new_config: adopt,
+        selected_label: winner.label.clone(),
+        selected_config: winner.config.clone(),
+        val_log_loss_gain_vs_v1: val.0,
+        test_log_loss_gain_vs_v1: test.0,
+        val_ece_delta_vs_v1: val.1,
+        test_ece_delta_vs_v1: test.1,
+        reason: format!(
+            "{verdict} '{}', the best candidate meeting the validation gates. Log-Loss gain over v1.0.0: {:+.5} validation, {:+.5} test (both must be >= {MIN_LOG_LOSS_GAIN}). ECE change: {:+.5} validation, {:+.5} test (neither may increase).",
+            selected.label, val.0, test.0, val.1, test.1
+        ),
+    }
+}
+
+/// Run the Section 10.2 tuning sweep: Elo, stock OpenSkill and production v1.0.0 baselines,
+/// single-axis sweeps around v1.0.0, and a joint grid that adds calendar-time `σ` growth.
+/// Candidates are ranked on the validation window only.
 #[allow(clippy::too_many_arguments)]
 pub fn run_tuning_sweep(
     players: &[Player],
@@ -584,186 +821,52 @@ pub fn run_tuning_sweep(
     let (intl_map, prepared) = prepare_rated_matches(players, matches, overrides, rating_set);
     let windows = [(Some(val_from), Some(val_to)), (Some(test_from), test_to)];
 
-    let eval_os = |label: String, axis: &str, cfg: OpenSkillConfig| -> OpenSkillSweepEntry {
-        let mut res =
-            evaluate_openskill_windows(&intl_map, &prepared, &cfg, warmup_matches, &windows);
+    let eval_os = |spec: &SweepSpec| -> OpenSkillSweepEntry {
+        let mut res = evaluate_openskill_windows(
+            &intl_map,
+            &prepared,
+            &spec.config,
+            spec.growth,
+            warmup_matches,
+            &windows,
+        );
         let test = res.pop().unwrap();
         let validation = res.pop().unwrap();
         OpenSkillSweepEntry {
-            label,
-            axis: axis.to_string(),
-            config: cfg,
+            label: spec.label.clone(),
+            axis: spec.axis.to_string(),
+            config: spec.config.clone(),
             validation,
             test,
         }
     };
 
-    // 1. Standard Elo baselines
-    let elo_baselines: Vec<EloSweepEntry> = [16.0, 24.0, 32.0, 40.0]
-        .into_iter()
-        .map(|k| {
-            let mut res = evaluate_elo_windows(&prepared, k, 1500.0, warmup_matches, &windows);
-            let test = res.pop().unwrap();
-            let validation = res.pop().unwrap();
-            EloSweepEntry {
-                label: format!("Elo (K={k:.0})"),
-                k_factor: k,
-                validation,
-                test,
-            }
-        })
-        .collect();
+    let elo_baselines = parallel_map(&[16.0, 24.0, 32.0, 40.0], |&k| {
+        let mut res = evaluate_elo_windows(&prepared, k, 1500.0, warmup_matches, &windows);
+        let test = res.pop().unwrap();
+        let validation = res.pop().unwrap();
+        EloSweepEntry {
+            label: format!("Elo (K={k:.0})"),
+            k_factor: k,
+            validation,
+            test,
+        }
+    });
 
-    // 2. Stock OpenSkill v5.2.0 & Pure W/L baselines
-    let stock_cfg = OpenSkillConfig::stock_v5_2_0();
-    let stock_baseline = eval_os(
-        "Stock OpenSkill v5.2.0".to_string(),
+    let v1_cfg = OpenSkillConfig::production_v1_0_0();
+    let stock_baseline = eval_os(&SweepSpec::new(
+        "Stock OpenSkill v5.2.0",
         "baseline",
-        stock_cfg.clone(),
-    );
+        OpenSkillConfig::stock_v5_2_0(),
+    ));
+    let v1_baseline = eval_os(&SweepSpec::new(
+        "Production v1.0.0",
+        "baseline",
+        v1_cfg.clone(),
+    ));
 
-    let mut wl_cfg = stock_cfg.clone();
-    wl_cfg.margin = None;
-    let pure_wl_baseline = eval_os("Pure W/L OpenSkill".to_string(), "baseline", wl_cfg);
-
-    // 3. Single-axis sweeps around stock OpenSkill v5.2.0
-    let mut axis_sweeps = Vec::new();
-
-    // 3a. Margin sweep
-    let margin_values: [Option<f64>; 5] = [None, Some(1.5), Some(2.5), Some(3.5), Some(5.0)];
-    let mut margin_results: Vec<(Option<f64>, f64)> = Vec::new();
-    for m in margin_values {
-        let mut cfg = stock_cfg.clone();
-        cfg.margin = m;
-        let label = match m {
-            None => "margin=None (pure W/L)".to_string(),
-            Some(v) => format!("margin={v:.1}"),
-        };
-        let entry = eval_os(label, "margin", cfg);
-        margin_results.push((m, entry.validation.overall.log_loss));
-        axis_sweeps.push(entry);
-    }
-
-    // 3b. Tau sweep
-    let tau_values: [(&str, f64); 8] = [
-        ("tau=0.0000", 0.0),
-        ("tau=0.0417 (25/600)", 25.0 / 600.0),
-        ("tau=0.0833 (25/300)", 25.0 / 300.0),
-        ("tau=0.1500", 0.15),
-        ("tau=0.2500", 0.25),
-        ("tau=0.4000", 0.40),
-        ("tau=0.5000", 0.50),
-        ("tau=0.6000", 0.60),
-    ];
-    let mut tau_results: Vec<(f64, f64)> = Vec::new();
-    for (lbl, t) in tau_values {
-        let mut cfg = stock_cfg.clone();
-        cfg.tau = t;
-        let entry = eval_os(lbl.to_string(), "tau", cfg);
-        tau_results.push((t, entry.validation.overall.log_loss));
-        axis_sweeps.push(entry);
-    }
-
-    // 3c. Beta sweep
-    let beta_values: [(&str, f64); 8] = [
-        ("beta=2.500", 2.5),
-        ("beta=3.333 (25/7.5)", 25.0 / 7.5),
-        ("beta=4.167 (25/6)", 25.0 / 6.0),
-        ("beta=5.500", 5.5),
-        ("beta=7.000", 7.0),
-        ("beta=9.000", 9.0),
-        ("beta=11.000", 11.0),
-        ("beta=13.000", 13.0),
-    ];
-    let mut beta_results: Vec<(f64, f64)> = Vec::new();
-    for (lbl, b) in beta_values {
-        let mut cfg = stock_cfg.clone();
-        cfg.beta = b;
-        let entry = eval_os(lbl.to_string(), "beta", cfg);
-        beta_results.push((b, entry.validation.overall.log_loss));
-        axis_sweeps.push(entry);
-    }
-
-    // 3d. limit_sigma diagnostic
-    {
-        let mut cfg = stock_cfg.clone();
-        cfg.limit_sigma = false;
-        axis_sweeps.push(eval_os(
-            "limit_sigma=false (diagnostic)".to_string(),
-            "limit_sigma",
-            cfg,
-        ));
-    }
-
-    // 3e. International prior sweep
-    let intl_values: [(&str, f64, f64); 5] = [
-        ("intl=(25.0, 8.333) [no prior]", 25.0, 25.0 / 3.0),
-        ("intl=(28.0, 7.0)", 28.0, 7.0),
-        ("intl=(30.0, 6.0)", 30.0, 6.0),
-        ("intl=(32.0, 6.0)", 32.0, 6.0),
-        ("intl=(35.0, 5.0)", 35.0, 5.0),
-    ];
-    let mut intl_results: Vec<((f64, f64), f64)> = Vec::new();
-    for (lbl, mu, sig) in intl_values {
-        let mut cfg = stock_cfg.clone();
-        cfg.international_mu = mu;
-        cfg.international_sigma = sig;
-        let entry = eval_os(lbl.to_string(), "intl_prior", cfg);
-        intl_results.push(((mu, sig), entry.validation.overall.log_loss));
-        axis_sweeps.push(entry);
-    }
-
-    // 4. Joint grid over top validation values + key margin-beta interactions (limit_sigma = true)
-    margin_results.sort_by(|a, b| a.1.total_cmp(&b.1));
-    tau_results.sort_by(|a, b| a.1.total_cmp(&b.1));
-    beta_results.sort_by(|a, b| a.1.total_cmp(&b.1));
-    intl_results.sort_by(|a, b| a.1.total_cmp(&b.1));
-
-    // Always include margin=1.5, 2.5, 3.5, and None in the joint grid because margin and beta
-    // interact strongly (lower margin extracts stronger ordering signal once beta scales probabilities).
-    let mut top_margins: Vec<Option<f64>> = vec![None, Some(1.5), Some(2.5), Some(3.5)];
-    for (m, _) in margin_results.iter().take(2) {
-        if !top_margins.contains(m) {
-            top_margins.push(*m);
-        }
-    }
-    let top_taus: Vec<f64> = tau_results.iter().take(3).map(|(v, _)| *v).collect();
-    let top_betas: Vec<f64> = beta_results.iter().take(4).map(|(v, _)| *v).collect();
-    let top_intls: Vec<(f64, f64)> = vec![intl_results[0].0, (32.0, 6.0)];
-
-    let mut seen_hashes: HashSet<String> = HashSet::new();
-    seen_hashes.insert(stock_cfg.config_hash_sha256());
-    for e in &axis_sweeps {
-        seen_hashes.insert(e.config.config_hash_sha256());
-    }
-
-    let mut joint_candidates = Vec::new();
-    for &m in &top_margins {
-        for &t in &top_taus {
-            for &b in &top_betas {
-                for &(imu, isig) in &top_intls {
-                    let mut cfg = stock_cfg.clone();
-                    cfg.margin = m;
-                    cfg.tau = t;
-                    cfg.beta = b;
-                    cfg.international_mu = imu;
-                    cfg.international_sigma = isig;
-                    cfg.limit_sigma = true;
-                    let h = cfg.config_hash_sha256();
-                    if !seen_hashes.insert(h) {
-                        continue;
-                    }
-                    let m_str = match m {
-                        None => "None".to_string(),
-                        Some(v) => format!("{v:.1}"),
-                    };
-                    let label =
-                        format!("m={m_str}, tau={t:.4}, beta={b:.3}, intl=({imu:.0},{isig:.1})");
-                    joint_candidates.push(eval_os(label, "joint", cfg));
-                }
-            }
-        }
-    }
+    let axis_sweeps = parallel_map(&single_axis_specs(&v1_cfg), eval_os);
+    let mut joint_candidates = parallel_map(&joint_grid_specs(&v1_cfg), eval_os);
     joint_candidates.sort_by(|a, b| {
         a.validation
             .overall
@@ -771,97 +874,32 @@ pub fn run_tuning_sweep(
             .total_cmp(&b.validation.overall.log_loss)
     });
 
-    // 5. Evaluate Section 9.1.2 decision rule:
-    // Candidate must have limit_sigma == true, improve Log-Loss by >= 0.002 on BOTH
-    // validation and test, and not degrade overall ECE on validation or test.
-    let mut all_valid_candidates: Vec<&OpenSkillSweepEntry> = Vec::new();
-    for e in axis_sweeps.iter().chain(joint_candidates.iter()) {
-        if e.config.limit_sigma {
-            all_valid_candidates.push(e);
-        }
-    }
-    // Sort by validation overall Log-Loss ascending (strictly select on validation, gate on test)
-    all_valid_candidates.sort_by(|a, b| {
-        a.validation
-            .overall
-            .log_loss
-            .total_cmp(&b.validation.overall.log_loss)
-    });
+    let decision = decide_adoption(&v1_baseline, &joint_candidates);
 
-    let best_val_overall = all_valid_candidates.first().copied();
-    let best_limit_sigma_false_diagnostic = best_val_overall.map(|best| {
-        let mut cfg = best.config.clone();
-        cfg.limit_sigma = false;
-        eval_os(
-            format!("{} [limit_sigma=false diagnostic]", best.label),
+    let best = joint_candidates.first();
+    let linear_specs: Vec<SweepSpec> = best
+        .into_iter()
+        .flat_map(|b| {
+            [0.001, 0.002, 0.004, 0.006, 0.008, 0.012].map(|per_day| SweepSpec {
+                label: format!("sigma += {per_day:.3}/day on best joint"),
+                axis: "linear_growth",
+                config: b.config.clone(),
+                growth: InactivityGrowth::LinearSigma { per_day },
+            })
+        })
+        .collect();
+    let linear_growth_diagnostics = parallel_map(&linear_specs, eval_os);
+    let best_limit_sigma_false_diagnostic = best.map(|b| {
+        let cfg = OpenSkillConfig {
+            limit_sigma: false,
+            ..b.config.clone()
+        };
+        eval_os(&SweepSpec::new(
+            format!("{} [limit_sigma=false]", b.label),
             "limit_sigma_diagnostic",
             cfg,
-        )
+        ))
     });
-
-    const MIN_LOG_LOSS_GAIN: f64 = 0.002;
-    let stock_val_ll = stock_baseline.validation.overall.log_loss;
-    let stock_test_ll = stock_baseline.test.overall.log_loss;
-    let stock_val_ece = stock_baseline.validation.overall.ece;
-    let stock_test_ece = stock_baseline.test.overall.ece;
-
-    // Strictly select the single best validation candidate first (never peeking at #2/#3 on test),
-    // then verify ONLY that candidate against the held-out test gate.
-    let val_selected = all_valid_candidates.iter().copied().find(|cand| {
-        let val_gain = stock_val_ll - cand.validation.overall.log_loss;
-        let val_ece_ok = cand.validation.overall.ece <= stock_val_ece + 1e-9;
-        val_gain >= MIN_LOG_LOSS_GAIN && val_ece_ok
-    });
-
-    let winner = val_selected.filter(|cand| {
-        let test_gain = stock_test_ll - cand.test.overall.log_loss;
-        let test_ece_ok = cand.test.overall.ece <= stock_test_ece + 1e-9;
-        test_gain >= MIN_LOG_LOSS_GAIN && test_ece_ok
-    });
-
-    let decision = if let Some(w) = winner {
-        let val_gain = stock_val_ll - w.validation.overall.log_loss;
-        let test_gain = stock_test_ll - w.test.overall.log_loss;
-        let val_ece_delta = w.validation.overall.ece - stock_val_ece;
-        let test_ece_delta = w.test.overall.ece - stock_test_ece;
-        TuningDecision {
-            adopt_new_config: true,
-            selected_label: w.label.clone(),
-            selected_config: w.config.clone(),
-            val_log_loss_gain_vs_stock: val_gain,
-            test_log_loss_gain_vs_stock: test_gain,
-            val_ece_delta_vs_stock: val_ece_delta,
-            test_ece_delta_vs_stock: test_ece_delta,
-            reason: format!(
-                "Adopted '{}' because it improves Log-Loss by {:.5} on validation and {:.5} on held-out test (both >= 0.002), without degrading overall ECE (val ΔECE={:+.5}, test ΔECE={:+.5}) while keeping limit_sigma=true.",
-                w.label, val_gain, test_gain, val_ece_delta, test_ece_delta
-            ),
-        }
-    } else {
-        let best_note = match best_val_overall {
-            Some(b) => format!(
-                "Best validation candidate '{}' achieved val ΔLogLoss={:+.5}, test ΔLogLoss={:+.5}, val ΔECE={:+.5}, test ΔECE={:+.5}, which does not satisfy all adoption criteria.",
-                b.label,
-                stock_val_ll - b.validation.overall.log_loss,
-                stock_test_ll - b.test.overall.log_loss,
-                b.validation.overall.ece - stock_val_ece,
-                b.test.overall.ece - stock_test_ece,
-            ),
-            None => "No alternative candidates evaluated.".to_string(),
-        };
-        TuningDecision {
-            adopt_new_config: false,
-            selected_label: stock_baseline.label.clone(),
-            selected_config: stock_cfg,
-            val_log_loss_gain_vs_stock: 0.0,
-            test_log_loss_gain_vs_stock: 0.0,
-            val_ece_delta_vs_stock: 0.0,
-            test_ece_delta_vs_stock: 0.0,
-            reason: format!(
-                "Retained stock OpenSkill v5.2.0 defaults per Section 9.1.2 decision rule. {best_note}"
-            ),
-        }
-    };
 
     TuningSweepReport {
         rating_set,
@@ -874,9 +912,10 @@ pub fn run_tuning_sweep(
         total_matches: matches.len(),
         elo_baselines,
         stock_baseline,
-        pure_wl_baseline,
+        v1_baseline,
         axis_sweeps,
         joint_candidates,
+        linear_growth_diagnostics,
         best_limit_sigma_false_diagnostic,
         decision,
     }

@@ -1,4 +1,4 @@
-use crate::openskill::{Rating, ordinal, rate_plackett_luce};
+use crate::openskill::{Rating, apply_inactivity_sigma_growth, ordinal, rate_plackett_luce};
 use chrono::NaiveDate;
 use domain::{
     Discipline, MatchOverride, MatchRecord, MatchSource, MatchStatus, OpenSkillConfig,
@@ -194,18 +194,6 @@ pub fn replay_all(
     }
 }
 
-fn initial_rating(
-    player_id: i64,
-    intl_map: &HashMap<i64, bool>,
-    config: &OpenSkillConfig,
-) -> Rating {
-    if intl_map.get(&player_id).copied().unwrap_or(false) {
-        Rating::international_prior(config)
-    } else {
-        Rating::default_newcomer(config)
-    }
-}
-
 /// Returns `true` if a match lists the same `player_id` more than once (e.g. an upstream
 /// TournamentSoftware data-entry anomaly where a player appears on both teams or twice on one team).
 pub fn has_duplicate_participants(m: &MatchRecord) -> bool {
@@ -257,39 +245,32 @@ fn replay_ladder(
         let team_a_ids = m.team_a_ids();
         let team_b_ids = m.team_b_ids();
 
-        let team_a_before: Vec<Rating> = team_a_ids
-            .iter()
-            .map(|&pid| {
-                states
-                    .entry(pid)
-                    .or_insert_with(|| PlayerLadderState {
-                        rating: initial_rating(pid, intl_map, config),
+        // Pre-match ratings include uncertainty growth since each player's previous match.
+        let mut ratings_before = |ids: &[i64]| -> Vec<Rating> {
+            ids.iter()
+                .map(|&pid| {
+                    let is_intl = intl_map.get(&pid).copied().unwrap_or(false);
+                    let prior = Rating::prior(is_intl, config);
+                    let st = states.entry(pid).or_insert_with(|| PlayerLadderState {
+                        rating: prior,
                         matches_played: 0,
                         wins: 0,
                         losses: 0,
                         last_match_date: None,
                         last_delta_ordinal: 0.0,
-                    })
-                    .rating
-            })
-            .collect();
-
-        let team_b_before: Vec<Rating> = team_b_ids
-            .iter()
-            .map(|&pid| {
-                states
-                    .entry(pid)
-                    .or_insert_with(|| PlayerLadderState {
-                        rating: initial_rating(pid, intl_map, config),
-                        matches_played: 0,
-                        wins: 0,
-                        losses: 0,
-                        last_match_date: None,
-                        last_delta_ordinal: 0.0,
-                    })
-                    .rating
-            })
-            .collect();
+                    });
+                    apply_inactivity_sigma_growth(
+                        st.rating,
+                        prior.sigma,
+                        st.last_match_date,
+                        m.played_date,
+                        config,
+                    )
+                })
+                .collect()
+        };
+        let team_a_before = ratings_before(&team_a_ids);
+        let team_b_before = ratings_before(&team_b_ids);
 
         let ranks = match m.winner_side {
             WinnerSide::A => [1usize, 2usize],
@@ -750,6 +731,73 @@ mod tests {
             assert_eq!(a.player_id, b.player_id);
             assert_eq!(a.ordinal.to_bits(), b.ordinal.to_bits());
         }
+    }
+
+    #[test]
+    fn layoff_grows_sigma_before_the_next_match_and_winning_never_lowers_ordinal() {
+        let cfg = OpenSkillConfig {
+            sigma_decay_annual_tau: 4.0,
+            sigma_decay_grace_days: 0,
+            ..OpenSkillConfig::production_v1_0_0()
+        };
+        let players = vec![make_player(1, false), make_player(2, false)];
+        let singles = |id: i64| {
+            make_match(
+                id,
+                MatchSource::Usab,
+                1,
+                Discipline::Singles,
+                1,
+                None,
+                2,
+                None,
+                WinnerSide::A,
+                None,
+                MatchStatus::Completed,
+            )
+        };
+        let mut matches: Vec<MatchRecord> = (1..=20).map(singles).collect();
+        let mut comeback = singles(21);
+        comeback.played_date += chrono::Duration::days(365);
+        matches.push(comeback);
+
+        let out = replay_all(&players, &matches, &[], &cfg);
+        let hist: Vec<_> = out
+            .history
+            .iter()
+            .filter(|h| h.rating_set == RatingSet::Usab && h.player_id == 1)
+            .collect();
+        let (before, after) = (hist[19], hist[20]);
+        let grown = apply_inactivity_sigma_growth(
+            Rating::new(before.mu_after, before.sigma_after),
+            cfg.sigma,
+            Some(before.played_date),
+            after.played_date,
+            &cfg,
+        );
+        assert!(grown.sigma > before.sigma_after + 0.1);
+
+        // The match delta is measured from the grown pre-match rating.
+        assert!((after.ordinal_after - after.delta_ordinal - ordinal(grown, &cfg)).abs() < 1e-9);
+        assert!(after.sigma_after <= grown.sigma);
+        assert!(hist.iter().all(|h| h.delta_ordinal >= 0.0));
+
+        // Same-day matches are unaffected by decay.
+        let v1 = replay_all(
+            &players,
+            &matches[..20],
+            &[],
+            &OpenSkillConfig::production_v1_0_0(),
+        );
+        let v1_last = v1
+            .history
+            .iter()
+            .rfind(|h| h.rating_set == RatingSet::Usab && h.player_id == 1)
+            .unwrap();
+        assert_eq!(
+            v1_last.ordinal_after.to_bits(),
+            before.ordinal_after.to_bits()
+        );
     }
 
     #[test]

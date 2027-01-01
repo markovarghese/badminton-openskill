@@ -1,4 +1,4 @@
-use crate::openskill::{Rating, predict_win, rate_plackett_luce};
+use crate::openskill::{Rating, apply_inactivity_sigma_growth, predict_win, rate_plackett_luce};
 use crate::replay::{
     apply_overrides, has_duplicate_participants, match_openskill_scores,
     sort_matches_deterministically,
@@ -362,7 +362,7 @@ fn collect_prequential_samples(
     let mut effective = apply_overrides(matches, overrides);
     sort_matches_deterministically(&mut effective);
 
-    let mut states: HashMap<(Discipline, i64), (Rating, i32)> = HashMap::new();
+    let mut states: HashMap<(Discipline, i64), (Rating, i32, Option<NaiveDate>)> = HashMap::new();
     let mut samples = Vec::new();
 
     for m in &effective {
@@ -381,35 +381,22 @@ fn collect_prequential_samples(
 
         let team_a_ids = m.team_a_ids();
         let team_b_ids = m.team_b_ids();
-        let mut team_a_ratings = Vec::with_capacity(team_a_ids.len());
-        let mut team_b_ratings = Vec::with_capacity(team_b_ids.len());
         let mut min_prior = i32::MAX;
-
-        for &pid in &team_a_ids {
-            let entry = states.entry((m.discipline, pid)).or_insert_with(|| {
-                let r = if intl_map.get(&pid).copied().unwrap_or(false) {
-                    Rating::international_prior(config)
-                } else {
-                    Rating::default_newcomer(config)
-                };
-                (r, 0)
-            });
-            min_prior = min_prior.min(entry.1);
-            team_a_ratings.push(entry.0);
-        }
-
-        for &pid in &team_b_ids {
-            let entry = states.entry((m.discipline, pid)).or_insert_with(|| {
-                let r = if intl_map.get(&pid).copied().unwrap_or(false) {
-                    Rating::international_prior(config)
-                } else {
-                    Rating::default_newcomer(config)
-                };
-                (r, 0)
-            });
-            min_prior = min_prior.min(entry.1);
-            team_b_ratings.push(entry.0);
-        }
+        let mut ratings_before = |ids: &[i64]| -> Vec<Rating> {
+            ids.iter()
+                .map(|&pid| {
+                    let is_intl = intl_map.get(&pid).copied().unwrap_or(false);
+                    let prior = Rating::prior(is_intl, config);
+                    let st = states
+                        .entry((m.discipline, pid))
+                        .or_insert((prior, 0, None));
+                    min_prior = min_prior.min(st.1);
+                    apply_inactivity_sigma_growth(st.0, prior.sigma, st.2, m.played_date, config)
+                })
+                .collect()
+        };
+        let team_a_ratings = ratings_before(&team_a_ids);
+        let team_b_ratings = ratings_before(&team_b_ids);
 
         // Record prequential sample STRICTLY BEFORE rating update
         if min_prior >= warmup_matches
@@ -453,11 +440,13 @@ fn collect_prequential_samples(
             let entry = states.get_mut(&(m.discipline, pid)).unwrap();
             entry.0 = updated[0][idx];
             entry.1 += 1;
+            entry.2 = Some(m.played_date);
         }
         for (idx, &pid) in team_b_ids.iter().enumerate() {
             let entry = states.get_mut(&(m.discipline, pid)).unwrap();
             entry.0 = updated[1][idx];
             entry.1 += 1;
+            entry.2 = Some(m.played_date);
         }
     }
 
