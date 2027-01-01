@@ -1,5 +1,25 @@
 # Changelog
 
+## [2.0.0](https://github.com/markovarghese/badminton-openskill/compare/v1.3.0...v2.0.0) (2027-01-01)
+
+
+### ⚠ BREAKING CHANGES
+
+* ratings are recomputed under a new model on first startup.
+
+### Features
+
+* add calendar-time sigma growth and joint tuning sweep ([97d13ab](https://github.com/markovarghese/badminton-openskill/commit/97d13ab3ebc4e54c4f1b3139d08918fb879ba316))
+* adopt v2.0.0 rating config with calendar-time uncertainty ([7a38ca3](https://github.com/markovarghese/badminton-openskill/commit/7a38ca3bd38951423f3605542e33bf70d0cab49e))
+* anchor live ratings to the latest rated match date ([b5698b3](https://github.com/markovarghese/badminton-openskill/commit/b5698b313ff16069902b82c74cf2f02e0f09470f))
+* serve live daily ratings and show inactivity drift on charts ([d82b00e](https://github.com/markovarghese/badminton-openskill/commit/d82b00e2aa8b29b378acd195f8fa018a180d91d5))
+* use US Central Time for age groups and expose as_of_date ([1272cc8](https://github.com/markovarghese/badminton-openskill/commit/1272cc89d14537ba514ed275d5fff173e608d958))
+
+
+### Bug Fixes
+
+* keep chart timeframes when a player was inactive throughout ([9f71798](https://github.com/markovarghese/badminton-openskill/commit/9f7179846bd3d4c3ab9780ad726b0c16940048f3))
+
 ## [1.3.0](https://github.com/markovarghese/badminton-openskill/compare/v1.2.1...v1.3.0) (2026-12-31)
 
 
