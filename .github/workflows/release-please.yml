@@ -15,6 +15,7 @@ jobs:
     permissions:
       contents: write
       pull-requests: write
+      actions: write # start CI on the Release PR branch
     outputs:
       release_created: ${{ steps.release.outputs.release_created }}
       tag_name: ${{ steps.release.outputs.tag_name }}
@@ -24,6 +25,16 @@ jobs:
         with:
           config-file: release-please-config.json
           manifest-file: .release-please-manifest.json
+      # GitHub does not run `pull_request` workflows for PRs opened with GITHUB_TOKEN, but does allow
+      # it to send `workflow_dispatch`. The checks attach to the branch's head commit, so they count
+      # as the Release PR's required checks.
+      - name: Start CI on the Release PR branch
+        if: ${{ steps.release.outputs.prs_created == 'true' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PR_BRANCH: ${{ fromJSON(steps.release.outputs.pr).headBranchName }}
+        run: gh workflow run ci.yml --ref "${PR_BRANCH}"
 
   deploy:
     needs: release-please
