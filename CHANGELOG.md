@@ -1,5 +1,13 @@
 # Changelog
 
+## [2.1.0](https://github.com/markovarghese/badminton-openskill/compare/v2.0.0...v2.1.0) (2027-01-01)
+
+
+### Features
+
+* explain on /predict when the lower-rated side is favored ([8858dc8](https://github.com/markovarghese/badminton-openskill/commit/8858dc845a0f2bf97922644fb6facbae015585d6))
+* explain on /predict when the lower-rated side is favored ([06ac944](https://github.com/markovarghese/badminton-openskill/commit/06ac944e78edea49338db8ea897f0e6c2076aa43))
+
 ## [2.0.0](https://github.com/markovarghese/badminton-openskill/compare/v1.3.0...v2.0.0) (2027-01-01)
 
 
