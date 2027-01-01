@@ -15,25 +15,35 @@ jobs:
     permissions:
       contents: write
       pull-requests: write
-      actions: write # start CI on the Release PR branch
     outputs:
       release_created: ${{ steps.release.outputs.release_created }}
       tag_name: ${{ steps.release.outputs.tag_name }}
+      prs_created: ${{ steps.release.outputs.prs_created }}
+      pr: ${{ steps.release.outputs.pr }}
     steps:
       - id: release
         uses: googleapis/release-please-action@v5
         with:
           config-file: release-please-config.json
           manifest-file: .release-please-manifest.json
-      # GitHub does not run `pull_request` workflows for PRs opened with GITHUB_TOKEN, but does allow
-      # it to send `workflow_dispatch`. The checks attach to the branch's head commit, so they count
-      # as the Release PR's required checks.
-      - name: Start CI on the Release PR branch
-        if: ${{ steps.release.outputs.prs_created == 'true' }}
-        env:
+
+  # GitHub does not run `pull_request` workflows for PRs opened with GITHUB_TOKEN, but does allow it
+  # to send `workflow_dispatch`. The checks attach to the branch's head commit, so they count as the
+  # Release PR's required checks. This is a separate job so that a failure here cannot block `deploy`,
+  # and because a step's `env` is evaluated (and fromJSON fails on an empty `pr`) even if `if` is false.
+  release-pr-ci:
+    name: Start CI on the Release PR branch
+    needs: release-please
+    if: ${{ needs.release-please.outputs.prs_created == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    steps:
+      - env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          PR_BRANCH: ${{ fromJSON(steps.release.outputs.pr).headBranchName }}
+          PR_BRANCH: ${{ fromJSON(needs.release-please.outputs.pr).headBranchName }}
         run: gh workflow run ci.yml --ref "${PR_BRANCH}"
 
   deploy:
