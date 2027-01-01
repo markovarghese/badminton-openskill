@@ -89,9 +89,10 @@
         <strong>μ</strong> (mu) is our estimate of a player's true skill, and <strong>σ</strong>
         (sigma) is uncertainty. Players with fewer than {provMin} rated matches show a
         <span class="badge badge-prov">Prov</span> badge and have higher uncertainty, so their
-        rating moves faster early on and stabilizes as they play more matches. After
-        {meta?.openskill.sigma_decay_grace_days ?? 30} days without a match, σ slowly grows again, so
-        a rating eases down during a break even though μ stays the same.
+        rating moves faster early on and stabilizes as they play more matches. If others
+        keep competing while a player sits out more than
+        {meta?.openskill.sigma_decay_grace_days ?? 30} days, σ slowly grows again, so the rating eases
+        down even though μ stays the same.
       </p>
     </div>
     <div>
@@ -196,8 +197,10 @@
       faster. This replaces the fixed per-match <code>τ</code> used in v1.0.0.
     </p>
     <p>
-      <strong>Daily updates:</strong> Live ratings, ranks and junior age groups roll over at midnight
-      US Central Time{#if meta}{' '}(currently <span class="mono">{meta.as_of_date}</span>){/if}.
+      <strong>Measured to the latest match, not today:</strong> Time away is counted up to the
+      most recent rated match in the rating set{#if meta}{' '}(USAB: <span class="mono">{meta.as_of_date}</span>){/if},
+      so nobody drifts during an off-season when no one is playing. Junior age groups follow the
+      calendar and roll over on January 1, US Central Time.
     </p>
     <p>
       <strong>Display Ordinal:</strong>

@@ -44,8 +44,10 @@ export interface ModelValidationSummary {
 }
 
 export interface MetaResponse {
-  /** Current US Central calendar date (YYYY-MM-DD) on the server. */
+  /** Latest rated match date (YYYY-MM-DD) that live ratings are projected to. */
   as_of_date: string;
+  /** Same, for the combined club rating set. */
+  club_as_of_date: string;
   app_version: string;
   git_sha: string;
   openskill: OpenSkillParams;
@@ -93,7 +95,7 @@ export interface RankingRow {
 }
 
 export interface RankingsResponse {
-  /** Current US Central calendar date (YYYY-MM-DD) on the server. */
+  /** Latest rated match date (YYYY-MM-DD) that live ratings are projected to. */
   as_of_date: string;
   set: RatingSet;
   discipline: Discipline;
@@ -155,8 +157,10 @@ export interface PlayerMatch {
 }
 
 export interface PlayerDetailResponse {
-  /** Current US Central calendar date (YYYY-MM-DD) on the server. */
+  /** Latest rated match date (YYYY-MM-DD) that live ratings are projected to. */
   as_of_date: string;
+  /** Same, for the combined club rating set. */
+  club_as_of_date: string;
   player_id: number;
   player_key: string;
   player_url: string;
@@ -317,7 +321,7 @@ export interface ExpectedScoreProjection {
 }
 
 export interface PredictResponse {
-  /** Current US Central calendar date (YYYY-MM-DD) on the server. */
+  /** Latest rated match date (YYYY-MM-DD) that live ratings are projected to. */
   as_of_date: string;
   set: RatingSet;
   discipline: Discipline;

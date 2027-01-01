@@ -7,8 +7,8 @@ pub fn us_central_date(dt: DateTime<Utc>) -> NaiveDate {
     dt.with_timezone(&Chicago).date_naive()
 }
 
-/// Today's calendar date in US Central Time. This is the site-wide boundary for
-/// age-group rollovers and daily live rating projections; audit timestamps stay in UTC.
+/// Today's calendar date in US Central Time. This is the boundary for
+/// age-group rollovers; live ratings use the latest match date, and audit timestamps stay in UTC.
 pub fn us_central_today() -> NaiveDate {
     us_central_date(Utc::now())
 }

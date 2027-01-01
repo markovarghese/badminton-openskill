@@ -10,7 +10,7 @@ use ratings::{Rating, ordinal, replay_all};
 use serde_json::{Value, json};
 use server::{AppState, DateClock, RankingsCache, build_router, build_router_with_analytics};
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use tower::ServiceExt;
 
 fn sample_app_state() -> AppState {
@@ -890,11 +890,13 @@ fn clock_at(rfc3339: &str) -> DateClock {
 }
 
 #[tokio::test]
-async fn endpoints_expose_as_of_date_and_roll_age_groups_at_us_central_midnight() {
+async fn age_groups_roll_at_us_central_midnight_while_as_of_date_stays_at_latest_match() {
     // Player 1 was born in 2016: U11 through 2026, U13 from US Central midnight on Jan 1.
-    for (instant, date, group) in [
-        ("2027-01-01T02:00:00Z", "2026-12-31", "U11"),
-        ("2027-01-01T06:00:00Z", "2027-01-01", "U13"),
+    // Ratings stay at the latest rated USAB match (2026-07-23) on both sides of midnight.
+    let date = "2026-07-23";
+    for (instant, group) in [
+        ("2027-01-01T02:00:00Z", "U11"),
+        ("2027-01-01T06:00:00Z", "U13"),
     ] {
         let state = sample_app_state().with_clock(clock_at(instant));
         let app = build_router(state, Path::new("./nonexistent-dist"));
@@ -925,15 +927,19 @@ async fn endpoints_expose_as_of_date_and_roll_age_groups_at_us_central_midnight(
     }
 }
 
-/// Two USAB singles players with nearly equal ratings: player 1 leads but last played long
-/// before player 2.
-fn inactivity_cache() -> RankingsCache {
+/// Players 1 and 4 have nearly equal USAB and club singles ratings. Player 1 leads but last
+/// played in January; player 4 played on `usab_latest` (USAB) and `club_latest` (club).
+fn inactivity_cache(
+    usab_latest: NaiveDate,
+    club_latest: NaiveDate,
+    today: NaiveDate,
+) -> RankingsCache {
     let base = sample_app_state();
     let cache = base.cache.try_read().unwrap().clone();
     let players: Vec<Player> = [1, 4].map(|id| cache.players[&id].clone()).into();
     let cfg = OpenSkillConfig::default();
-    let rating = |player_id: i64, mu: f64, rank: i32, last: (i32, u32, u32)| PlayerRating {
-        rating_set: RatingSet::Usab,
+    let rating = |rating_set, player_id: i64, mu: f64, rank_overall: i32, last| PlayerRating {
+        rating_set,
         discipline: Discipline::Singles,
         player_id,
         mu,
@@ -942,41 +948,56 @@ fn inactivity_cache() -> RankingsCache {
         matches_played: 20,
         wins: 15,
         losses: 5,
-        last_match_date: NaiveDate::from_ymd_opt(last.0, last.1, last.2),
+        last_match_date: Some(last),
         last_delta_ordinal: 4.0,
         is_provisional: false,
-        rank_overall: rank,
+        rank_overall,
     };
-    RankingsCache::from_snapshot(
+    let january = ymd(2026, 1, 10);
+    RankingsCache::from_snapshot_at(
         DatabaseSnapshot {
             players,
             tournaments: vec![],
             matches: vec![],
             overrides: vec![],
             ratings: vec![
-                rating(1, 30.0, 1, (2026, 1, 10)),
-                rating(4, 29.5, 2, (2026, 6, 20)),
+                rating(RatingSet::Usab, 1, 30.0, 1, january),
+                rating(RatingSet::Usab, 4, 29.5, 2, usab_latest),
+                rating(RatingSet::Club, 1, 30.0, 1, january),
+                rating(RatingSet::Club, 4, 29.5, 2, club_latest),
             ],
             history: vec![],
             sync_state: SyncState::default(),
         },
         cfg,
+        today,
     )
 }
 
+fn ymd(y: i32, m: u32, d: u32) -> NaiveDate {
+    NaiveDate::from_ymd_opt(y, m, d).unwrap()
+}
+
 #[tokio::test]
-async fn live_ratings_agree_across_endpoints_and_roll_over_without_rehydrating() {
-    let today = Arc::new(Mutex::new(NaiveDate::from_ymd_opt(2026, 1, 20).unwrap()));
-    let clock = Arc::clone(&today);
-    let state = AppState::new(Arc::new(inactivity_cache()), "2.0.0".into(), "test".into())
-        .with_clock(Arc::new(move || *clock.lock().unwrap()));
+async fn live_ratings_agree_across_endpoints_and_use_each_sets_latest_match() {
+    // USAB play stopped 10 days after player 1's last match; club play went on until June.
+    let (usab, club) = (ymd(2026, 1, 20), ymd(2026, 6, 20));
+    let state = AppState::new(
+        Arc::new(inactivity_cache(usab, club, ymd(2027, 1, 1))),
+        "2.0.0".into(),
+        "test".into(),
+    );
     let app = build_router(state, Path::new("./nonexistent-dist"));
 
-    // (date, expected rank of player 1, whether player 1's rating has drifted)
-    for (date, rank, drifted) in [((2026, 1, 20), 1, false), ((2026, 7, 1), 2, true)] {
-        *today.lock().unwrap() = NaiveDate::from_ymd_opt(date.0, date.1, date.2).unwrap();
+    let (_, meta) = get_json(&app, "/api/meta").await;
+    assert_eq!(meta["as_of_date"], usab.to_string());
+    assert_eq!(meta["club_as_of_date"], club.to_string());
 
-        let (_, rankings) = get_json(&app, "/api/rankings?set=usab&discipline=singles").await;
+    // (set, its as-of date, expected rank of player 1, whether player 1 has drifted)
+    for (set, as_of, rank, drifted) in [("usab", usab, 1, false), ("club", club, 2, true)] {
+        let uri = format!("/api/rankings?set={set}&discipline=singles");
+        let (_, rankings) = get_json(&app, &uri).await;
+        assert_eq!(rankings["as_of_date"], as_of.to_string());
         let row = &rankings["items"][rank as usize - 1];
         assert_eq!(row["player_id"], 1);
         assert_eq!(row["rank_overall"], rank);
@@ -985,17 +1006,17 @@ async fn live_ratings_agree_across_endpoints_and_roll_over_without_rehydrating()
         assert_eq!(row["sigma"].as_f64().unwrap() > 5.0, drifted);
 
         let (_, detail) = get_json(&app, "/api/players/1").await;
-        let card = &detail["ratings"]["usab_singles"];
-        let (_, search) = get_json(
-            &app,
-            "/api/players/search?q=jordan&set=usab&discipline=singles",
-        )
-        .await;
+        assert_eq!(detail["as_of_date"], usab.to_string());
+        assert_eq!(detail["club_as_of_date"], club.to_string());
+        let card = &detail["ratings"][format!("{set}_singles")];
+        let uri = format!("/api/players/search?q=jordan&set={set}&discipline=singles");
+        let (_, search) = get_json(&app, &uri).await;
         let pred = post_predict(
             &app,
-            json!({"set": "usab", "discipline": "singles", "team_a": [1], "team_b": [4]}),
+            json!({"set": set, "discipline": "singles", "team_a": [1], "team_b": [4]}),
         )
         .await;
+        assert_eq!(pred["as_of_date"], as_of.to_string());
         let predicted = &pred["team_a_players"][0];
         for other in [card, &search[0], predicted] {
             assert_eq!(other["ordinal"], row["ordinal"]);
@@ -1012,16 +1033,39 @@ async fn live_ratings_agree_across_endpoints_and_roll_over_without_rehydrating()
 }
 
 #[test]
-fn live_snapshot_is_shared_within_a_day_and_matches_stored_ranks_without_decay() {
-    let cache = inactivity_cache();
-    let day = NaiveDate::from_ymd_opt(2026, 1, 20).unwrap();
-    let first = cache.live(day);
-    assert!(Arc::ptr_eq(&first, &cache.live(day)));
-    assert!(!Arc::ptr_eq(&first, &cache.live(day.succ_opt().unwrap())));
-    for (key, stored) in &cache.player_ratings {
-        let live = first.ratings[key];
-        assert_eq!(live.sigma.to_bits(), stored.sigma.to_bits());
-        assert_eq!(live.ordinal.to_bits(), stored.ordinal.to_bits());
-        assert_eq!(live.rank_overall, stored.rank_overall);
+fn ratings_do_not_drift_while_no_matches_are_played() {
+    let latest = ymd(2026, 6, 20);
+    let now = inactivity_cache(latest, latest, latest);
+    let later = inactivity_cache(latest, latest, ymd(2028, 6, 20));
+    assert_eq!(later.as_of_date(RatingSet::Usab), latest);
+    for (key, r) in &now.player_ratings {
+        let after = &later.player_ratings[key];
+        assert_eq!(r.sigma.to_bits(), after.sigma.to_bits());
+        assert_eq!(r.ordinal.to_bits(), after.ordinal.to_bits());
+        assert_eq!(r.rank_overall, after.rank_overall);
     }
+}
+
+#[test]
+fn as_of_date_is_capped_at_today_and_falls_back_to_today_without_ratings() {
+    let today = ymd(2026, 3, 1);
+    let future = inactivity_cache(ymd(2026, 12, 1), ymd(2026, 2, 1), today);
+    assert_eq!(future.as_of_date(RatingSet::Usab), today);
+    assert_eq!(future.as_of_date(RatingSet::Club), ymd(2026, 2, 1));
+
+    let empty = RankingsCache::from_snapshot_at(
+        DatabaseSnapshot {
+            players: vec![],
+            tournaments: vec![],
+            matches: vec![],
+            overrides: vec![],
+            ratings: vec![],
+            history: vec![],
+            sync_state: SyncState::default(),
+        },
+        OpenSkillConfig::default(),
+        today,
+    );
+    assert_eq!(empty.as_of_date(RatingSet::Usab), today);
+    assert_eq!(empty.as_of_date(RatingSet::Club), today);
 }

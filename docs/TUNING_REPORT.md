@@ -31,7 +31,7 @@ The final config was **not** the automatic selection: the last step used held-ou
 1. **Automatic selection.** The sweep scores 10,080 joint configs, picks the best one that meets the Log-Loss and ECE gates on validation, then checks only that one on test.
 2. **It failed narrowly.** The pick (`m=3.5, b=7.5, t=0.00, at=8.0, g=30, intl=(25,8.3)`) gained 0.00783 Log-Loss on test, but its test ECE was `0.02501` against `0.02446`. The miss of 0.00055 is well below the roughly 0.0025 sampling noise of that ECE.
 3. **`beta` was raised from 7.5 to 8.0.** This meets all gates on both splits (test ECE `0.02247` at growth 8).
-4. **Growth was lowered from 8 to 6.** At 8, a third of recently active players already sit at the σ cap, which makes confidence tiers meaningless. At 6 the spread is healthier and test Log-Loss is almost unchanged (Section 4).
+4. **Growth was lowered from 8 to 6.** At 8, a quarter of recently active players sit at the σ cap, against 11% at 6. At 6 the spread is healthier, which keeps the confidence tiers useful, and test Log-Loss is almost unchanged (Section 4).
 
 > [!IMPORTANT]
 > Steps 3 and 4 were decided by the maintainer after seeing test results, so the test figures for v2.0.0 are slightly optimistic. The gain is far larger than the differences between these neighboring configs. Matches played after December 2026 will give a clean check.
@@ -116,42 +116,42 @@ Alternatives applied to the best joint config: σ growing by a fixed amount per 
 
 ## 4. Growth rate and σ spread
 
-All rows use margin 3.5, beta 8.0 and tau 0. "Active" means a rated singles match in the last 180 days, as of 2027-01-01.
+All rows use margin 3.5, beta 8.0 and tau 0. Live σ is as of 2026-12-20, the latest rated match. "Active" means a rated singles match in the 180 days before that.
 
 | Growth / year | Grace | Val LL gain | Test LL gain | Val ECE | Test ECE | Live σ p25 / p50 / p75 (active) | At cap (active) | At cap (all) |
 |---:|---:|---:|---:|---:|---:|---|---:|---:|
-| 3 | 0 | `+0.00119` | `+0.00527` | `0.01542` | `0.01983` | 6.32 / 7.21 / 7.83 | 2% | 37% |
-| 3 | 14 | `+0.00067` | `+0.00438` | `0.01557` | `0.01996` | 6.04 / 7.00 / 7.73 | 1% | 34% |
-| 3 | 30 | `+0.00000` | `+0.00312` | `0.01580` | `0.02026` | 5.74 / 6.83 / 7.64 | 1% | 31% |
-| 4 | 0 | `+0.00235` | `+0.00700` | `0.01489` | `0.02058` | 7.02 / 7.72 / 8.13 | 12% | 54% |
-| 4 | 14 | `+0.00183` | `+0.00635` | `0.01516` | `0.02023` | 6.62 / 7.47 / 8.00 | 6% | 50% |
-| 4 | 30 | `+0.00093` | `+0.00498` | `0.01544` | `0.01975` | 6.21 / 7.23 / 7.85 | 3% | 46% |
-| 5 | 0 | `+0.00302` | `+0.00742` | `0.01656` | `0.02228` | 7.63 / 8.05 / 8.33 | 27% | 65% |
-| 5 | 14 | `+0.00286` | `+0.00760` | `0.01534` | `0.02059` | 7.18 / 7.81 / 8.21 | 17% | 59% |
-| 5 | 30 | `+0.00197` | `+0.00659` | `0.01507` | `0.01983` | 6.67 / 7.55 / 8.05 | 9% | 54% |
-| 6 | 0 | `+0.00272` | `+0.00604` | `0.01757` | `0.02499` | 7.97 / 8.26 / 8.33 | 42% | 72% |
-| 6 | 14 | `+0.00337` | `+0.00771` | `0.01640` | `0.02206` | 7.60 / 8.03 / 8.33 | 29% | 66% |
-| **6** | **30** | `+0.00287` | `+0.00762` | `0.01492` | `0.02013` | 7.06 / 7.77 / 8.20 | 18% | 60% |
-| 8 | 0 | `+0.00085` | `+0.00288` | `0.02010` | `0.02854` | 8.23 / 8.33 / 8.33 | 66% | 84% |
-| 8 | 14 | `+0.00257` | `+0.00548` | `0.01838` | `0.02509` | 7.97 / 8.33 / 8.33 | 49% | 76% |
-| 8 | 30 | `+0.00360` | `+0.00779` | `0.01610` | `0.02247` | 7.62 / 8.04 / 8.33 | 33% | 68% |
+| 3 | 0 | `+0.00119` | `+0.00527` | `0.01542` | `0.01983` | 6.29 / 7.18 / 7.81 | 2% | 36% |
+| 3 | 14 | `+0.00067` | `+0.00438` | `0.01557` | `0.01996` | 6.03 / 6.99 / 7.72 | 1% | 33% |
+| 3 | 30 | `+0.00000` | `+0.00312` | `0.01580` | `0.02026` | 5.73 / 6.82 / 7.63 | 0% | 30% |
+| 4 | 0 | `+0.00235` | `+0.00700` | `0.01489` | `0.02058` | 6.99 / 7.68 / 8.10 | 9% | 53% |
+| 4 | 14 | `+0.00183` | `+0.00635` | `0.01516` | `0.02023` | 6.59 / 7.45 / 7.97 | 4% | 49% |
+| 4 | 30 | `+0.00093` | `+0.00498` | `0.01544` | `0.01975` | 6.18 / 7.20 / 7.82 | 2% | 45% |
+| 5 | 0 | `+0.00302` | `+0.00742` | `0.01656` | `0.02228` | 7.58 / 7.99 / 8.31 | 24% | 63% |
+| 5 | 14 | `+0.00286` | `+0.00760` | `0.01534` | `0.02059` | 7.13 / 7.78 / 8.16 | 13% | 57% |
+| 5 | 30 | `+0.00197` | `+0.00659` | `0.01507` | `0.01983` | 6.63 / 7.52 / 8.01 | 6% | 53% |
+| 6 | 0 | `+0.00272` | `+0.00604` | `0.01757` | `0.02499` | 7.90 / 8.18 / 8.33 | 36% | 69% |
+| 6 | 14 | `+0.00337` | `+0.00771` | `0.01640` | `0.02206` | 7.55 / 7.98 / 8.33 | 25% | 64% |
+| **6** | **30** | `+0.00287` | `+0.00762` | `0.01492` | `0.02013` | 7.00 / 7.74 / 8.14 | 11% | 57% |
+| 8 | 0 | `+0.00085` | `+0.00288` | `0.02010` | `0.02854` | 8.10 / 8.33 / 8.33 | 56% | 79% |
+| 8 | 14 | `+0.00257` | `+0.00548` | `0.01838` | `0.02509` | 7.88 / 8.20 / 8.33 | 42% | 72% |
+| 8 | 30 | `+0.00360` | `+0.00779` | `0.01610` | `0.02247` | 7.57 / 8.00 / 8.33 | 25% | 64% |
 
 A player at σ = 6.5 who takes six months off reaches 7.57 at growth 6 (−64 rating points) and 8.31 at growth 8 (−109).
 
 ## 5. Rating and σ distribution (v2.0.0, USAB singles, non-provisional)
 
-As of 2027-01-01.
+As of 2026-12-20, the latest rated USAB match. The site projects live ratings to this date, not to today, so the numbers only move when new matches are played.
 
 | Group | Measure | p05 | p10 | p25 | p50 | p75 | p90 | p95 | p99 | max |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
 | all non-provisional (n = 2,458) | σ after last match | 6.15 | 6.63 | 7.38 | 7.89 | 8.10 | 8.22 | 8.26 | 8.31 | 8.33 |
-| all non-provisional (n = 2,458) | Live σ | 6.33 | 6.90 | 7.81 | 8.33 | 8.33 | 8.33 | 8.33 | 8.33 | 8.33 |
-| all non-provisional (n = 2,458) | Live rating | 1080 | 1150 | 1286 | 1486 | 1796 | 2153 | 2353 | 2695 | 3139 |
+| all non-provisional (n = 2,458) | Live σ | 6.31 | 6.86 | 7.78 | 8.33 | 8.33 | 8.33 | 8.33 | 8.33 | 8.33 |
+| all non-provisional (n = 2,458) | Live rating | 1080 | 1150 | 1287 | 1486 | 1797 | 2155 | 2355 | 2699 | 3144 |
 | active in last 180 days (n = 1,178) | σ after last match | 5.86 | 6.15 | 6.89 | 7.67 | 8.06 | 8.20 | 8.24 | 8.31 | 8.33 |
-| active in last 180 days (n = 1,178) | Live σ | 5.97 | 6.32 | 7.06 | 7.77 | 8.20 | 8.33 | 8.33 | 8.33 | 8.33 |
-| active in last 180 days (n = 1,178) | Live rating | 1129 | 1214 | 1341 | 1584 | 1945 | 2291 | 2489 | 2780 | 3139 |
+| active in last 180 days (n = 1,178) | Live σ | 5.93 | 6.26 | 7.00 | 7.74 | 8.14 | 8.33 | 8.33 | 8.33 | 8.33 |
+| active in last 180 days (n = 1,178) | Live rating | 1130 | 1214 | 1342 | 1589 | 1946 | 2297 | 2494 | 2785 | 3144 |
 
-**Confidence tiers on `/predict`:** High is σ ≤ 7.1, Medium is σ ≤ 8.0, Low is above that. They use active players, because more than half of all players are at the cap. The cutoffs sit near the 25th and 62nd percentiles, matching the proportions of the v1.0.0 tiers.
+**Confidence tiers on `/predict`:** High is σ ≤ 7.1, Medium is σ ≤ 8.0, Low is above that. They use active players, because more than half of all players are at the cap. For active players, High covers 27% in singles (30% in doubles), and High plus Medium covers 64% in both. The quartiles in singles are 7.00, 7.74 and 8.14.
 
 ## 6. Slices
 

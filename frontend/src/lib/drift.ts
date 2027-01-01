@@ -2,13 +2,13 @@ import type { HistoryPoint } from './api';
 
 /** A player's current rating as served by the API, including inactivity growth. */
 export interface LiveRating {
-  /** US Central calendar date the rating applies to (YYYY-MM-DD). */
+  /** Latest rated match date in the rating set (YYYY-MM-DD). */
   asOfDate: string;
   ordinal: number;
   sigma: number;
 }
 
-/** The "Today" end of the dashed segment drawn after a player's last match. */
+/** The "As of" end of the dashed segment drawn after a player's last match. */
 export interface DriftPoint {
   ms: number;
   asOfDate: string;

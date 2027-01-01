@@ -6,7 +6,8 @@ use domain::{Discipline, OpenSkillConfig, RatingSet, load_and_validate_csv_dir, 
 use ratings::{
     CalibrationFitReport, EvalMetrics, EvaluateOptions, EvaluationReport, OpenSkillSweepEntry,
     RatingDistribution, SplitMetrics, TuningSweepReport, evaluate_walk_forward,
-    fit_calibration_curves, rating_distributions, replay_ratings_in_place, run_tuning_sweep,
+    fit_calibration_curves, live_as_of_date, rating_distributions, replay_ratings_in_place,
+    run_tuning_sweep,
 };
 use server::{ServerConfig, run_server};
 use std::path::PathBuf;
@@ -442,7 +443,7 @@ async fn main() -> Result<()> {
                 &inputs.overrides,
                 &cfg,
             );
-            let as_of = us_central_today();
+            let as_of = live_as_of_date(&player_ratings, rating_set, us_central_today());
             let distributions = rating_distributions(
                 &inputs.players,
                 &player_ratings,

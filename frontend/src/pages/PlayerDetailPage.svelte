@@ -167,7 +167,8 @@
   let liveRating = $derived.by(() => {
     const card = player ? getCard(player, selectedChart) : null;
     if (!player || !card) return null;
-    return { asOfDate: player.as_of_date, ordinal: card.ordinal, sigma: card.sigma };
+    const asOfDate = isUsabLadder ? player.as_of_date : player.club_as_of_date;
+    return { asOfDate, ordinal: card.ordinal, sigma: card.sigma };
   });
 
   let isUsabLadder = $derived(selectedChart.startsWith('usab_'));

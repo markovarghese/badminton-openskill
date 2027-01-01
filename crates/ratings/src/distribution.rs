@@ -4,6 +4,21 @@ use domain::{Discipline, OpenSkillConfig, Player, PlayerRating, RatingSet};
 use serde::Serialize;
 use std::collections::HashMap;
 
+/// The date a rating set's live ratings are projected to: its latest rated match, capped at
+/// `today`, or `today` if it has no ratings. Nobody drifts while no new matches are played.
+pub fn live_as_of_date(
+    ratings: &[PlayerRating],
+    rating_set: RatingSet,
+    today: NaiveDate,
+) -> NaiveDate {
+    ratings
+        .iter()
+        .filter(|r| r.rating_set == rating_set)
+        .filter_map(|r| r.last_match_date)
+        .max()
+        .map_or(today, |latest| latest.min(today))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
 pub struct Percentiles {
     pub p05: f64,

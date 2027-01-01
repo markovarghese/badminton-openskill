@@ -27,7 +27,7 @@
     label: string;
   }
 
-  /** A plotted rating: after a match day, or today's live rating when `drift` is set. */
+  /** A plotted rating: after a match day, or the live rating when `drift` is set. */
   interface Coord {
     x: number;
     y: number;
@@ -212,7 +212,7 @@
         ...s,
         matches,
         last: matches.at(-1),
-        today: s.coords.find((c) => c.drift) ?? null,
+        end: s.coords.find((c) => c.drift) ?? null,
         poly: matches.map((c) => `${c.x.toFixed(1)},${c.y.toFixed(1)}`).join(' '),
       };
     })
@@ -245,10 +245,10 @@
     const svgX = ((clientX - rect.left) / rect.width) * width;
     const frac = Math.max(0, Math.min(1, (svgX - pad.left) / innerW));
     const ms = chart.minMs + frac * (chart.maxMs - chart.minMs);
-    // "Today" sits on the right edge, so give it a few pixels of reach.
-    const todayMs = driftA?.ms ?? driftB?.ms;
+    // The "As of" marker sits on the right edge, so give it a few pixels of reach.
+    const endMs = driftA?.ms ?? driftB?.ms;
     const reachMs = ((chart.maxMs - chart.minMs) * 8) / innerW;
-    hoverDateMs = todayMs !== undefined && todayMs - ms <= reachMs ? todayMs : ms;
+    hoverDateMs = endMs !== undefined && endMs - ms <= reachMs ? endMs : ms;
   }
 
   function onSvgPointer(e: PointerEvent) {
@@ -324,7 +324,7 @@
       {#if hoverDateMs !== null}
         as of {formatIsoDate(hoverDateMs)}
       {:else if driftA || driftB}
-        Today ({(driftA ?? driftB)?.asOfDate} US Central)
+        As of {(driftA ?? driftB)?.asOfDate}
       {:else}
         Latest
       {/if}
@@ -402,12 +402,12 @@
         {#if s.matches.length >= 2}
           <polyline fill="none" stroke={s.color} stroke-width="2.5" stroke-linejoin="round" points={s.poly} />
         {/if}
-        {#if s.today && s.last}
+        {#if s.end && s.last}
           <line
             x1={s.last.x}
             y1={s.last.y}
-            x2={s.today.x}
-            y2={s.today.y}
+            x2={s.end.x}
+            y2={s.end.y}
             stroke={s.color}
             stroke-opacity="0.65"
             stroke-width="2"
@@ -425,20 +425,20 @@
             stroke-width="1.2"
           />
         {/each}
-        {#if s.today?.drift}
+        {#if s.end?.drift}
           <circle
-            cx={s.today.x}
-            cy={s.today.y}
-            r={(activeA === s.today || activeB === s.today) && hoverDateMs !== null ? 6 : 4.5}
+            cx={s.end.x}
+            cy={s.end.y}
+            r={(activeA === s.end || activeB === s.end) && hoverDateMs !== null ? 6 : 4.5}
             fill="#ffffff"
             stroke={s.color}
             stroke-width="2"
-            class="drift-today"
+            class="drift-end"
           >
             <title>
-              {s.name} today ({s.today.drift.asOfDate} US Central): rating {fmtOrdinal(
-                s.today.ordinal
-              )}, {fmtDelta(s.today.drift.change)} from inactivity since {s.today.drift
+              {s.name} as of {s.end.drift.asOfDate}: rating {fmtOrdinal(
+                s.end.ordinal
+              )}, {fmtDelta(s.end.drift.change)} from inactivity since {s.end.drift
                 .lastMatchDate}
             </title>
           </circle>

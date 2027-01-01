@@ -200,7 +200,7 @@
   let lastMatch = $derived(stats.coords.at(-1));
   let driftCoord = $derived(stats.driftCoord);
 
-  /** Everything the pointer and arrow keys can land on: match days, then "Today". */
+  /** Everything the pointer and arrow keys can land on: match days, then the "As of" marker. */
   let targets = $derived<(ChartCoord | DriftCoord)[]>(
     driftCoord ? [...stats.coords, driftCoord] : stats.coords
   );
@@ -266,7 +266,7 @@
   {#if active}
     <div class="chart-readout mono" aria-live="polite">
       {#if 'drift' in active}
-        <span>Today ({active.drift.asOfDate} US Central)</span>
+        <span>As of {active.drift.asOfDate}</span>
         <span>· Rating <strong>{fmtOrdinal(active.drift.ordinal)}</strong></span>
         <span class="readout-detail">
           (σ {active.drift.sigma.toFixed(2)}, {fmtDelta(active.drift.change)} from inactivity since
@@ -373,16 +373,18 @@
           fill="#ffffff"
           stroke="#64748b"
           stroke-width="2"
-          class="drift-today"
+          class="drift-end"
         >
           <title>
-            Today ({driftCoord.drift.asOfDate} US Central): rating {fmtOrdinal(
+            As of {driftCoord.drift.asOfDate}: rating {fmtOrdinal(
               driftCoord.drift.ordinal
             )}, {fmtDelta(driftCoord.drift.change)} from inactivity since {driftCoord.drift
               .lastMatchDate}
           </title>
         </circle>
-        <text x={driftCoord.x} y={driftCoord.y - 11} text-anchor="end" class="axis-label">Today</text>
+        <text x={driftCoord.x} y={driftCoord.y - 11} text-anchor="end" class="axis-label">
+          As of {driftCoord.drift.asOfDate}
+        </text>
       {/if}
 
       {#each stats.xTicks as xt}
