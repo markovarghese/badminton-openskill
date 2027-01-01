@@ -13,10 +13,23 @@ use ratings::replay_all;
 use std::time::Duration;
 
 fn test_db_config() -> Option<DbConfig> {
+    // Cargo runs tests from the crate directory; dotenvy searches upward to the repo's `.env`.
+    let _ = dotenvy::dotenv();
     let mut cfg = if let Ok(raw) = std::env::var("MSSQL_TEST_CONNECTION_STRING") {
-        DbConfig::parse_connection_string(&raw).ok()?
+        DbConfig::parse_connection_string(&raw).expect("invalid MSSQL_TEST_CONNECTION_STRING")
     } else {
-        DbConfig::from_env().ok()?
+        // These tests drop and recreate databases, so the app's own connection settings are
+        // only reused when they point at this machine (never at Azure SQL).
+        let local = DbConfig::from_env().ok().filter(|c| {
+            ["tcp:127.0.0.1,", "tcp:localhost,"]
+                .iter()
+                .any(|prefix| c.data_source.starts_with(prefix))
+        });
+        assert!(
+            local.is_some() || std::env::var_os("CI").is_none(),
+            "MSSQL_TEST_CONNECTION_STRING must be set in CI so these tests cannot silently skip"
+        );
+        local?
     };
     cfg.database = "badminton_openskill_test".to_string();
     cfg.wake_retry_budget = Duration::from_secs(20);

@@ -4,12 +4,12 @@ Rust (Axum + `mssql-tds`) + Svelte 5 (Vite + TypeScript) web app computing OpenS
 
 ## Local Environment & Toolchain Gotchas
 
-- **Rust / Cargo is in WSL (Linux)**, not native Windows PowerShell:
-  - Repo path in WSL: `/mnt/c/Users/marko/source/repos/badminton-openskill`
-  - Cargo binary: `~/.cargo/bin/cargo`
-  - **Speed tip**: Set `export CARGO_TARGET_DIR="$HOME/.cache/cargo-target/badminton-openskill"` in WSL so builds link on Linux ext4 instead of `/mnt/c` (cuts release link time from ~2m+ to ~15–30s).
-- **Frontend `node_modules` currently uses Windows native bindings** (`@rolldown/binding-win32-x64-msvc`, `lightningcss-win32-x64-msvc`). Either run `npm` from Windows (`npm.cmd` in `frontend/`) OR run `npm ci` inside WSL before building from WSL.
+- **Everything runs in WSL (Linux)**, from the repo's path on the Linux filesystem: `~/source/repos/badminton-openskill`.
+- **Rust**: `~/.cargo/bin/cargo`, stable toolchain via rustup (CI always uses latest stable).
+- **Node 26** (matches CI) is installed with `nvm`. If `which npm` prints a `/mnt/c/...` path, the shell has picked up Windows npm; run `. ~/.nvm/nvm.sh` first. Don't run `npm ci`/`npm install` from Windows, as it replaces `frontend/node_modules` with Windows native bindings.
+- **Headless browser**: Playwright is installed globally under nvm (not a project dependency), with Chromium in `~/.cache/ms-playwright`. Run scripts with `NODE_PATH="$(npm root -g)" node script.cjs` and `require('playwright')`.
 - **Local SQL Server 2025** runs in Docker (`badminton-openskill-mssql` on `127.0.0.1:1433`, DB `badminton_openskill`). Local `.env` is configured for `dotenvy::dotenv()`, so CLI commands (`tune`, `calibrate`, `evaluate`, `recompute`, `serve`) connect automatically.
+- **MSSQL integration tests** (`crates/db`, `crates/sync`) also read `.env`, but only when it points at `127.0.0.1`/`localhost`, because they drop and recreate `badminton_openskill_{test,sync_test,cfg_test}`. `MSSQL_TEST_CONNECTION_STRING` overrides this. With no local database they skip yet report as passed (a run of 0.00s means skipped); in CI a missing connection is a failure.
 
 ## Architecture & Key Files
 
@@ -51,6 +51,7 @@ npm run build
 
 ## Git & Release Rules
 
+- **Work on a feature branch, not `main`**: the GitHub ruleset requires a pull request, passing CI and one approval.
 - Use **Conventional Commits** (`feat:`, `fix:`, `docs:`, `test:`, `chore:`) for `release-please`.
 - **Never run `git push`**, never create tags/releases, and never run `az` deployment commands unless explicitly instructed.
 - Keep `Cargo.lock` clean unless dependencies genuinely changed.

@@ -411,7 +411,7 @@ Milestone 3 upgrades the statistical rating engine to **`v2.0.0`** ("Replay + li
 
 ### 10.5 Milestone 3 (`v2.0.0`) Verifiable Acceptance Criteria
 
-`/goal` must complete and verify all criteria below locally, stopping with clean commits on `main` ready for user review before pushing and cutting **`v2.0.0`** (`Release-As: 2.0.0`):
+`/goal` must complete and verify all criteria below locally, stopping with clean commits on a feature branch (`main` requires a pull request) ready for user review before pushing and cutting **`v2.0.0`** (`Release-As: 2.0.0`):
 
 1. **US Central Time & Rollover Correctness**:
    - Unit tests verify `us_central_date` across UTC midnight boundaries in both CST (`UTC-6`, e.g., `2027-01-01T02:00Z` → `2026-12-31`, keeping 2016-born players in `U11` until US Central midnight) and CDT (`UTC-5`, summer DST).
@@ -433,4 +433,4 @@ Milestone 3 upgrades the statistical rating engine to **`v2.0.0`** ("Replay + li
    - `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` (including `mssql_integration` against local SQL Server 2025), and `cli validate-csv --data-dir ./data` all pass with zero warnings/errors.
    - `frontend`: `npm run check && npm run build` passes cleanly.
    - Rebuilt local Docker image boots cleanly, auto-recomputes via `openskill_config_hash`, serves `/api/health`, `/api/meta`, `/api/rankings`, `/api/players/...`, and `POST /api/predict` **even after stopping `mssql`** (zero-DB reads verified), and stays comfortably below the `0.5 GiB` container memory budget (`docker stats`).
-   - All changes cleanly committed on `main` (not yet pushed), ready for user review before cutting **`v2.0.0`** (`Release-As: 2.0.0`).
+   - All changes cleanly committed on a feature branch (not yet pushed), ready for user review before cutting **`v2.0.0`** (`Release-As: 2.0.0`).
