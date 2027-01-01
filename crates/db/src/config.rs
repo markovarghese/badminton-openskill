@@ -214,7 +214,10 @@ impl DbConfig {
     }
 
     async fn connect_once(&self) -> Result<TdsClient> {
-        let ctx = self.to_client_context();
+        let mut ctx = self.to_client_context();
+        // The driver otherwise sleeps 10s and retries any failed login, including "database does
+        // not exist". Transient errors are retried by `connect()` instead.
+        ctx.connect_retry_count = 0;
         let provider = TdsConnectionProvider {};
         provider
             .create_client(ctx, &self.data_source, None)
