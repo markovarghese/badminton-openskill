@@ -503,9 +503,11 @@ All rules start from `production_v2_0_0()`, work per ladder and discipline like 
 2. Overall ECE no worse than production v2.0.0 on **either** split, as in Section 10.2.3.
 3. In the year-long club simulation, run with the chosen settings, the always-losing daughter and both players of an even split stay within **50 points** of their true level. This simulation was already seen while the rules were being designed, so it is a requirement and not an independent test.
 
-### 11.6 Open Decision for the Maintainer
+### 11.6 Decision: A Win May Lower a Rating
 
-Current policy is that winning a match never lowers a player's shown rating (`limit_sigma`, and the ordinal monotonicity in Section 3.3). Rules B, C and D break this by design: a favorite who wins by less than expected loses rating. Whether that is acceptable is **not decided here**.
+The policy so far was that winning a match never lowers a player's shown rating (`limit_sigma`, and the ordinal monotonicity in Section 3.3). Rules B, C and D break this by design: a favorite who wins by less than expected loses rating.
+
+**Decided by the maintainer on 2027-01-01: a win may lower a rating.** This removes the objection to these rules. It does not adopt one, and Section 3.3 still describes production until a rule is released.
 
 ### 11.7 Release Plan
 
@@ -546,3 +548,41 @@ Committed before any round 2 result was computed.
 **Use of test.** The list of selected configs, with all constants, is committed first. Each is then scored on test once. All are reported, and none of the test results is used to choose.
 
 **Pass marks** are those of Section 11.5, unchanged.
+
+### 11.9 Round 3 Plan: The Blend, and Three Locked Versions
+
+Committed before any round 3 result was computed.
+
+**Why a third round.** Round 2's best configs on validation failed on test, because wrong ratings could not recover. In the club simulation the best version was round 1's rule C plus a per-match `tau` of about 1.0. That has never been run on real matches.
+
+> [!IMPORTANT]
+> **The 2025–2026 split is retired.** It will not be used again to choose or judge a rule, and the blend is not scored on it. Only matches played after the lock date can judge the three versions (below).
+
+**The blend** is round 1's rule C with:
+
+- `beta = 5`, `E(z) = a (2Φ(bz) − 1)`, `V(z) = v0 + v1 z²`, the margin `σ` variant, and the inactivity settings of v2.0.0.
+- Round 1's `a` and `b` for singles and doubles **held fixed**, so the rating scale cannot run away as in round 2.
+- $\sigma_i^2 \leftarrow \min(\sigma_0^2,\; \sigma_i^2 + \tau^2)$ before each match.
+
+**Tuned on validation (2021–2024) only:**
+
+- `tau`: 0, 0.3, 0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 2.5, 3.0.
+- `λ`: 0.5 to 2.5 in steps of 0.1, extended if the best value is at the edge. One value for both disciplines, or one each if that improves validation Log-Loss by at least 0.0005.
+- `γ`, separately for singles and doubles.
+- `v0` and `v1`, refitted from the blend's own ratings until they stop changing.
+
+Round 1's own config, run through the same code with `tau = 0`, must give round 1's result.
+
+**Choice rule.** For each `tau`, take the `λ` with the best validation Log-Loss. Then:
+
+1. **Marks:** keep configs at least 0.002 better than v2.0.0, with ECE no worse.
+2. **Overconfidence:** among matches where the favorite was given more than 99%, count the upsets. Drop the config if there are more than its own predictions imply, beyond chance: $\text{upsets} > \sum p + 1.645 \sqrt{\sum p(1-p)}$, where $p$ is the underdog's chance.
+3. **Getting worse over time:** drop the config if its gain over v2.0.0 in 2023–2024 is more than 0.002 below its gain in 2021–2022.
+4. **`tau` of at least 0.5.**
+5. Find the best validation Log-Loss among what is left. **Choose the largest `tau` within 0.001 of it.**
+
+If step 2 leaves nothing, replace it by: drop the config if its ratio of upsets to expected upsets is higher than v2.0.0's.
+
+Step 2 allows for chance because a strict comparison would reject about half of all perfectly calibrated configs. Step 5 leans towards a larger `tau` because recovery from a wrong rating is what validation was shown to miss, and 0.001 is half of the smallest difference that counts as an improvement.
+
+**Reported, but not used to choose:** how fast a wrong rating recovers. Some established players' `μ` is shifted down by 10 at the start of 2021, and the share of the shift left after 10 and 20 more matches is measured.
