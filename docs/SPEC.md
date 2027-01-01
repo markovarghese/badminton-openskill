@@ -443,3 +443,71 @@ Milestone 3 upgrades the statistical rating engine to **`v2.0.0`** ("Replay + li
    - `frontend`: `npm run check && npm run build` passes cleanly.
    - Rebuilt local Docker image boots cleanly, auto-recomputes via `openskill_config_hash`, serves `/api/health`, `/api/meta`, `/api/rankings`, `/api/players/...`, and `POST /api/predict` **even after stopping `mssql`** (zero-DB reads verified), and stays comfortably below the `0.5 GiB` container memory budget (`docker stats`).
    - All changes cleanly committed on a feature branch (not yet pushed), ready for user review before cutting **`v2.0.0`** (`Release-As: 2.0.0`).
+
+---
+
+## 11. Milestone 4 (Draft): Margin-Based Rating Rules for Repeat Opponents
+
+> [!IMPORTANT]
+> **Draft under evaluation. Nothing in this section is adopted.** Production stays on `OpenSkillConfig::production_v2_0_0()`. This draft was committed before any result was computed. Results go in [`docs/MILESTONE_4_EXPERIMENT.md`](MILESTONE_4_EXPERIMENT.md).
+
+### 11.1 Problem
+
+Two players who meet almost daily on the Club ladder, such as a parent and child, can distort ratings:
+
+- **One always wins:** each further loss lowers the loser's rating, although a result everyone expected says little new about either player.
+- **They split games evenly:** every match shrinks both players' `σ`. The shown rating is `1500 + 20 × (μ − 3σ)`, so both rise well above equally strong players who play less.
+
+The proposal is to predict the margin before each match and move `μ` only by how far the actual margin differs from it. The question for this milestone is whether such a rule also predicts real matches better.
+
+### 11.2 Shared Definitions
+
+All rules start from `production_v2_0_0()`, work per ladder and discipline like `replay_ladder`, and apply `apply_inactivity_sigma_growth` before every match.
+
+- $M_T = \sum \mu$ and $S_T = \sum \sigma^2$ per team; $c = \sqrt{2\beta^2 + S_A + S_B}$; $z = (M_A - M_B) / c$.
+- **Signed margin**, from side A: each completed game gives $g_j = (\text{pts}_A - \text{pts}_B) / \max(\text{pts}_A, \text{pts}_B)$, and $m = \operatorname{mean}(g_j)$, without clamping.
+- **No usable score** (retired or scoreless): every rule uses rule A for that match, so all rules see the same matches.
+- **Pair key:** singles `{a, b}`; doubles `{sorted team A, sorted team B}`, regardless of side. $k$ is 1 plus the number of earlier rated matches with that key on the ladder, either over all time or over the trailing 365 days.
+- **Expected margin curve:** $E(z) = a \tanh(bz)$ and $V(z) = v_0 + v_1 z^2$, the variance of $m$ around $E$. Fitted by least squares per discipline and 15/21-point format on scored validation matches, then frozen for test. Floors: $V \ge 0.005$ and $E'(z) \ge 10^{-4}$. Matches with mixed targets count as 21-point. A format with fewer than 500 validation matches uses that discipline's 21-point curve.
+- **Margin update**, given an expected margin $d$: with $s = E'(z)/c$, $D = s^2 (S_A + S_B) + V(z)$ and $e = m - d$, each team A player gets $\mu_i \mathrel{+}= \lambda\, \sigma_i^2\, (s/D)\, e$ and each team B player the same, subtracted. `σ` comes from `rate_plackett_luce` on the same match. A variant uses $\sigma_i^2 \mathrel{\times}= \max(\kappa,\, 1 - \sigma_i^2 s^2 / D)$ instead. There is no margin multiplier, and the win or loss itself does not enter.
+
+### 11.3 Rules
+
+| Rule | Update |
+|---|---|
+| **A**, today | `rate_plackett_luce` with `match_openskill_scores` |
+| **B**, pair history | Rule A at $k = 1$. After that, the margin update with $d$ = mean of the pair's earlier margins |
+| **C**, from ratings | The margin update with $d = E(z)$ at every match |
+| **D**, mix | The margin update with $d = h \cdot \text{history} + (1 - h) E(z)$, where $h = n / (n + 10)$ and $n = k - 1$ |
+| **E**, repeat weighting | Rule A, then only a share $w = 5 / (k + 4)$ of its change to `μ` and `σ²` is applied. **E′** weights only `μ` |
+
+**Display-only limit on the uncertainty bonus** (can be added to any rule): keep a second value $\sigma_d$ per player with $\sigma_d^2 \leftarrow \max(\sigma_{new}^2,\; \sigma_d^2 + w(\sigma_{new}^2 - \sigma_{old}^2))$ after each match, plus the same inactivity growth, capped at the prior. The shown rating uses $\sigma_d$ and predictions use $\sigma$, so Log-Loss cannot judge this part.
+
+### 11.4 Evaluation Plan
+
+1. **Harness:** the Milestone 3 walk-forward evaluator on the USAB ladder with `warmup = 5`, predicting strictly before each update. Validation is `2021–2024`, test is `2025` onward.
+2. **Tuning on validation only:** `beta` (5 to 12), `λ` (0.5 to 1.5), the constants 5, 4 and 10, the pair-history window, the `σ` variant, and whether the curves are refitted once from the rule's own ratings. Rules B, C and D change the scale of `μ`, so their win probability is $\Phi(\gamma z)$ with $\gamma$ also fitted on validation.
+3. **Selection:** per rule, the config with the lowest validation Log-Loss among those whose validation ECE is no worse than production's, or the lowest Log-Loss if none qualifies. Only that one config is scored on test, once.
+4. **Control:** rule A with the same freedom to retune `beta`, `margin` and $\gamma$. It shows how much of any gain comes from retuning and not from the new rule. It is not a candidate.
+5. **Reported on both splits:** Log-Loss, Brier, pick accuracy and ECE overall and on the Section 10.2.2 slices; the margin error $|m - E(z)|$; a paired bootstrap interval for the Log-Loss difference from A, resampled by match and by match day; the share of matches with $k > 1$ and the metrics on them; and the share of wins after which the winner's shown rating fell.
+
+> [!WARNING]
+> The `2025–2026` test set already influenced the settings of v2.0.0 ([`TUNING_REPORT.md`](TUNING_REPORT.md), Section 2). Test results are therefore slightly optimistic for the baseline, which makes it a little harder for a new rule to pass.
+
+### 11.5 Pass Marks
+
+1. Log-Loss at least **0.002** better than production v2.0.0 on **both** validation and test.
+2. Overall ECE no worse than production v2.0.0 on **either** split, as in Section 10.2.3.
+3. In the year-long club simulation, run with the chosen settings, the always-losing daughter and both players of an even split stay within **50 points** of their true level. This simulation was already seen while the rules were being designed, so it is a requirement and not an independent test.
+
+### 11.6 Open Decision for the Maintainer
+
+Current policy is that winning a match never lowers a player's shown rating (`limit_sigma`, and the ordinal monotonicity in Section 3.3). Rules B, C and D break this by design: a favorite who wins by less than expected loses rating. Whether that is acceptable is **not decided here**.
+
+### 11.7 Release Plan
+
+| Outcome | Release |
+|---|---|
+| A rule passes and is adopted for all ladders | `3.0.0` |
+| A rule passes and is adopted for the Club ladder only | Minor release |
+| No rule passes | No rating change; the results stay in the docs |
