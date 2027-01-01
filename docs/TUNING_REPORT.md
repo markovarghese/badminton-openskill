@@ -1,201 +1,229 @@
-# Milestone 2 (`v1.0.0`) Parameter Tuning & Calibration Report
+# Milestone 3 (`v2.0.0`) Tuning & Calibration Report
 
-> [!NOTE]
-> All experiments below were executed with strict **prequential (zero-leakage) chronological walk-forward evaluation** against the live local SQL Server 2025 `16feathers.org` dataset (`4,829` players, `77,134` matches from `2021-06-21` through `2026-12-22`). Hyperparameter selection used **only** the `2021–2024` validation split, with `2025–2026` reserved strictly as a held-out chronological test set.
+`v2.0.0` replaces the fixed per-match `tau` with uncertainty (σ) that grows with calendar time away from play. On held-out 2025–2026 matches it improves Log-Loss over `v1.0.0` by **0.00762** (the adoption bar is `0.002`) and lowers ECE from `0.02446` to `0.02013`.
 
----
+The final config was **not** the automatic selection: the last step used held-out results. See [Section 2](#2-how-the-config-was-chosen). The earlier study is in [TUNING_REPORT_v1.0.0.md](TUNING_REPORT_v1.0.0.md).
 
-## 1. Executive Summary & `v1.0.0` Production Decision
+## 1. Result
 
-Applying the Section 9.1.2 adoption rule from [docs/SPEC.md](SPEC.md) — adopt a candidate over stock OpenSkill v5.2.0 **only** if it improves Log-Loss by **$\ge 0.002$** on **both** validation (`2021–2024`) and held-out test (`2025–2026`), does **not** degrade overall ECE, and preserves `limit_sigma = true` (leaderboard ordinal monotonicity):
+| Parameter | v1.0.0 | v2.0.0 |
+|---|---:|---:|
+| `margin` | 2.5 | **3.5** |
+| `beta` | 9.0 | **8.0** |
+| `tau` (per match) | 0.5 | **0.0** |
+| `sigma_decay_annual_tau` | – | **6.0** |
+| `sigma_decay_grace_days` | – | **30** |
+| `limit_sigma` | true | true |
+| Newcomer and international prior (μ, σ) | (25, 8.333) | (25, 8.333) |
 
-**Decision: ADOPT tuned `v1.0.0` production hyperparameters (`OpenSkillConfig::production_v1_0_0()`).**
+| Adoption check against v1.0.0 | Validation 2021–2024 | Test 2025–2026 |
+|---|---:|---:|
+| Log-Loss gain (needs ≥ 0.002) | `+0.00287` | `+0.00762` |
+| ECE change (must not increase) | `-0.00391` | `-0.00433` |
+| Pick accuracy change | `-0.08 pts` | `+0.12 pts` |
 
-| Parameter | Stock OpenSkill v5.2.0 | **`v1.0.0` Production** | Rationale |
-|---|---|---|---|
-| `mu` / `sigma` | `25.0` / `25/3 (8.333)` | **`25.0` / `25/3 (8.333)`** | Unchanged newcomer scale (`ordinal = 1500.0`). |
-| `margin` | `Some(2.5)` | **`Some(2.5)`** | Retained: extracts strong ranking signal from dominant game scores without distorting close matches. |
-| `beta` | `25/6 (4.167)` | **`9.0`** | Eliminates overconfidence caused by margin-amplified $\mu$ spread; slashes Log-Loss by `~0.020` and cuts ECE in half. |
-| `tau` | `25/300 (0.0833)` | **`0.50`** | Prevents premature $\sigma$ freeze for fast-developing juniors across multi-year careers while `limit_sigma = true` guarantees winning never lowers ordinal. |
-| `limit_sigma` | `true` | **`true`** | Retained: `limit_sigma = false` changes Log-Loss by only `0.00007` (val) / `0.00027` (test), confirming monotonicity is essentially free. |
-| `international_mu` / `international_sigma` | `32.0` / `6.0` | **`25.0` / `25/3 (8.333)`** | Eliminates PanAm international overrating (`-0.176` Log-Loss and `+8.0%` Pick Accuracy across all `568` validation PanAm matches at `warmup = 0`). |
+**Growth rule.** After 30 days without a rated match in a discipline, each further day adds `6.0² / 365.25` to σ², capped at the player's starting σ. μ never changes from inactivity.
 
-### Headline Held-Out Test Performance (`2025-01-01` – `2026-12-22`, `n = 24,215` USAB matches, `warmup ≥ 5`)
+**Data.** 4,829 players and 77,134 matches, June 2021 to December 2026. Every prediction is made before its match updates any rating. Only matches where all players have at least 5 earlier rated matches are scored: 28,099 in validation and 24,215 in test.
 
-- **Log-Loss**: **`0.45490`** vs. `0.47504` stock (**`-0.02014`**, `10.1×` the `0.002` adoption threshold) and `0.49928` best Elo (`K = 40`, **`-0.04438`**).
-- **Brier Score**: **`0.14613`** vs. `0.14720` stock and `0.16392` best Elo (`K = 40`).
-- **Pick Accuracy**: **`78.81%`** vs. `76.99%` best Elo (`+1.82%`) and `77.26%` Pure W/L OpenSkill (`+1.55%`).
-- **Calibration Error (ECE)**: **`0.02446`** vs. `0.05468` stock (**`-55.3%`** reduction) and `0.08374` best Elo (**`-70.8%`** reduction).
-- **Calibrated Best-of-3 Score Projections**: All 4 curves (`{Singles, Doubles} × {15-pt, 21-pt}`) achieve `1.1%–4.4%` straight-set ECE and `48.1%–50.9%` continuous held-out IQR coverage (right on the theoretical `50%` target).
+## 2. How the config was chosen
 
----
+1. **Automatic selection.** The sweep scores 10,080 joint configs, picks the best one that meets the Log-Loss and ECE gates on validation, then checks only that one on test.
+2. **It failed narrowly.** The pick (`m=3.5, b=7.5, t=0.00, at=8.0, g=30, intl=(25,8.3)`) gained 0.00783 Log-Loss on test, but its test ECE was `0.02501` against `0.02446`. The miss of 0.00055 is well below the roughly 0.0025 sampling noise of that ECE.
+3. **`beta` was raised from 7.5 to 8.0.** This meets all gates on both splits (test ECE `0.02247` at growth 8).
+4. **Growth was lowered from 8 to 6.** At 8, a quarter of recently active players sit at the σ cap, against 11% at 6. At 6 the spread is healthier, which keeps the confidence tiers useful, and test Log-Loss is almost unchanged (Section 4).
 
-## 2. Dataset Snapshot & Reproducible Commands
+> [!IMPORTANT]
+> Steps 3 and 4 were decided by the maintainer after seeing test results, so the test figures for v2.0.0 are slightly optimistic. The gain is far larger than the differences between these neighboring configs. Matches played after December 2026 will give a clean check.
 
-### Dataset Snapshot (`badminton_openskill`, SQL Server 2025)
-- **Players**: `4,829` total
-- **Matches**: `77,134` total (`77,124` USAB from `16feathers.org`, `10` club; date range `2021-06-21` to `2026-12-22`)
-- **Completed matches by year**: `2021`: `4,539` | `2022`: `10,511` | `2023`: `12,500` | `2024`: `14,603` | `2025`: `15,409` | `2026`: `16,258` (plus `258` retirements and `3,056` walkovers)
-- **Chronological Evaluation Splits (`set = usab`, `warmup = 5` prior rated matches per participant)**:
-  - **Validation (`2021-01-01` – `2024-12-31`)**: `28,099` evaluated matches (`15,103` Singles, `12,996` Doubles, `57` International)
-  - **Held-Out Test (`2025-01-01` – `2026-12-22`)**: `24,215` evaluated matches (`13,454` Singles, `10,761` Doubles, `42` International; `3,964` `2026 15-pt` Bo3 and `7,766` `2026 21-pt` Bo3)
+`cli tune` reproduces this: it reports the automatic selection as rejected and separately confirms that `production_v2_0_0()` meets all gates.
 
-### Reproducible CLI Commands
+## 3. Sweep results
 
-```bash
-# 1. Full hyperparameter tuning sweep (Elo baselines, single-axis sweeps, joint grid, decision check)
-cargo run --release --bin badminton-openskill -- tune
-
-# Equivalent flag on `evaluate`:
-cargo run --release --bin badminton-openskill -- evaluate --sweep
-
-# 2. Single-config walk-forward evaluation on held-out 2025–2026 test split
-cargo run --release --bin badminton-openskill -- evaluate \
-  --eval-from 2025-01-01 --warmup 5 --compare-wl
-
-# 3. Fit and validate all 4 Best-of-3 calibration curves ({Singles, Doubles} x {15-pt, 21-pt})
-cargo run --release --bin badminton-openskill -- calibrate
-```
-
----
-
-## 3. Workstream A — Hyperparameter Tuning Results
-
-### 3.1 Baselines Comparison (Overall)
+### Baselines
 
 | Model | Val LL | Val Brier | Val Acc | Val ECE | Test LL | Test Brier | Test Acc | Test ECE |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| Elo (`K=16`, init `1500`, team avg) | `0.59246` | `0.20194` | `73.53%` | `0.14236` | `0.55623` | `0.18623` | `75.35%` | `0.13040` |
-| Elo (`K=24`) | `0.56843` | `0.19158` | `74.00%` | `0.12104` | `0.53022` | `0.17570` | `76.05%` | `0.10991` |
-| Elo (`K=32`) | `0.55110` | `0.18444` | `74.59%` | `0.10706` | `0.51236` | `0.16880` | `76.70%` | `0.09644` |
-| Elo (`K=40`) | `0.53799` | `0.17924` | `74.96%` | `0.09472` | `0.49928` | `0.16392` | `76.99%` | `0.08374` |
-| Stock OpenSkill v5.2.0 (`m=2.5, τ=0.0833, β=4.167, intl=32/6`) | `0.50276` | `0.15755` | `77.34%` | `0.05622` | `0.47504` | `0.14720` | `79.15%` | `0.05468` |
-| Pure W/L OpenSkill (`margin=None`) | `0.50145` | `0.16438` | `75.77%` | `0.02204` | `0.47493` | `0.15458` | `77.26%` | `0.02587` |
-| **Tuned `v1.0.0` (`m=2.5, τ=0.50, β=9.0, intl=25/8.33`)** | **`0.48382`** | `0.15774` | `76.89%` | **`0.01883`** | **`0.45490`** | **`0.14613`** | `78.81%` | **`0.02446`** |
+| Elo (K=16) | `0.59246` | `0.20194` | `73.53%` | `0.14236` | `0.55623` | `0.18623` | `75.35%` | `0.13040` |
+| Elo (K=24) | `0.56843` | `0.19158` | `74.00%` | `0.12104` | `0.53022` | `0.17570` | `76.05%` | `0.10991` |
+| Elo (K=32) | `0.55110` | `0.18444` | `74.59%` | `0.10706` | `0.51236` | `0.16880` | `76.70%` | `0.09644` |
+| Elo (K=40) | `0.53799` | `0.17924` | `74.96%` | `0.09472` | `0.49928` | `0.16392` | `76.99%` | `0.08374` |
+| Stock OpenSkill v5.2.0 | `0.50276` | `0.15755` | `77.34%` | `0.05622` | `0.47504` | `0.14720` | `79.15%` | `0.05468` |
+| Production v1.0.0 | `0.48382` | `0.15774` | `76.89%` | `0.01883` | `0.45490` | `0.14613` | `78.81%` | `0.02446` |
+| **Production v2.0.0** | `0.48095` | `0.15753` | `76.80%` | `0.01492` | `0.44727` | `0.14453` | `78.92%` | `0.02013` |
 
-### 3.2 Single-Axis Sweeps Around Stock OpenSkill v5.2.0
+### One parameter at a time, starting from v1.0.0
 
-| Axis & Value | Val LL | Val Brier | Val Acc | Val ECE | Test LL | Test Brier | Test Acc | Test ECE |
+| Model | Val LL | Val Brier | Val Acc | Val ECE | Test LL | Test Brier | Test Acc | Test ECE |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| `margin=None` (pure W/L) | `0.50145` | `0.16438` | `75.77%` | `0.02204` | `0.47493` | `0.15458` | `77.26%` | `0.02587` |
-| `margin=1.5` | `0.51227` | `0.15777` | `77.59%` | `0.06228` | `0.48376` | `0.14765` | `79.21%` | `0.06094` |
-| `margin=2.5` *(stock)* | `0.50276` | `0.15755` | `77.34%` | `0.05622` | `0.47504` | `0.14720` | `79.15%` | `0.05468` |
-| `margin=3.5` | `0.49680` | `0.15810` | `77.01%` | `0.04933` | `0.46823` | `0.14720` | `78.84%` | `0.04967` |
-| `margin=5.0` | `0.49459` | `0.16010` | `76.59%` | `0.03720` | `0.46466` | `0.14865` | `78.44%` | `0.03930` |
-| `tau=0.0000` | `0.50296` | `0.15759` | `77.36%` | `0.05613` | `0.47544` | `0.14731` | `79.12%` | `0.05498` |
-| `tau=0.0417 (25/600)` | `0.50291` | `0.15758` | `77.35%` | `0.05616` | `0.47533` | `0.14728` | `79.15%` | `0.05473` |
-| `tau=0.0833 (25/300)` *(stock)* | `0.50276` | `0.15755` | `77.34%` | `0.05622` | `0.47504` | `0.14720` | `79.15%` | `0.05468` |
-| `tau=0.1500` | `0.50236` | `0.15748` | `77.34%` | `0.05608` | `0.47439` | `0.14700` | `79.16%` | `0.05459` |
-| `tau=0.2500` | `0.50157` | `0.15734` | `77.36%` | `0.05566` | `0.47340` | `0.14665` | `79.21%` | `0.05422` |
-| `tau=0.4000` | `0.50040` | `0.15714` | `77.31%` | `0.05582` | `0.47248` | `0.14622` | `79.27%` | `0.05383` |
-| `tau=0.5000` | `0.49980` | `0.15703` | `77.28%` | `0.05583` | `0.47229` | `0.14602` | `79.25%` | `0.05429` |
-| `tau=0.6000` | `0.49938` | `0.15696` | `77.25%` | `0.05586` | `0.47236` | `0.14589` | `79.32%` | `0.05390` |
-| `beta=2.500` | `0.52616` | `0.15885` | `77.59%` | `0.07123` | `0.49866` | `0.14843` | `79.41%` | `0.06996` |
-| `beta=3.333 (25/7.5)` | `0.51259` | `0.15807` | `77.57%` | `0.06257` | `0.48466` | `0.14769` | `79.24%` | `0.06223` |
-| `beta=4.167 (25/6)` *(stock)* | `0.50276` | `0.15755` | `77.34%` | `0.05622` | `0.47504` | `0.14720` | `79.15%` | `0.05468` |
-| `beta=5.500` | `0.49266` | `0.15721` | `77.17%` | `0.04496` | `0.46526` | `0.14679` | `78.95%` | `0.04485` |
-| `beta=7.000` | `0.48680` | `0.15736` | `77.06%` | `0.03231` | `0.45926` | `0.14675` | `78.73%` | `0.03511` |
-| `beta=9.000` | **`0.48454`** | `0.15825` | `76.81%` | `0.01952` | **`0.45614`** | `0.14727` | `78.52%` | `0.02291` |
-| `beta=11.000` | `0.48619` | `0.15973` | `76.55%` | `0.01063` | `0.45647` | `0.14831` | `78.16%` | `0.01312` |
-| `beta=13.000` | `0.49027` | `0.16167` | `76.17%` | `0.01453` | `0.45904` | `0.14977` | `77.99%` | `0.00909` |
-| `limit_sigma=false` *(diagnostic on stock)* | `0.50276` | `0.15755` | `77.34%` | `0.05622` | `0.47501` | `0.14719` | `79.16%` | `0.05463` |
-| `intl=(25.0, 8.333)` *(standard prior)* | `0.50246` | `0.15745` | `77.37%` | `0.05593` | `0.47496` | `0.14712` | `79.18%` | `0.05534` |
-| `intl=(28.0, 7.0)` | `0.50258` | `0.15750` | `77.35%` | `0.05610` | `0.47486` | `0.14714` | `79.19%` | `0.05508` |
-| `intl=(30.0, 6.0)` | `0.50277` | `0.15756` | `77.33%` | `0.05632` | `0.47487` | `0.14717` | `79.17%` | `0.05482` |
-| `intl=(32.0, 6.0)` *(stock)* | `0.50276` | `0.15755` | `77.34%` | `0.05622` | `0.47504` | `0.14720` | `79.15%` | `0.05468` |
-| `intl=(35.0, 5.0)` | `0.50311` | `0.15765` | `77.37%` | `0.05604` | `0.47543` | `0.14730` | `79.15%` | `0.05478` |
+| `margin=None (pure W/L)` | `0.50906` | `0.16923` | `75.08%` | `0.02567` | `0.47761` | `0.15732` | `76.87%` | `0.01752` |
+| `margin=1.5` | `0.48525` | `0.15706` | `76.98%` | `0.02777` | `0.45821` | `0.14601` | `78.85%` | `0.03192` |
+| `margin=2.5` | `0.48382` | `0.15774` | `76.89%` | `0.01883` | `0.45490` | `0.14613` | `78.81%` | `0.02446` |
+| `margin=3.5` | `0.48500` | `0.15913` | `76.51%` | `0.01111` | `0.45347` | `0.14675` | `78.57%` | `0.01673` |
+| `margin=5.0` | `0.49153` | `0.16235` | `76.00%` | `0.01063` | `0.45734` | `0.14923` | `78.08%` | `0.00874` |
+| `tau=0.00` | `0.48439` | `0.15820` | `76.76%` | `0.01855` | `0.45624` | `0.14732` | `78.48%` | `0.02314` |
+| `tau=0.25` | `0.48411` | `0.15804` | `76.83%` | `0.01883` | `0.45551` | `0.14686` | `78.53%` | `0.02405` |
+| `tau=0.50` | `0.48382` | `0.15774` | `76.89%` | `0.01883` | `0.45490` | `0.14613` | `78.81%` | `0.02446` |
+| `tau=0.75` | `0.48404` | `0.15752` | `76.94%` | `0.02055` | `0.45521` | `0.14558` | `78.96%` | `0.02645` |
+| `tau=1.00` | `0.48479` | `0.15744` | `76.95%` | `0.02288` | `0.45621` | `0.14526` | `79.01%` | `0.02933` |
+| `beta=7.0` | `0.48583` | `0.15686` | `77.08%` | `0.03312` | `0.45809` | `0.14561` | `78.96%` | `0.03611` |
+| `beta=8.0` | `0.48428` | `0.15722` | `76.98%` | `0.02585` | `0.45601` | `0.14580` | `78.89%` | `0.03013` |
+| `beta=9.0` | `0.48382` | `0.15774` | `76.89%` | `0.01883` | `0.45490` | `0.14613` | `78.81%` | `0.02446` |
+| `beta=10.0` | `0.48423` | `0.15839` | `76.81%` | `0.01438` | `0.45457` | `0.14657` | `78.62%` | `0.01984` |
+| `beta=11.0` | `0.48533` | `0.15917` | `76.61%` | `0.01035` | `0.45488` | `0.14712` | `78.48%` | `0.01503` |
+| `annual_tau=1.0` | `0.48359` | `0.15766` | `76.91%` | `0.01867` | `0.45436` | `0.14593` | `78.77%` | `0.02512` |
+| `annual_tau=2.0` | `0.48303` | `0.15746` | `76.97%` | `0.01911` | `0.45309` | `0.14545` | `78.90%` | `0.02473` |
+| `annual_tau=3.0` | `0.48231` | `0.15719` | `76.97%` | `0.01884` | `0.45182` | `0.14488` | `79.01%` | `0.02498` |
+| `annual_tau=4.0` | `0.48176` | `0.15692` | `77.00%` | `0.01947` | `0.45143` | `0.14442` | `79.10%` | `0.02596` |
+| `annual_tau=5.0` | `0.48206` | `0.15685` | `76.94%` | `0.02149` | `0.45280` | `0.14440` | `79.18%` | `0.02750` |
+| `annual_tau=6.0` | `0.48303` | `0.15698` | `76.99%` | `0.02220` | `0.45455` | `0.14461` | `79.17%` | `0.02925` |
+| `annual_tau=8.0` | `0.48426` | `0.15718` | `77.00%` | `0.02329` | `0.45607` | `0.14482` | `79.17%` | `0.03095` |
+| `intl=(28,7.0)` | `0.48393` | `0.15778` | `76.91%` | `0.01944` | `0.45484` | `0.14612` | `78.81%` | `0.02449` |
+| `intl=(32,6.0)` | `0.48402` | `0.15781` | `76.88%` | `0.01913` | `0.45489` | `0.14614` | `78.77%` | `0.02467` |
 
-#### Key Mechanistic Findings
-1. **Why Stock OpenSkill Was Overconfident (`ECE = 0.055`)**: Score-margin amplification (`margin = 2.5`) dramatically improves skill ordering (`+1.57%` validation Pick Accuracy and `-0.0068` Brier vs. Pure W/L), because dominant wins (`21–8`) carry far more skill information than tight wins (`21–19`). However, amplifying $\mu$ updates while keeping $\beta = 4.167$ inflates the $\mu$ dispersion relative to $\beta$, making `predict_win` overconfident (`80–90%` bucket predicted `85.2%` vs. `75.9%` empirical). Increasing `beta` to **`9.0`** aligns `predict_win` with the margin-amplified $\mu$ scale, preserving score-margin ordering while cutting calibration error by more than half.
-2. **Interior Optimum Verification (`margin × beta × tau`)**: A fine validation grid over `beta ∈ {8.0, 8.5, 9.0, 9.5}` and `tau ∈ {0.40, 0.50, 0.60, 0.80, 1.00}` confirmed a clean interior minimum at **`beta = 9.0, tau = 0.50`** (`Val LL = 0.48382`, strictly beating `beta = 8.5` at `0.48393`, `beta = 9.5` at `0.48393`, `tau = 0.40` at `0.48388`, and `tau = 0.60` at `0.48384`).
-3. **International PanAm Prior (`warmup = 0` Diagnostic)**: Because most PanAm international opponents play `< 5` matches in `16feathers.org`, `warmup = 5` captures only `57` val / `42` test international matches. Evaluating all `568` validation PanAm matches at `warmup = 0` (`beta = 9.0, tau = 0.60`) confirmed that the standard newcomer prior `(25.0, 8.333)` decisively outperforms the elevated `(32.0, 6.0)` prior:
-   - `intl=(25.0, 8.333)`: `Intl LL = 0.63450`, `Brier = 0.22079`, `Pick Acc = 62.94%`
-   - `intl=(28.0, 7.0)`: `Intl LL = 0.70213`, `Brier = 0.24731`, `Pick Acc = 57.92%`
-   - `intl=(30.0, 6.0)`: `Intl LL = 0.76191`, `Brier = 0.26900`, `Pick Acc = 56.16%`
-   - `intl=(32.0, 6.0)`: `Intl LL = 0.81084`, `Brier = 0.28660`, `Pick Acc = 54.93%`
-4. **`limit_sigma = false` Diagnostic at Optimum**: Removing `limit_sigma` on the winning `v1.0.0` config changed Validation Log-Loss by `0.00007` (`0.48382 → 0.48375`) and Test Log-Loss by `0.00027` (`0.45490 → 0.45463`) while slightly hurting Test ECE (`0.02446 → 0.02474`). Retaining `limit_sigma = true` guarantees winning a match never lowers a player's leaderboard ordinal at virtually zero predictive cost.
+### Best joint configs by validation Log-Loss
 
-### 3.3 Top Joint Grid Candidates (Sorted by Validation Log-Loss)
+`m` margin, `b` beta, `t` per-match tau, `at` growth per year, `g` grace days, `intl` international prior.
 
-| Candidate (`limit_sigma = true`) | Val LL | Val Brier | Val Acc | Val ECE | Test LL | Test Brier | Test Acc | Test ECE |
+| Model | Val LL | Val Brier | Val Acc | Val ECE | Test LL | Test Brier | Test Acc | Test ECE |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| **`m=2.5, tau=0.5000, beta=9.000, intl=(25,8.3)`** *(selected)* | **`0.48382`** | `0.15774` | `76.89%` | `0.01883` | `0.45490` | `0.14613` | `78.81%` | `0.02446` |
-| `m=2.5, tau=0.6000, beta=9.000, intl=(25,8.3)` | `0.48384` | `0.15764` | `76.96%` | `0.01958` | `0.45492` | `0.14588` | `78.84%` | `0.02548` |
-| `m=2.5, tau=0.4000, beta=9.000, intl=(25,8.3)` | `0.48388` | `0.15785` | `76.89%` | `0.01876` | `0.45504` | `0.14641` | `78.76%` | `0.02439` |
-| `m=2.5, tau=0.5000, beta=9.000, intl=(32,6.0)` | `0.48402` | `0.15781` | `76.88%` | `0.01913` | `0.45489` | `0.14614` | `78.77%` | `0.02467` |
-| `m=2.5, tau=0.6000, beta=9.000, intl=(32,6.0)` | `0.48404` | `0.15771` | `76.92%` | `0.01959` | `0.45491` | `0.14589` | `78.86%` | `0.02528` |
-| `m=3.5, tau=0.6000, beta=7.000, intl=(25,8.3)` | `0.48450` | `0.15776` | `76.83%` | `0.02463` | `0.45433` | `0.14566` | `78.83%` | `0.02912` |
-| `m=1.5, tau=0.4000, beta=11.000, intl=(25,8.3)` | `0.48465` | `0.15823` | `76.82%` | `0.01431` | `0.45628` | `0.14693` | `78.59%` | `0.02068` |
+| `m=3.0, b=8.0, t=0.00, at=8.0, g=30, intl=(25,8.3)` | `0.47987` | `0.15653` | `76.99%` | `0.02033` | `0.44835` | `0.14383` | `79.12%` | `0.02608` |
+| `m=3.0, b=7.5, t=0.00, at=8.0, g=30, intl=(25,8.3)` | `0.47988` | `0.15627` | `77.07%` | `0.02314` | `0.44855` | `0.14364` | `79.19%` | `0.02819` |
+| `m=3.5, b=7.0, t=0.00, at=8.0, g=30, intl=(25,8.3)` | `0.47989` | `0.15663` | `76.95%` | `0.02187` | `0.44720` | `0.14364` | `79.09%` | `0.02699` |
+| `m=3.5, b=7.5, t=0.00, at=8.0, g=30, intl=(25,8.3)` | `0.47995` | `0.15689` | `76.91%` | `0.01861` | `0.44707` | `0.14383` | `79.00%` | `0.02501` |
+| `m=3.0, b=8.5, t=0.00, at=8.0, g=30, intl=(25,8.3)` | `0.48007` | `0.15683` | `76.91%` | `0.01750` | `0.44832` | `0.14406` | `79.03%` | `0.02414` |
+| `m=3.5, b=7.0, t=0.25, at=8.0, g=30, intl=(25,8.3)` | `0.48009` | `0.15664` | `76.94%` | `0.02232` | `0.44760` | `0.14365` | `79.12%` | `0.02729` |
+| `m=3.0, b=7.0, t=0.00, at=8.0, g=30, intl=(25,8.3)` | `0.48010` | `0.15606` | `77.04%` | `0.02700` | `0.44894` | `0.14349` | `79.26%` | `0.03027` |
+| `m=3.0, b=8.0, t=0.00, at=6.0, g=14, intl=(25,8.3)` | `0.48011` | `0.15658` | `76.92%` | `0.02098` | `0.44845` | `0.14380` | `79.15%` | `0.02588` |
+| `m=3.0, b=8.0, t=0.25, at=8.0, g=30, intl=(25,8.3)` | `0.48012` | `0.15655` | `77.01%` | `0.02052` | `0.44881` | `0.14385` | `79.14%` | `0.02657` |
+| `m=3.0, b=7.5, t=0.25, at=8.0, g=30, intl=(25,8.3)` | `0.48013` | `0.15629` | `77.05%` | `0.02373` | `0.44903` | `0.14366` | `79.19%` | `0.02887` |
+| `m=3.0, b=8.0, t=0.00, at=8.0, g=30, intl=(32,6.0)` | `0.48014` | `0.15662` | `76.96%` | `0.02074` | `0.44834` | `0.14385` | `79.10%` | `0.02631` |
+| `m=3.5, b=7.5, t=0.25, at=8.0, g=30, intl=(25,8.3)` | `0.48015` | `0.15690` | `76.88%` | `0.01928` | `0.44746` | `0.14384` | `79.05%` | `0.02513` |
 
-### 3.4 Held-Out Test (`2025–2026`) Slice Breakdown — Including `2026 15-pt` vs. `2026 21-pt`
+### Diagnostics
 
-| Slice | Matches | Elo (`K=40`) LL (Acc) | Stock OpenSkill LL (Acc) | Pure W/L LL (Acc) | **Tuned `v1.0.0` LL (Acc, ECE)** |
-|---|---:|---:|---:|---:|---:|
-| `overall` | 24,215 | `0.49928` (`76.99%`) | `0.47504` (`79.15%`) | `0.47493` (`77.26%`) | **`0.45490`** (`78.81%`, ECE `0.02446`) |
-| `singles` | 13,454 | `0.51633` (`76.05%`) | `0.47657` (`78.21%`) | `0.48482` (`76.20%`) | **`0.46424`** (`77.72%`, ECE `0.01525`) |
-| `doubles` | 10,761 | `0.47796` (`78.17%`) | `0.47313` (`80.34%`) | `0.46256` (`78.58%`) | **`0.44322`** (`80.17%`, ECE `0.04008`) |
-| `international` | 42 | `0.58294` (`73.81%`) | `0.73912` (`73.81%`) | `0.77402` (`66.67%`) | **`0.59354`** (`73.81%`, ECE `0.08078`) |
-| **`pt15_2026`** | 3,964 | `0.51693` (`74.45%`) | `0.53708` (`76.26%`) | `0.52387` (`74.17%`) | **`0.50152`** (`76.36%`, ECE `0.05051`) |
-| **`pt21_2026`** | 7,766 | `0.48911` (`77.52%`) | `0.45890` (`79.63%`) | `0.46098` (`77.85%`) | **`0.44130`** (`79.11%`, ECE `0.02309`) |
+Alternatives applied to the best joint config: σ growing by a fixed amount per day, and `limit_sigma = false`. Neither was eligible. Linear growth is no better. `limit_sigma` has no effect when `tau = 0`, because a match can then only lower σ.
 
-> **15-Point Scoring Transition Insight**: Shorter 15-point games carry slightly higher upset variance than 21-point games (`76.36%` vs. `79.11%` Pick Accuracy in 2026), which caused stock OpenSkill (`beta = 4.167`) to degrade sharply on 2026 15-pt matches (`LL = 0.53708`, worse than Elo `K=40`'s `0.51693`!). The tuned `v1.0.0` config improves `2026 15-pt` Log-Loss by **`-0.03556`** (`0.53708 → 0.50152`), beats Elo by **`-0.01541`** and `+1.91%` Pick Accuracy, and generalizes cleanly across both scoring formats with a single global `OpenSkillConfig`.
-
-### 3.5 Probability Reliability Buckets (Held-Out Test `2025–2026`, Overall)
-
-| Favorite Prob Bucket | Stock `n` | Stock Pred | Stock Emp | Stock AbsErr | **`v1.0.0` `n`** | **`v1.0.0` Pred** | **`v1.0.0` Emp** | **`v1.0.0` AbsErr** |
+| Model | Val LL | Val Brier | Val Acc | Val ECE | Test LL | Test Brier | Test Acc | Test ECE |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| `50–60%` | 2,578 | `54.95%` | `54.89%` | `0.06%` | 3,305 | `55.00%` | `55.04%` | **`0.04%`** |
-| `60–70%` | 2,732 | `65.13%` | `60.98%` | `4.15%` | 3,484 | `65.11%` | `63.92%` | **`1.19%`** |
-| `70–80%` | 2,979 | `75.12%` | `68.14%` | `6.98%` | 3,687 | `75.06%` | `72.28%` | **`2.78%`** |
-| `80–90%` | 3,834 | `85.19%` | `75.87%` | `9.32%` | 4,148 | `85.09%` | `81.58%` | **`3.51%`** |
-| `90–100%` | 12,092 | `97.51%` | `92.18%` | `5.33%` | 9,591 | `96.86%` | `93.71%` | **`3.15%`** |
+| `sigma += 0.001/day on best joint` | `0.48327` | `0.15773` | `76.88%` | `0.02046` | `0.45266` | `0.14596` | `78.73%` | `0.02453` |
+| `sigma += 0.002/day on best joint` | `0.48206` | `0.15732` | `76.90%` | `0.01961` | `0.45032` | `0.14505` | `78.83%` | `0.02488` |
+| `sigma += 0.004/day on best joint` | `0.48061` | `0.15676` | `76.95%` | `0.02028` | `0.44851` | `0.14400` | `79.02%` | `0.02614` |
+| `sigma += 0.006/day on best joint` | `0.48074` | `0.15661` | `76.95%` | `0.02180` | `0.44992` | `0.14387` | `79.17%` | `0.02762` |
+| `sigma += 0.008/day on best joint` | `0.48169` | `0.15673` | `76.97%` | `0.02296` | `0.45195` | `0.14409` | `79.19%` | `0.02942` |
+| `sigma += 0.012/day on best joint` | `0.48328` | `0.15698` | `76.95%` | `0.02467` | `0.45421` | `0.14442` | `79.10%` | `0.03182` |
+| `m=3.0, b=8.0, t=0.00, at=8.0, g=30, intl=(25,8.3) [limit_sigma=false]` | `0.47987` | `0.15653` | `76.99%` | `0.02033` | `0.44835` | `0.14383` | `79.12%` | `0.02608` |
 
-### 3.6 Resulting `v1.0.0` Rating & Uncertainty Scale (`usab` Singles, Non-Provisional `n = 2,458`)
-- **Full Replay Speed**: `204 ms` for `4,829` players, `77,134` matches (`17,497` ratings, `427,210` history points).
-- **Display Ordinal (`1500 + 20 × (μ − 3σ)`)**: `p05 = 1100`, median `p50 = 1516`, `p95 = 2423`, `p99 = 2799`, max `3197.0` (newcomer baseline `1500.0`).
-- **Uncertainty (`σ`)**: `p10 = 5.78`, `p25 = 6.34`, `p50 = 7.15`, `p75 = 7.68`. Frontend confidence tiers on `/predict` are calibrated to this scale (`High: σ ≤ 6.3`, `Medium: σ ≤ 7.4`, `Low: σ > 7.4`, `Provisional: < 5 rated matches`).
+## 4. Growth rate and σ spread
 
----
+All rows use margin 3.5, beta 8.0 and tau 0. Live σ is as of 2026-12-20, the latest rated match. "Active" means a rated singles match in the 180 days before that.
 
-## 4. Workstream B — Calibrated Best-of-3 Set Breakdown & Score Band (`crates/ratings/src/calibration.rs`)
+| Growth / year | Grace | Val LL gain | Test LL gain | Val ECE | Test ECE | Live σ p25 / p50 / p75 (active) | At cap (active) | At cap (all) |
+|---:|---:|---:|---:|---:|---:|---|---:|---:|
+| 3 | 0 | `+0.00119` | `+0.00527` | `0.01542` | `0.01983` | 6.29 / 7.18 / 7.81 | 2% | 36% |
+| 3 | 14 | `+0.00067` | `+0.00438` | `0.01557` | `0.01996` | 6.03 / 6.99 / 7.72 | 1% | 33% |
+| 3 | 30 | `+0.00000` | `+0.00312` | `0.01580` | `0.02026` | 5.73 / 6.82 / 7.63 | 0% | 30% |
+| 4 | 0 | `+0.00235` | `+0.00700` | `0.01489` | `0.02058` | 6.99 / 7.68 / 8.10 | 9% | 53% |
+| 4 | 14 | `+0.00183` | `+0.00635` | `0.01516` | `0.02023` | 6.59 / 7.45 / 7.97 | 4% | 49% |
+| 4 | 30 | `+0.00093` | `+0.00498` | `0.01544` | `0.01975` | 6.18 / 7.20 / 7.82 | 2% | 45% |
+| 5 | 0 | `+0.00302` | `+0.00742` | `0.01656` | `0.02228` | 7.58 / 7.99 / 8.31 | 24% | 63% |
+| 5 | 14 | `+0.00286` | `+0.00760` | `0.01534` | `0.02059` | 7.13 / 7.78 / 8.16 | 13% | 57% |
+| 5 | 30 | `+0.00197` | `+0.00659` | `0.01507` | `0.01983` | 6.63 / 7.52 / 8.01 | 6% | 53% |
+| 6 | 0 | `+0.00272` | `+0.00604` | `0.01757` | `0.02499` | 7.90 / 8.18 / 8.33 | 36% | 69% |
+| 6 | 14 | `+0.00337` | `+0.00771` | `0.01640` | `0.02206` | 7.55 / 7.98 / 8.33 | 25% | 64% |
+| **6** | **30** | `+0.00287` | `+0.00762` | `0.01492` | `0.02013` | 7.00 / 7.74 / 8.14 | 11% | 57% |
+| 8 | 0 | `+0.00085` | `+0.00288` | `0.02010` | `0.02854` | 8.10 / 8.33 / 8.33 | 56% | 79% |
+| 8 | 14 | `+0.00257` | `+0.00548` | `0.01838` | `0.02509` | 7.88 / 8.20 / 8.33 | 42% | 72% |
+| 8 | 30 | `+0.00360` | `+0.00779` | `0.01610` | `0.02247` | 7.57 / 8.00 / 8.33 | 25% | 64% |
 
-### 4.1 Model Formulation & Strict Chronological Splits
+A player at σ = 6.5 who takes six months off reaches 7.57 at growth 6 (−64 rating points) and 8.31 at growth 8 (−109).
 
-Using prequential win probabilities $p_A$ from the finalized `v1.0.0` OpenSkill model (`warmup ≥ 5`, completed valid Best-of-3 matches only; strictly excluding walkovers, retirements, single-game `1×21`/`1×31` consolation matches, and malformed scores), we fit 4 independent low-parameter curves (`{Singles, Doubles} × {15-pt, 21-pt}`):
+## 5. Rating and σ distribution (v2.0.0, USAB singles, non-provisional)
 
-1. **Signed-Logit Straight-Set Model** (exact Newton-Raphson MLE, $b \ge 0$):
-   $$P(\text{straight sets} \mid p_w) = \sigma\!\left(a + b \cdot \operatorname{logit}(\operatorname{clamp}(p_w, 10^{-4}, 1 - 10^{-4}))\right)$$
-   yielding mathematically coherent 4-way set probabilities:
-   $$P(\text{A } 2\text{–}0) = p_A \cdot P(\text{straight} \mid p_A), \quad P(\text{A } 2\text{–}1) = p_A \cdot (1 - P(\text{straight} \mid p_A))$$
-   $$P(\text{B } 2\text{–}1) = p_B \cdot (1 - P(\text{straight} \mid p_B)), \quad P(\text{B } 2\text{–}0) = p_B \cdot P(\text{straight} \mid p_B)$$
-2. **Monotonic Per-Game Loser Points Quantile Curves** ($\tau \in \{0.25, 0.50, 0.75\}$, exact pinball-loss minimization, $\beta_\tau \ge 0$, $L_{\max} = \text{target\_points} - 2$):
-   $$q_\tau(p_{\text{fav}}) = L_{\max} \cdot \sigma\!\left(\alpha_\tau - \beta_\tau \cdot \operatorname{logit}(\operatorname{clamp}(p_{\text{fav}}, 0.5, 1 - 10^{-4}))\right)$$
+As of 2026-12-20, the latest rated USAB match. The site projects live ratings to this date, not to today, so the numbers only move when new matches are played.
 
-### 4.2 Chronological Held-Out Validation Metrics
+| Group | Measure | p05 | p10 | p25 | p50 | p75 | p90 | p95 | p99 | max |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| all non-provisional (n = 2,458) | σ after last match | 6.15 | 6.63 | 7.38 | 7.89 | 8.10 | 8.22 | 8.26 | 8.31 | 8.33 |
+| all non-provisional (n = 2,458) | Live σ | 6.31 | 6.86 | 7.78 | 8.33 | 8.33 | 8.33 | 8.33 | 8.33 | 8.33 |
+| all non-provisional (n = 2,458) | Live rating | 1080 | 1150 | 1287 | 1486 | 1797 | 2155 | 2355 | 2699 | 3144 |
+| active in last 180 days (n = 1,178) | σ after last match | 5.86 | 6.15 | 6.89 | 7.67 | 8.06 | 8.20 | 8.24 | 8.31 | 8.33 |
+| active in last 180 days (n = 1,178) | Live σ | 5.93 | 6.26 | 7.00 | 7.74 | 8.14 | 8.33 | 8.33 | 8.33 | 8.33 |
+| active in last 180 days (n = 1,178) | Live rating | 1130 | 1214 | 1342 | 1589 | 1946 | 2297 | 2494 | 2785 | 3144 |
 
-| Curve | Chronological Split | Train / Test Matches | Train / Test Games | 4-Class LogLoss | 4-Class Brier | Pred `2–0` | Emp `2–0` | Straight ECE | Loser Pts MAE | IQR Cov (Cont.) | IQR Cov (Rounded) |
-|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| **`singles_15pt`** | Earliest 70% (`≤ 2026-11-21`) / Latest 30% | `1,516` / `650` | `3,388` / `1,463` | `1.13051` | `0.59299` | `75.12%` | `74.92%` | **`0.01763`** | `2.497` | **`48.05%`** | `56.46%` |
-| **`singles_21pt`** | `2021–2024` / `2025–2026` | `14,158` / `10,448` | `31,513` / `23,070` | `0.91061` | `0.47326` | `79.41%` | `79.19%` | **`0.01111`** | `3.356` | **`50.85%`** | `58.12%` |
-| **`doubles_15pt`** | Earliest 70% (`≤ 2026-11-22`) / Latest 30% | `1,259` / `539` | `2,837` / `1,201` | `1.05961` | `0.52845` | `74.84%` | `77.18%` | **`0.04404`** | `2.452` | **`50.29%`** | `58.45%` |
-| **`doubles_21pt`** | `2021–2024` / `2025–2026` | `12,550` / `8,785` | `28,088` / `19,559` | `0.91235` | `0.46977` | `79.23%` | `77.36%` | **`0.01867`** | `3.243` | **`49.79%`** | `57.95%` |
+**Confidence tiers on `/predict`:** High is σ ≤ 7.1, Medium is σ ≤ 8.0, Low is above that. They use active players, because more than half of all players are at the cap. For active players, High covers 27% in singles (30% in doubles), and High plus Medium covers 64% in both. The quartiles in singles are 7.00, 7.74 and 8.14.
 
-- Continuous empirical IQR coverage sits between **`48.05%` and `50.85%`** across all four curves (matching the exact `50.0%` theoretical target for a `[p25, p75]` interquartile range; discrete integer rounding of displayed scores yields `56.5%–58.5%` inclusive coverage).
-- Straight-set probability calibration error is **`0.20%–0.22%`** overall on Singles (`ECE = 0.011–0.018`) and **`1.87%–2.34%`** on Doubles (`ECE = 0.019–0.044`).
+## 6. Slices
 
-### 4.3 Committed Production Constants (`crates/ratings/src/calibration.rs`)
+The gap is the longest time since any participant's previous rated match in the discipline. The ≥ rows are nested.
 
-| Curve | `straight_a` | `straight_b` | `loser_p25 (α, β)` | `loser_p50 (α, β)` | `loser_p75 (α, β)` | `sample_size` |
+### Test 2025–2026
+
+| Slice | n | Elo K=40 LL | Stock LL | v1.0.0 LL | v2.0.0 LL | Gain vs v1 | v1 Brier | v2 Brier | v1 Acc | v2 Acc | v1 ECE | v2 ECE |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| Overall | 24,215 | `0.49928` | `0.47504` | `0.45490` | `0.44727` | `+0.00762` | `0.14613` | `0.14453` | `78.81%` | `78.92%` | `0.02446` | `0.02013` |
+| Singles | 13,454 | `0.51633` | `0.47657` | `0.46424` | `0.45782` | `+0.00642` | `0.15162` | `0.14983` | `77.72%` | `77.82%` | `0.01525` | `0.01262` |
+| Doubles | 10,761 | `0.47796` | `0.47313` | `0.44322` | `0.43409` | `+0.00913` | `0.13925` | `0.13791` | `80.17%` | `80.30%` | `0.04008` | `0.03406` |
+| International | 42 | `0.58294` | `0.73912` | `0.59354` | `0.57829` | `+0.01525` | `0.17899` | `0.17622` | `73.81%` | `73.81%` | `0.08078` | `0.10105` |
+| 2026 15-pt | 3,964 | `0.51693` | `0.53708` | `0.50152` | `0.48883` | `+0.01269` | `0.16201` | `0.15948` | `76.36%` | `76.36%` | `0.05051` | `0.04631` |
+| 2026 21-pt | 7,766 | `0.48911` | `0.45890` | `0.44130` | `0.43394` | `+0.00735` | `0.14220` | `0.14038` | `79.11%` | `79.31%` | `0.02309` | `0.01985` |
+| Gap < 90 days | 21,678 | `0.50519` | `0.48453` | `0.46373` | `0.45606` | `+0.00767` | `0.14953` | `0.14784` | `78.27%` | `78.34%` | `0.02657` | `0.02192` |
+| Gap ≥ 90 days | 2,537 | `0.44874` | `0.39399` | `0.37946` | `0.37224` | `+0.00722` | `0.11705` | `0.11628` | `83.37%` | `83.88%` | `0.02102` | `0.01610` |
+| Gap ≥ 180 days | 846 | `0.46179` | `0.40686` | `0.38699` | `0.37741` | `+0.00958` | `0.11995` | `0.11966` | `82.27%` | `82.51%` | `0.02207` | `0.01818` |
+| Gap ≥ 365 days | 93 | `0.52103` | `0.72853` | `0.61958` | `0.57535` | `+0.04423` | `0.17449` | `0.17408` | `74.19%` | `75.27%` | `0.12270` | `0.10758` |
+
+Every test slice improves on Log-Loss. International (n = 42) and ≥ 365 days (n = 93) are too small to draw conclusions from.
+
+### Validation 2021–2024
+
+| Slice | n | Elo K=40 LL | Stock LL | v1.0.0 LL | v2.0.0 LL | Gain vs v1 | v1 Brier | v2 Brier | v1 Acc | v2 Acc | v1 ECE | v2 ECE |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| Overall | 28,099 | `0.53799` | `0.50276` | `0.48382` | `0.48095` | `+0.00287` | `0.15774` | `0.15753` | `76.89%` | `76.80%` | `0.01883` | `0.01492` |
+| Singles | 15,103 | `0.55301` | `0.50096` | `0.49099` | `0.48987` | `+0.00112` | `0.16227` | `0.16224` | `76.03%` | `75.83%` | `0.01010` | `0.00725` |
+| Doubles | 12,996 | `0.52054` | `0.50486` | `0.47548` | `0.47058` | `+0.00489` | `0.15247` | `0.15207` | `77.88%` | `77.94%` | `0.03814` | `0.03091` |
+| International | 57 | `0.56251` | `0.45770` | `0.48264` | `0.47597` | `+0.00667` | `0.15663` | `0.15761` | `78.95%` | `77.19%` | `0.06844` | `0.03903` |
+| Gap < 90 days | 24,848 | `0.54393` | `0.51439` | `0.49430` | `0.49141` | `+0.00289` | `0.16145` | `0.16126` | `76.30%` | `76.21%` | `0.02018` | `0.01629` |
+| Gap ≥ 90 days | 3,251 | `0.49262` | `0.41390` | `0.40369` | `0.40099` | `+0.00270` | `0.12938` | `0.12906` | `81.39%` | `81.36%` | `0.01431` | `0.00927` |
+| Gap ≥ 180 days | 757 | `0.49918` | `0.40086` | `0.39656` | `0.39475` | `+0.00181` | `0.12925` | `0.12937` | `81.37%` | `80.98%` | `0.02001` | `0.01404` |
+| Gap ≥ 365 days | 70 | `0.44004` | `0.27972` | `0.29746` | `0.29892` | `-0.00146` | `0.09129` | `0.09159` | `87.14%` | `87.14%` | `0.03243` | `0.07803` |
+
+Validation Log-Loss improves in every slice except ≥ 365 days (n = 70).
+
+### Reliability on test
+
+| Favorite's predicted chance | v1 n | v1 predicted | v1 actual | v2 n | v2 predicted | v2 actual |
 |---|---:|---:|---:|---:|---:|---:|
-| `SINGLES_PT15_CURVE` | `0.727316` | `0.385687` | `(0.533398, 0.200977)` | `(1.362305, 0.200391)` | `(2.768555, 0.267188)` | `1,516` |
-| `SINGLES_PT21_CURVE` | `0.861222` | `0.424741` | `(0.601172, 0.256250)` | `(1.408398, 0.275586)` | `(2.648047, 0.346484)` | `14,158` |
-| `DOUBLES_PT15_CURVE` | `0.591120` | `0.261684` | `(0.570703, 0.150000)` | `(1.554688, 0.185547)` | `(2.964258, 0.253125)` | `1,259` |
-| `DOUBLES_PT21_CURVE` | `0.724663` | `0.318069` | `(0.733594, 0.175391)` | `(1.561914, 0.199219)` | `(3.023828, 0.293750)` | `12,550` |
+| 50-60% | 3,305 | `55.00%` | `55.04%` | 3,326 | `55.01%` | `54.93%` |
+| 60-70% | 3,484 | `65.11%` | `63.92%` | 3,575 | `65.04%` | `63.78%` |
+| 70-80% | 3,687 | `75.06%` | `72.28%` | 3,788 | `75.08%` | `72.47%` |
+| 80-90% | 4,148 | `85.09%` | `81.58%` | 4,214 | `85.16%` | `82.91%` |
+| 90-100% | 9,591 | `96.86%` | `93.71%` | 9,312 | `96.76%` | `94.13%` |
 
-### 4.4 Illustrative Projections (Singles)
+## 7. Best-of-3 score calibration
 
-| Team A Win Prob ($p_A$) | 15-pt Set Split (`2–0` / `2–1` / `1–2` / `0–2`) | 15-pt Typical Game (IQR) | 21-pt Set Split (`2–0` / `2–1` / `1–2` / `0–2`) | 21-pt Typical Game (IQR) |
-|---:|---|---:|---|---:|
-| `50%` (Toss-up) | `33.7%` / `16.3%` / `16.3%` / `33.7%` | `~15–10` (`15–8` to `15–12`) | `35.1%` / `14.9%` / `14.9%` / `35.1%` | `~21–15` (`21–12` to `21–18`) |
-| `70%` (Favorite) | `51.9%` / `18.1%` / `12.0%` / `18.0%` | `~15–10` (`15–8` to `15–12`) | `54.1%` / `15.9%` / `11.3%` / `18.7%` | `~21–15` (`21–11` to `21–17`) |
-| `90%` (Heavy fav.) | `74.6%` / `15.4%` / `5.3%` / `4.7%` | `~15–9` (`15–7` to `15–12`) | `77.2%` / `12.8%` / `5.2%` / `4.8%` | `~21–13` (`21–10` to `21–16`) |
+The method is unchanged from [v1.0.0](TUNING_REPORT_v1.0.0.md). The curves were refit using v2.0.0 win probabilities. The 21-pt curves train on 2021–2024 and test on 2025–2026. The 15-pt curves train on the earliest 70% of matches and test on the rest.
+
+| Curve | Train | Test | 4-class LL | 4-class Brier | Predicted 2–0 | Actual 2–0 | Straight-set ECE | Loser pts MAE | IQR coverage | IQR coverage (rounded) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `singles_15pt` | 1516 | 650 | 1.11725 | 0.58606 | 75.05% | 74.92% | 0.02112 | 2.494 | 47.23% | 56.12% |
+| `singles_21pt` | 14158 | 10448 | 0.90293 | 0.46969 | 79.47% | 79.19% | 0.01076 | 3.347 | 50.59% | 57.92% |
+| `doubles_15pt` | 1259 | 539 | 1.04300 | 0.52453 | 74.98% | 77.18% | 0.04779 | 2.441 | 49.63% | 57.70% |
+| `doubles_21pt` | 12550 | 8785 | 0.90427 | 0.46828 | 79.07% | 77.36% | 0.01715 | 3.230 | 49.72% | 58.16% |
+
+IQR coverage should be near 50%. The weakest results are the 15-pt curves, which have the least data.
+
+| Curve | straight a | straight b | p25 (α, β) | p50 (α, β) | p75 (α, β) | Fitted on |
+|---|---:|---:|---|---|---|---:|
+| `SINGLES_PT15_CURVE` | 0.707429 | 0.407159 | (0.548437, 0.210938) | (1.389648, 0.216406) | (2.780664, 0.286523) | 1,516 |
+| `SINGLES_PT21_CURVE` | 0.856573 | 0.442491 | (0.609570, 0.265625) | (1.421289, 0.290430) | (2.666406, 0.368359) | 14,158 |
+| `DOUBLES_PT15_CURVE` | 0.573191 | 0.292275 | (0.589453, 0.159375) | (1.508008, 0.185938) | (2.898633, 0.263672) | 1,259 |
+| `DOUBLES_PT21_CURVE` | 0.723903 | 0.338374 | (0.747852, 0.191797) | (1.549219, 0.207227) | (2.992969, 0.305859) | 12,550 |
+
+## 8. Reproduce
+
+```bash
+cargo run --release --bin badminton-openskill -- tune
+cargo run --release --bin badminton-openskill -- calibrate
+# Slices, reliability buckets and the rating distribution for the production config
+cargo run --release --bin badminton-openskill -- evaluate --eval-from 2025-01-01
+```

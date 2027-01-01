@@ -20,7 +20,7 @@ use sync::{
     FeathersClient, SyncOptions, ensure_openskill_config_recomputed, reconcile_csv_dir,
     run_feathers_sync,
 };
-use tokio::sync::{RwLock, watch};
+use tokio::sync::watch;
 use tokio::time::MissedTickBehavior;
 use tower_http::compression::CompressionLayer;
 use tower_http::cors::{Any, CorsLayer};
@@ -429,11 +429,11 @@ pub async fn run_server(db_cfg: DbConfig, server_cfg: ServerConfig) -> Result<()
         "hydrated in-memory RankingsCache; database connection closed"
     );
 
-    let state = AppState {
-        cache: Arc::new(RwLock::new(initial_cache)),
-        app_version: server_cfg.app_version.clone(),
-        git_sha: server_cfg.git_sha.clone(),
-    };
+    let state = AppState::new(
+        initial_cache,
+        server_cfg.app_version.clone(),
+        server_cfg.git_sha.clone(),
+    );
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let sync_handle = if server_cfg.enable_daily_sync {

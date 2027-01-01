@@ -491,6 +491,10 @@ pub struct OpenSkillConfig {
     pub international_mu: f64,
     pub international_sigma: f64,
     pub provisional_min_matches: i32,
+    /// Standard deviation added to `σ` (in variance) per year of inactivity; `0.0` disables it.
+    pub sigma_decay_annual_tau: f64,
+    /// Days of inactivity before `σ` starts growing; `0` grows from the first day.
+    pub sigma_decay_grace_days: u32,
 }
 
 impl OpenSkillConfig {
@@ -511,11 +515,13 @@ impl OpenSkillConfig {
             international_mu: 32.0,
             international_sigma: 6.0,
             provisional_min_matches: 5,
+            sigma_decay_annual_tau: 0.0,
+            sigma_decay_grace_days: 0,
         }
     }
 
     /// Production v1.0.0 hyperparameters selected by the Milestone 2 walk-forward
-    /// tuning study (`docs/TUNING_REPORT.md`):
+    /// tuning study (`docs/TUNING_REPORT_v1.0.0.md`):
     /// - `margin = Some(2.5)` (best ranking/margin balance)
     /// - `beta = 9.0` (eliminates overconfidence from margin-amplified μ dispersion)
     /// - `tau = 0.5` (keeps σ responsive for fast-improving juniors while `limit_sigma = true`)
@@ -527,6 +533,22 @@ impl OpenSkillConfig {
             international_mu: 25.0,
             international_sigma: 25.0 / 3.0,
             ..Self::stock_v5_2_0()
+        }
+    }
+
+    /// Production v2.0.0 hyperparameters from the Milestone 3 study (`docs/TUNING_REPORT.md`).
+    /// Uncertainty grows with calendar time away from play instead of by a fixed `tau` per match:
+    /// - `tau = 0.0`, `sigma_decay_annual_tau = 6.0`, `sigma_decay_grace_days = 30`
+    /// - `margin = Some(3.5)`, `beta = 8.0` (re-tuned jointly with the growth parameters)
+    /// - international prior unchanged from v1.0.0
+    pub fn production_v2_0_0() -> Self {
+        Self {
+            margin: Some(3.5),
+            beta: 8.0,
+            tau: 0.0,
+            sigma_decay_annual_tau: 6.0,
+            sigma_decay_grace_days: 30,
+            ..Self::production_v1_0_0()
         }
     }
 
@@ -545,7 +567,7 @@ impl OpenSkillConfig {
             None => "none".to_string(),
         };
         let canonical = format!(
-            "v1|mu={:016x}|sigma={:016x}|beta={:016x}|tau={:016x}|kappa={:016x}|limit_sigma={}|pairwise_margin={}|margin={}|z={:016x}|alpha={:016x}|target={:016x}|intl_mu={:016x}|intl_sigma={:016x}|prov={}",
+            "v2|mu={:016x}|sigma={:016x}|beta={:016x}|tau={:016x}|kappa={:016x}|limit_sigma={}|pairwise_margin={}|margin={}|z={:016x}|alpha={:016x}|target={:016x}|intl_mu={:016x}|intl_sigma={:016x}|prov={}|decay_tau={:016x}|decay_grace={}",
             norm_bits(self.mu),
             norm_bits(self.sigma),
             norm_bits(self.beta),
@@ -560,6 +582,8 @@ impl OpenSkillConfig {
             norm_bits(self.international_mu),
             norm_bits(self.international_sigma),
             self.provisional_min_matches,
+            norm_bits(self.sigma_decay_annual_tau),
+            self.sigma_decay_grace_days,
         );
         let mut hasher = Sha256::new();
         hasher.update(canonical.as_bytes());
@@ -569,6 +593,6 @@ impl OpenSkillConfig {
 
 impl Default for OpenSkillConfig {
     fn default() -> Self {
-        Self::production_v1_0_0()
+        Self::production_v2_0_0()
     }
 }

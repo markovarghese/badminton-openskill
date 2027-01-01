@@ -1,6 +1,15 @@
 <script lang="ts">
   import type { HistoryPoint } from '../lib/api';
-  import { fmtOrdinal } from '../lib/api';
+  import { fmtDelta, fmtOrdinal } from '../lib/api';
+  import {
+    driftPoint,
+    driftStart,
+    parseDateMs,
+    pointsInTimeframe,
+    type DriftPoint,
+    type DriftStart,
+    type LiveRating,
+  } from '../lib/drift';
 
   export interface H2hChartMarker {
     date: string;
@@ -14,11 +23,33 @@
     nameB: string;
     pointsA: HistoryPoint[];
     pointsB: HistoryPoint[];
+    liveA?: LiveRating | null;
+    liveB?: LiveRating | null;
     h2hMarkers: H2hChartMarker[];
     label: string;
   }
 
-  let { nameA, nameB, pointsA, pointsB, h2hMarkers, label }: Props = $props();
+  /** A plotted rating: after a match day, or the live rating when `drift` is set. */
+  interface Coord {
+    x: number;
+    y: number;
+    ms: number;
+    ordinal: number;
+    drift: DriftPoint | null;
+    /** Left edge of a dashed segment whose last match is before the timeframe; not a match. */
+    clipped?: boolean;
+  }
+
+  let {
+    nameA,
+    nameB,
+    pointsA,
+    pointsB,
+    liveA = null,
+    liveB = null,
+    h2hMarkers,
+    label,
+  }: Props = $props();
 
   type Timeframe = 'all' | '2y' | '1y' | '6m';
   let timeframe = $state<Timeframe>('all');
@@ -37,10 +68,6 @@
   const innerW = width - pad.left - pad.right;
   const innerH = height - pad.top - pad.bottom;
 
-  function parseDateMs(iso: string): number {
-    return Date.parse(`${iso}T00:00:00Z`);
-  }
-
   function formatShortDate(ms: number, includeDay = false): string {
     const d = new Date(ms);
     const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
@@ -54,8 +81,11 @@
     return new Date(ms).toISOString().slice(0, 10);
   }
 
+  let driftA = $derived(driftPoint(pointsA, liveA));
+  let driftB = $derived(driftPoint(pointsB, liveB));
+
   let latestDateMs = $derived.by(() => {
-    let maxMs = 0;
+    let maxMs = Math.max(driftA?.ms ?? 0, driftB?.ms ?? 0);
     for (const p of pointsA) maxMs = Math.max(maxMs, parseDateMs(p.played_date));
     for (const p of pointsB) maxMs = Math.max(maxMs, parseDateMs(p.played_date));
     return maxMs || Date.now();
@@ -70,8 +100,10 @@
     return d.getTime();
   });
 
-  let visA = $derived(pointsA.filter((p) => parseDateMs(p.played_date) >= cutoffMs));
-  let visB = $derived(pointsB.filter((p) => parseDateMs(p.played_date) >= cutoffMs));
+  let visA = $derived(pointsInTimeframe(pointsA, cutoffMs));
+  let visB = $derived(pointsInTimeframe(pointsB, cutoffMs));
+  let tailStartA = $derived(driftStart(pointsA, cutoffMs, driftA));
+  let tailStartB = $derived(driftStart(pointsB, cutoffMs, driftB));
 
   function collapseByDay(pts: HistoryPoint[]): { ms: number; pt: HistoryPoint }[] {
     const out: { ms: number; pt: HistoryPoint }[] = [];
@@ -91,14 +123,14 @@
 
   let chart = $derived.by(() => {
     const allPts = [...dailyA, ...dailyB];
-    if (allPts.length === 0) {
+    if (allPts.length === 0 && !tailStartA && !tailStartB) {
       return {
         minMs: 0,
         maxMs: 1,
         minY: 1400,
         maxY: 1600,
-        coordsA: [] as { x: number; y: number; ms: number; pt: HistoryPoint }[],
-        coordsB: [] as { x: number; y: number; ms: number; pt: HistoryPoint }[],
+        coordsA: [] as Coord[],
+        coordsB: [] as Coord[],
         markers: [] as { x: number; y: number; ms: number; marker: H2hChartMarker }[],
         xTicks: [] as { x: number; label: string }[],
         yTicks: [] as { y: number; val: number }[],
@@ -115,6 +147,18 @@
       minV = Math.min(minV, item.pt.ordinal_after);
       maxV = Math.max(maxV, item.pt.ordinal_after);
     }
+    for (const [drift, start] of [
+      [driftA, tailStartA],
+      [driftB, tailStartB],
+    ] as const) {
+      if (!drift || !start) continue;
+      minMs = Math.min(minMs, start.ms);
+      minV = Math.min(minV, start.ordinal);
+      maxV = Math.max(maxV, start.ordinal);
+      maxMs = Math.max(maxMs, drift.ms);
+      minV = Math.min(minV, drift.ordinal);
+      maxV = Math.max(maxV, drift.ordinal);
+    }
 
     if (minMs === maxMs) {
       minMs -= 86400000 * 15;
@@ -128,8 +172,25 @@
     const toX = (ms: number) => pad.left + ((ms - minMs) / (maxMs - minMs)) * innerW;
     const toY = (val: number) => pad.top + innerH - ((val - minY) / (maxY - minY)) * innerH;
 
-    const coordsA = dailyA.map((d) => ({ x: toX(d.ms), y: toY(d.pt.ordinal_after), ms: d.ms, pt: d.pt }));
-    const coordsB = dailyB.map((d) => ({ x: toX(d.ms), y: toY(d.pt.ordinal_after), ms: d.ms, pt: d.pt }));
+    const toCoord = (ms: number, ordinal: number, drift: DriftPoint | null): Coord => ({
+      x: toX(ms),
+      y: toY(ordinal),
+      ms,
+      ordinal,
+      drift,
+    });
+    const toCoords = (
+      daily: typeof dailyA,
+      drift: DriftPoint | null,
+      start: DriftStart | null
+    ): Coord[] => {
+      const coords = daily.map((d) => toCoord(d.ms, d.pt.ordinal_after, null));
+      if (start?.clipped) coords.push({ ...toCoord(start.ms, start.ordinal, null), clipped: true });
+      if (drift) coords.push(toCoord(drift.ms, drift.ordinal, drift));
+      return coords;
+    };
+    const coordsA = toCoords(dailyA, driftA, tailStartA);
+    const coordsB = toCoords(dailyB, driftB, tailStartB);
 
     // Stagger same-day H2H marker dots slightly vertically so multiple meetings on one day stay distinct
     const sameDayCount = new Map<string, number>();
@@ -158,17 +219,27 @@
     return { minMs, maxMs, minY, maxY, coordsA, coordsB, markers, xTicks, yTicks };
   });
 
-  let polyA = $derived(chart.coordsA.map((c) => `${c.x.toFixed(1)},${c.y.toFixed(1)}`).join(' '));
-  let polyB = $derived(chart.coordsB.map((c) => `${c.x.toFixed(1)},${c.y.toFixed(1)}`).join(' '));
+  let series = $derived(
+    [
+      { coords: chart.coordsA, color: '#0f766e', name: nameA },
+      { coords: chart.coordsB, color: '#1d4ed8', name: nameB },
+    ].map((s) => {
+      const matches = s.coords.filter((c) => !c.drift && !c.clipped);
+      return {
+        ...s,
+        matches,
+        tailFrom: s.coords.filter((c) => !c.drift).at(-1) ?? null,
+        end: s.coords.find((c) => c.drift) ?? null,
+        poly: matches.map((c) => `${c.x.toFixed(1)},${c.y.toFixed(1)}`).join(' '),
+      };
+    })
+  );
 
   /** Returns the latest point at or before targetMs, or null if targetMs precedes the player's first match. */
-  function latestAtOrBefore(
-    coords: { x: number; y: number; ms: number; pt: HistoryPoint }[],
-    targetMs: number | null
-  ) {
+  function latestAtOrBefore(coords: Coord[], targetMs: number | null): Coord | null {
     if (coords.length === 0) return null;
     if (targetMs === null) return coords[coords.length - 1];
-    let best: (typeof coords)[number] | null = null;
+    let best: Coord | null = null;
     for (const c of coords) {
       if (c.ms <= targetMs) best = c;
       else break;
@@ -190,7 +261,11 @@
     if (rect.width <= 0) return;
     const svgX = ((clientX - rect.left) / rect.width) * width;
     const frac = Math.max(0, Math.min(1, (svgX - pad.left) / innerW));
-    hoverDateMs = chart.minMs + frac * (chart.maxMs - chart.minMs);
+    const ms = chart.minMs + frac * (chart.maxMs - chart.minMs);
+    // The "As of" marker sits on the right edge, so give it a few pixels of reach.
+    const endMs = driftA?.ms ?? driftB?.ms;
+    const reachMs = ((chart.maxMs - chart.minMs) * 8) / innerW;
+    hoverDateMs = endMs !== undefined && endMs - ms <= reachMs ? endMs : ms;
   }
 
   function onSvgPointer(e: PointerEvent) {
@@ -223,6 +298,12 @@
   }
 </script>
 
+{#snippet driftNote(drift: DriftPoint)}
+  <span class="drift-note">
+    ({fmtDelta(drift.change)} from inactivity since {drift.lastMatchDate})
+  </span>
+{/snippet}
+
 <div class="dual-chart">
   <div class="chart-top">
     <div class="chart-title-wrap">
@@ -241,12 +322,14 @@
     <span class="legend-item">
       <span class="swatch swatch-a"></span>
       <span>{nameA}</span>
-      <strong class="mono">{activeA ? fmtOrdinal(activeA.pt.ordinal_after) : '—'}</strong>
+      <strong class="mono">{activeA ? fmtOrdinal(activeA.ordinal) : '—'}</strong>
+      {#if activeA?.drift}{@render driftNote(activeA.drift)}{/if}
     </span>
     <span class="legend-item">
       <span class="swatch swatch-b"></span>
       <span>{nameB}</span>
-      <strong class="mono">{activeB ? fmtOrdinal(activeB.pt.ordinal_after) : '—'}</strong>
+      <strong class="mono">{activeB ? fmtOrdinal(activeB.ordinal) : '—'}</strong>
+      {#if activeB?.drift}{@render driftNote(activeB.drift)}{/if}
     </span>
     {#if chart.markers.length > 0}
       <span class="legend-item muted">
@@ -255,7 +338,13 @@
       </span>
     {/if}
     <span class="legend-date mono">
-      {hoverDateMs !== null ? `as of ${formatIsoDate(hoverDateMs)}` : 'Latest'}
+      {#if hoverDateMs !== null}
+        as of {formatIsoDate(hoverDateMs)}
+      {:else if driftA || driftB}
+        As of {(driftA ?? driftB)?.asOfDate}
+      {:else}
+        Latest
+      {/if}
     </span>
   </div>
 
@@ -326,32 +415,52 @@
         />
       {/if}
 
-      {#if chart.coordsA.length >= 2}
-        <polyline fill="none" stroke="#0f766e" stroke-width="2.5" stroke-linejoin="round" points={polyA} />
-      {/if}
-      {#if chart.coordsB.length >= 2}
-        <polyline fill="none" stroke="#1d4ed8" stroke-width="2.5" stroke-linejoin="round" points={polyB} />
-      {/if}
-
-      {#each chart.coordsA as c}
-        <circle
-          cx={c.x}
-          cy={c.y}
-          r={activeA === c && hoverDateMs !== null ? 5 : 2.8}
-          fill="#0f766e"
-          stroke="#ffffff"
-          stroke-width="1.2"
-        />
-      {/each}
-      {#each chart.coordsB as c}
-        <circle
-          cx={c.x}
-          cy={c.y}
-          r={activeB === c && hoverDateMs !== null ? 5 : 2.8}
-          fill="#1d4ed8"
-          stroke="#ffffff"
-          stroke-width="1.2"
-        />
+      {#each series as s}
+        {#if s.matches.length >= 2}
+          <polyline fill="none" stroke={s.color} stroke-width="2.5" stroke-linejoin="round" points={s.poly} />
+        {/if}
+        {#if s.end && s.tailFrom}
+          <line
+            x1={s.tailFrom.x}
+            y1={s.tailFrom.y}
+            x2={s.end.x}
+            y2={s.end.y}
+            stroke={s.color}
+            stroke-opacity="0.65"
+            stroke-width="2"
+            stroke-dasharray="6 5"
+            class="drift-line"
+          />
+        {/if}
+        {#each s.matches as c}
+          <circle
+            cx={c.x}
+            cy={c.y}
+            r={(activeA === c || activeB === c) && hoverDateMs !== null ? 5 : 2.8}
+            fill={s.color}
+            stroke="#ffffff"
+            stroke-width="1.2"
+            class="match-dot"
+          />
+        {/each}
+        {#if s.end?.drift}
+          <circle
+            cx={s.end.x}
+            cy={s.end.y}
+            r={(activeA === s.end || activeB === s.end) && hoverDateMs !== null ? 6 : 4.5}
+            fill="#ffffff"
+            stroke={s.color}
+            stroke-width="2"
+            class="drift-end"
+          >
+            <title>
+              {s.name} as of {s.end.drift.asOfDate}: rating {fmtOrdinal(
+                s.end.ordinal
+              )}, {fmtDelta(s.end.drift.change)} from inactivity since {s.end.drift
+                .lastMatchDate}
+            </title>
+          </circle>
+        {/if}
       {/each}
 
       {#each chart.xTicks as xt, idx}
@@ -413,6 +522,10 @@
   .legend-item.muted {
     color: var(--text-subtle);
     font-size: 0.8rem;
+  }
+  .drift-note {
+    color: var(--text-subtle);
+    font-size: 0.78rem;
   }
   .legend-date {
     margin-left: auto;

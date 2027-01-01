@@ -1,3 +1,4 @@
+use chrono::NaiveDate;
 use domain::OpenSkillConfig;
 use serde::{Deserialize, Serialize};
 use std::f64::consts::{PI, SQRT_2};
@@ -25,6 +26,42 @@ impl Rating {
             mu: config.international_mu,
             sigma: config.international_sigma,
         }
+    }
+
+    /// Starting rating for a player with no rated matches on a ladder.
+    pub fn prior(is_international: bool, config: &OpenSkillConfig) -> Self {
+        if is_international {
+            Self::international_prior(config)
+        } else {
+            Self::default_newcomer(config)
+        }
+    }
+}
+
+/// Grow `σ` for the time elapsed between a player's last rated match and `target_date`:
+/// `σ' = min(prior_sigma, sqrt(σ² + annual_tau² / 365.25 × max(0, days − grace_days)))`.
+///
+/// `μ` is never changed and `σ` never shrinks. `prior_sigma` is the player's starting `σ`
+/// (see [`Rating::prior`]), so inactivity never makes a player less certain than a newcomer.
+pub fn apply_inactivity_sigma_growth(
+    rating: Rating,
+    prior_sigma: f64,
+    last_match_date: Option<NaiveDate>,
+    target_date: NaiveDate,
+    config: &OpenSkillConfig,
+) -> Rating {
+    let Some(last) = last_match_date else {
+        return rating;
+    };
+    let effective_days = (target_date - last).num_days() - i64::from(config.sigma_decay_grace_days);
+    if effective_days <= 0 || config.sigma_decay_annual_tau <= 0.0 {
+        return rating;
+    }
+    let daily_variance = config.sigma_decay_annual_tau.powi(2) / 365.25;
+    let grown = (rating.sigma.powi(2) + daily_variance * effective_days as f64).sqrt();
+    Rating {
+        mu: rating.mu,
+        sigma: grown.min(prior_sigma).max(rating.sigma),
     }
 }
 
@@ -542,6 +579,74 @@ mod tests {
     }
 
     #[test]
+    fn inactivity_growth_respects_grace_cap_and_monotonicity() {
+        let cfg = OpenSkillConfig {
+            sigma_decay_annual_tau: 4.0,
+            sigma_decay_grace_days: 30,
+            ..OpenSkillConfig::production_v1_0_0()
+        };
+        let last = NaiveDate::from_ymd_opt(2025, 1, 1).unwrap();
+        let r = Rating::new(31.0, 5.0);
+        let after = |days: i64, sigma0: f64| {
+            let target = last + chrono::Duration::days(days);
+            apply_inactivity_sigma_growth(r, sigma0, Some(last), target, &cfg)
+        };
+
+        // No change on the same day, within the grace period, before the last match,
+        // without a last match, or with decay disabled.
+        for days in [-5, 0, 1, 30] {
+            assert_eq!(after(days, cfg.sigma), r);
+        }
+        let far = last + chrono::Duration::days(900);
+        assert_eq!(
+            apply_inactivity_sigma_growth(r, cfg.sigma, None, far, &cfg),
+            r
+        );
+        let v1 = OpenSkillConfig::production_v1_0_0();
+        assert_eq!(
+            apply_inactivity_sigma_growth(r, v1.sigma, Some(last), far, &v1),
+            r
+        );
+
+        // Exact value after the grace period, with μ untouched.
+        let grown = after(130, cfg.sigma);
+        assert_eq!(grown.mu, r.mu);
+        assert_close(
+            grown.sigma,
+            (25.0_f64 + 16.0 / 365.25 * 100.0).sqrt(),
+            1e-12,
+            "grown sigma",
+        );
+
+        // Never decreases with time and stops at the player's own prior.
+        let mut prev = r.sigma;
+        for days in 0..3000 {
+            let s = after(days, cfg.sigma).sigma;
+            assert!(s >= prev && s <= cfg.sigma);
+            prev = s;
+        }
+        assert_eq!(prev, cfg.sigma);
+        assert_eq!(after(3000, 6.0).sigma, 6.0);
+        assert_eq!(after(3000, 4.0).sigma, r.sigma);
+    }
+
+    #[test]
+    fn config_hash_changes_with_each_inactivity_parameter() {
+        let base = OpenSkillConfig::production_v1_0_0();
+        let tau = OpenSkillConfig {
+            sigma_decay_annual_tau: 3.0,
+            ..base.clone()
+        };
+        let grace = OpenSkillConfig {
+            sigma_decay_grace_days: 30,
+            ..base.clone()
+        };
+        assert_ne!(base.config_hash_sha256(), tau.config_hash_sha256());
+        assert_ne!(base.config_hash_sha256(), grace.config_hash_sha256());
+        assert_ne!(tau.config_hash_sha256(), grace.config_hash_sha256());
+    }
+
+    #[test]
     fn rank_2_1_unwinds_identically_to_rank_1_2() {
         let cfg = OpenSkillConfig::default();
         let a = Rating::new(28.0, 4.0);
@@ -605,11 +710,47 @@ mod tests {
     }
 
     #[test]
+    fn production_v2_0_0_is_default_and_winning_never_lowers_ordinal() {
+        let v2 = OpenSkillConfig::production_v2_0_0();
+        assert_eq!(OpenSkillConfig::default(), v2);
+        assert_eq!((v2.margin, v2.beta, v2.tau), (Some(3.5), 8.0, 0.0));
+        assert_eq!(v2.sigma_decay_annual_tau, 6.0);
+        assert_eq!(v2.sigma_decay_grace_days, 30);
+        assert!(v2.limit_sigma);
+        assert_ne!(
+            v2.config_hash_sha256(),
+            OpenSkillConfig::production_v1_0_0().config_hash_sha256()
+        );
+
+        let last = NaiveDate::from_ymd_opt(2025, 1, 1).unwrap();
+        let back = NaiveDate::from_ymd_opt(2026, 1, 1).unwrap();
+        for (mu, sigma) in [(36.0, 5.0), (25.0, 7.0), (15.0, 8.0)] {
+            let rested = apply_inactivity_sigma_growth(
+                Rating::new(mu, sigma),
+                v2.sigma,
+                Some(last),
+                back,
+                &v2,
+            );
+            assert!(rested.sigma > sigma && rested.sigma <= v2.sigma);
+            let out = rate_plackett_luce(
+                &[vec![rested], vec![Rating::new(20.0, 6.0)]],
+                &[1, 2],
+                None,
+                &v2,
+            );
+            assert!(out[0][0].sigma <= rested.sigma);
+            assert!(ordinal(out[0][0], &v2) >= ordinal(rested, &v2));
+        }
+    }
+
+    #[test]
     fn production_v1_0_0_config_invariants_and_hash_distinct_from_stock() {
-        let prod = OpenSkillConfig::default();
+        let prod = OpenSkillConfig::production_v1_0_0();
         let stock = OpenSkillConfig::stock_v5_2_0();
 
-        assert_eq!(prod, OpenSkillConfig::production_v1_0_0());
+        assert_eq!(prod.sigma_decay_annual_tau, 0.0);
+        assert_eq!(stock.sigma_decay_annual_tau, 0.0);
         assert_eq!(prod.beta, 9.0);
         assert_eq!(prod.tau, 0.5);
         assert_eq!(prod.margin, Some(2.5));

@@ -2,10 +2,12 @@ use anyhow::{Result, anyhow};
 use chrono::NaiveDate;
 use clap::{Parser, Subcommand};
 use db::{DbConfig, DbConn, load_replay_inputs, run_migrations};
-use domain::{OpenSkillConfig, RatingSet, load_and_validate_csv_dir};
+use domain::{Discipline, OpenSkillConfig, RatingSet, load_and_validate_csv_dir, us_central_today};
 use ratings::{
-    CalibrationFitReport, EvaluateOptions, EvaluationReport, TuningSweepReport,
-    evaluate_walk_forward, fit_calibration_curves, run_tuning_sweep,
+    CalibrationFitReport, EvalMetrics, EvaluateOptions, EvaluationReport, OpenSkillSweepEntry,
+    RatingDistribution, SplitMetrics, TuningSweepReport, evaluate_walk_forward,
+    fit_calibration_curves, live_as_of_date, rating_distributions, replay_ratings_in_place,
+    run_tuning_sweep,
 };
 use server::{ServerConfig, run_server};
 use std::path::PathBuf;
@@ -93,17 +95,23 @@ enum Commands {
         intl_mu: Option<f64>,
         #[arg(long)]
         intl_sigma: Option<f64>,
+        /// Annual standard deviation added to sigma during inactivity (0 disables)
+        #[arg(long)]
+        sigma_decay_annual_tau: Option<f64>,
+        /// Days of inactivity before sigma starts growing
+        #[arg(long)]
+        sigma_decay_grace_days: Option<u32>,
         /// Compare current settings side-by-side against pure W/L baseline
         #[arg(long)]
         compare_wl: bool,
-        /// Run the full Milestone 2 hyperparameter tuning sweep (val 2021-2024, test 2025-2026)
+        /// Run the full hyperparameter tuning sweep (val 2021-2024, test 2025-2026)
         #[arg(long)]
         sweep: bool,
         /// Output machine-readable JSON
         #[arg(long)]
         json: bool,
     },
-    /// Run the structured Milestone 2 hyperparameter tuning sweep (Elo + OpenSkill grid)
+    /// Run the hyperparameter tuning sweep (Elo, stock and v1.0.0 baselines + joint grid)
     Tune {
         #[arg(long, default_value = "usab")]
         set: String,
@@ -322,6 +330,8 @@ async fn main() -> Result<()> {
             no_limit_sigma,
             intl_mu,
             intl_sigma,
+            sigma_decay_annual_tau,
+            sigma_decay_grace_days,
             compare_wl,
             sweep,
             json,
@@ -398,6 +408,15 @@ async fn main() -> Result<()> {
                 }
                 cfg.international_sigma = is;
             }
+            if let Some(at) = sigma_decay_annual_tau {
+                if !at.is_finite() || at < 0.0 {
+                    return Err(anyhow!("--sigma-decay-annual-tau must be finite and >= 0"));
+                }
+                cfg.sigma_decay_annual_tau = at;
+            }
+            if let Some(g) = sigma_decay_grace_days {
+                cfg.sigma_decay_grace_days = g;
+            }
 
             let eval_opts = EvaluateOptions {
                 rating_set,
@@ -416,6 +435,22 @@ async fn main() -> Result<()> {
                 &inputs.overrides,
                 &cfg,
                 &eval_opts,
+            );
+
+            let (player_ratings, _) = replay_ratings_in_place(
+                &inputs.players,
+                &mut inputs.matches.clone(),
+                &inputs.overrides,
+                &cfg,
+            );
+            let as_of = live_as_of_date(&player_ratings, rating_set, us_central_today());
+            let distributions = rating_distributions(
+                &inputs.players,
+                &player_ratings,
+                rating_set,
+                Discipline::Singles,
+                as_of,
+                &cfg,
             );
 
             if compare_wl {
@@ -442,9 +477,17 @@ async fn main() -> Result<()> {
                     print_eval_report("Pure W/L Baseline (no margin)", &wl_report);
                 }
             } else if json {
-                println!("{}", serde_json::to_string_pretty(&report)?);
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "evaluation": report,
+                        "as_of_date": as_of,
+                        "singles_rating_distribution": distributions,
+                    }))?
+                );
             } else {
                 print_eval_report("Walk-Forward Evaluation", &report);
+                print_rating_distributions(as_of, &distributions);
             }
         }
     }
@@ -455,7 +498,7 @@ async fn main() -> Result<()> {
 fn print_eval_report(title: &str, r: &EvaluationReport) {
     println!("=== {title} ===");
     println!(
-        "Set: {} | Warmup: {} | Margin: {:?} | Tau: {:.5} | Beta: {:.5} | LimitSigma: {} | IntlPrior: ({:.1}, {:.1})",
+        "Set: {} | Warmup: {} | Margin: {:?} | Tau: {:.5} | Beta: {:.5} | LimitSigma: {} | IntlPrior: ({:.1}, {:.1}) | SigmaDecay: {:.2}/yr after {}d",
         r.options.rating_set,
         r.options.warmup_matches,
         r.config.margin,
@@ -464,6 +507,8 @@ fn print_eval_report(title: &str, r: &EvaluationReport) {
         r.config.limit_sigma,
         r.config.international_mu,
         r.config.international_sigma,
+        r.config.sigma_decay_annual_tau,
+        r.config.sigma_decay_grace_days,
     );
     println!(
         "{:<15} {:>8} {:>10} {:>10} {:>10} {:>10}",
@@ -476,6 +521,10 @@ fn print_eval_report(title: &str, r: &EvaluationReport) {
         ("International", &r.international),
         ("2026 15-pt", &r.pt15_2026),
         ("2026 21-pt", &r.pt21_2026),
+        ("Gap <90d", &r.comeback_gaps.lt_90d),
+        ("Gap >=90d", &r.comeback_gaps.ge_90d),
+        ("Gap >=180d", &r.comeback_gaps.ge_180d),
+        ("Gap >=365d", &r.comeback_gaps.ge_365d),
     ] {
         println!(
             "{:<15} {:>8} {:>10.5} {:>10.5} {:>9.2}% {:>10.5}",
@@ -504,8 +553,84 @@ fn print_eval_report(title: &str, r: &EvaluationReport) {
     }
 }
 
+fn print_rating_distributions(as_of: NaiveDate, groups: &[RatingDistribution]) {
+    for g in groups {
+        println!(
+            "\nSingles ratings as of {as_of}, {} (n={}, {:.1}% at prior sigma):",
+            g.group,
+            g.players,
+            g.share_at_prior_sigma * 100.0
+        );
+        println!(
+            "{:<14} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8}",
+            "", "p05", "p10", "p25", "p50", "p75", "p90", "p95", "p99", "max"
+        );
+        for (name, p) in [
+            ("Stored sigma", &g.stored_sigma),
+            ("Live sigma", &g.live_sigma),
+            ("Live ordinal", &g.live_ordinal),
+        ] {
+            println!(
+                "{:<14} {:>8.2} {:>8.2} {:>8.2} {:>8.2} {:>8.2} {:>8.2} {:>8.2} {:>8.2} {:>8.2}",
+                name, p.p05, p.p10, p.p25, p.p50, p.p75, p.p90, p.p95, p.p99, p.max
+            );
+        }
+    }
+}
+
+fn print_sweep_row(label: &str, val: &EvalMetrics, test: &EvalMetrics) {
+    println!(
+        "{:<52} {:>9.5} {:>9.5} {:>7.2}% {:>9.5} | {:>9.5} {:>9.5} {:>7.2}% {:>9.5}",
+        label,
+        val.log_loss,
+        val.brier_score,
+        val.pick_accuracy * 100.0,
+        val.ece,
+        test.log_loss,
+        test.brier_score,
+        test.pick_accuracy * 100.0,
+        test.ece,
+    );
+}
+
+fn print_slices(title: &str, slices: impl Fn(&SplitMetrics) -> EvalMetrics, r: &TuningSweepReport) {
+    let Some(best_elo) = r.elo_baselines.iter().min_by(|a, b| {
+        let ll = |e: &ratings::EloSweepEntry| e.validation.overall.log_loss;
+        ll(a).total_cmp(&ll(b))
+    }) else {
+        return;
+    };
+    let Some(top) = r.joint_candidates.first() else {
+        return;
+    };
+    let n_val = slices(&r.v1_baseline.validation).evaluated_matches;
+    let n_test = slices(&r.v1_baseline.test).evaluated_matches;
+    println!("\n[{title}] val n={n_val}, test n={n_test}");
+    for (label, val, test) in [
+        (&best_elo.label, &best_elo.validation, &best_elo.test),
+        (
+            &r.stock_baseline.label,
+            &r.stock_baseline.validation,
+            &r.stock_baseline.test,
+        ),
+        (
+            &r.v1_baseline.label,
+            &r.v1_baseline.validation,
+            &r.v1_baseline.test,
+        ),
+        (
+            &r.v2_production.label,
+            &r.v2_production.validation,
+            &r.v2_production.test,
+        ),
+        (&top.label, &top.validation, &top.test),
+    ] {
+        print_sweep_row(label, &slices(val), &slices(test));
+    }
+}
+
 fn print_tuning_report(r: &TuningSweepReport) {
-    println!("=== Milestone 2 Parameter Tuning Sweep ===");
+    println!("=== Parameter Tuning Sweep ===");
     println!(
         "Set: {} | Warmup: {} | Players: {} | Matches: {}",
         r.rating_set, r.warmup_matches, r.total_players, r.total_matches
@@ -514,16 +639,16 @@ fn print_tuning_report(r: &TuningSweepReport) {
         "Validation: {}..={} (n={}) | Held-Out Test: {}..{} (n={})",
         r.val_from,
         r.val_to,
-        r.stock_baseline.validation.overall.evaluated_matches,
+        r.v1_baseline.validation.overall.evaluated_matches,
         r.test_from,
         r.test_to
             .map(|d| d.to_string())
             .unwrap_or_else(|| "latest".to_string()),
-        r.stock_baseline.test.overall.evaluated_matches
+        r.v1_baseline.test.overall.evaluated_matches
     );
     println!("\n--- Baselines (Overall) ---");
     println!(
-        "{:<42} {:>9} {:>9} {:>8} {:>9} | {:>9} {:>9} {:>8} {:>9}",
+        "{:<52} {:>9} {:>9} {:>8} {:>9} | {:>9} {:>9} {:>8} {:>9}",
         "Model",
         "Val LL",
         "Val Brier",
@@ -535,98 +660,61 @@ fn print_tuning_report(r: &TuningSweepReport) {
         "Test ECE"
     );
     for e in &r.elo_baselines {
-        println!(
-            "{:<42} {:>9.5} {:>9.5} {:>7.2}% {:>9.5} | {:>9.5} {:>9.5} {:>7.2}% {:>9.5}",
-            e.label,
-            e.validation.overall.log_loss,
-            e.validation.overall.brier_score,
-            e.validation.overall.pick_accuracy * 100.0,
-            e.validation.overall.ece,
-            e.test.overall.log_loss,
-            e.test.overall.brier_score,
-            e.test.overall.pick_accuracy * 100.0,
-            e.test.overall.ece,
-        );
+        print_sweep_row(&e.label, &e.validation.overall, &e.test.overall);
     }
-    for e in [&r.stock_baseline, &r.pure_wl_baseline] {
-        println!(
-            "{:<42} {:>9.5} {:>9.5} {:>7.2}% {:>9.5} | {:>9.5} {:>9.5} {:>7.2}% {:>9.5}",
-            e.label,
-            e.validation.overall.log_loss,
-            e.validation.overall.brier_score,
-            e.validation.overall.pick_accuracy * 100.0,
-            e.validation.overall.ece,
-            e.test.overall.log_loss,
-            e.test.overall.brier_score,
-            e.test.overall.pick_accuracy * 100.0,
-            e.test.overall.ece,
-        );
-    }
+    let print_entries = |entries: &mut dyn Iterator<Item = &OpenSkillSweepEntry>| {
+        for e in entries {
+            print_sweep_row(&e.label, &e.validation.overall, &e.test.overall);
+        }
+    };
+    print_entries(&mut [&r.stock_baseline, &r.v1_baseline, &r.v2_production].into_iter());
 
-    println!("\n--- Single-Axis Sweeps ---");
-    for e in &r.axis_sweeps {
-        println!(
-            "{:<42} {:>9.5} {:>9.5} {:>7.2}% {:>9.5} | {:>9.5} {:>9.5} {:>7.2}% {:>9.5}",
-            e.label,
-            e.validation.overall.log_loss,
-            e.validation.overall.brier_score,
-            e.validation.overall.pick_accuracy * 100.0,
-            e.validation.overall.ece,
-            e.test.overall.log_loss,
-            e.test.overall.brier_score,
-            e.test.overall.pick_accuracy * 100.0,
-            e.test.overall.ece,
-        );
-    }
+    println!("\n--- Single-Axis Sweeps Around v1.0.0 ---");
+    print_entries(&mut r.axis_sweeps.iter());
 
-    println!("\n--- Top Joint Grid Candidates (sorted by Val LL) ---");
-    for e in r.joint_candidates.iter().take(12) {
-        println!(
-            "{:<42} {:>9.5} {:>9.5} {:>7.2}% {:>9.5} | {:>9.5} {:>9.5} {:>7.2}% {:>9.5}",
-            e.label,
-            e.validation.overall.log_loss,
-            e.validation.overall.brier_score,
-            e.validation.overall.pick_accuracy * 100.0,
-            e.validation.overall.ece,
-            e.test.overall.log_loss,
-            e.test.overall.brier_score,
-            e.test.overall.pick_accuracy * 100.0,
-            e.test.overall.ece,
-        );
-    }
+    println!(
+        "\n--- Top Joint Candidates of {} (sorted by Val LL) ---",
+        r.joint_candidates.len()
+    );
+    print_entries(&mut r.joint_candidates.iter().take(15));
 
-    if let Some(ref diag) = r.best_limit_sigma_false_diagnostic {
-        println!("\n--- Diagnostic: Best Candidate with limit_sigma=false ---");
-        println!(
-            "{:<42} {:>9.5} {:>9.5} {:>7.2}% {:>9.5} | {:>9.5} {:>9.5} {:>7.2}% {:>9.5}",
-            diag.label,
-            diag.validation.overall.log_loss,
-            diag.validation.overall.brier_score,
-            diag.validation.overall.pick_accuracy * 100.0,
-            diag.validation.overall.ece,
-            diag.test.overall.log_loss,
-            diag.test.overall.brier_score,
-            diag.test.overall.pick_accuracy * 100.0,
-            diag.test.overall.ece,
-        );
-    }
+    println!("\n--- Diagnostics (not eligible for adoption) ---");
+    print_entries(&mut r.linear_growth_diagnostics.iter());
+    print_entries(&mut r.best_limit_sigma_false_diagnostic.iter());
 
-    println!("\n=== Decision Rule (Section 9.1.2) ===");
-    println!("Adopt new config: {}", r.decision.adopt_new_config);
-    println!("Selected: {}", r.decision.selected_label);
+    println!("\n--- Slices: best Elo, stock, v1.0.0, v2.0.0, top candidate ---");
+    print_slices("Overall", |s| s.overall.clone(), r);
+    print_slices("Singles", |s| s.singles.clone(), r);
+    print_slices("Doubles", |s| s.doubles.clone(), r);
+    print_slices("International", |s| s.international.clone(), r);
+    print_slices("2026 15-pt", |s| s.pt15_2026.clone(), r);
+    print_slices("2026 21-pt", |s| s.pt21_2026.clone(), r);
+    print_slices("Gap <90d", |s| s.comeback_gaps.lt_90d.clone(), r);
+    print_slices("Gap >=90d", |s| s.comeback_gaps.ge_90d.clone(), r);
+    print_slices("Gap >=180d", |s| s.comeback_gaps.ge_180d.clone(), r);
+    print_slices("Gap >=365d", |s| s.comeback_gaps.ge_365d.clone(), r);
+
+    println!("\n=== Decision Rule (SPEC Section 10.2.3) ===");
+    println!(
+        "Production v2.0.0 meets all gates on validation and test: {}",
+        r.v2_meets_all_gates
+    );
+    println!("Automatic selection: {}", r.decision.selected_label);
     println!("{}", r.decision.reason);
 }
 
 fn print_calibration_report(r: &CalibrationFitReport) {
-    println!("=== Milestone 2 Calibration Curve Fitting ===");
+    println!("=== Calibration Curve Fitting ===");
     println!(
-        "Config: margin={:?} | beta={:.4} | tau={:.4} | limit_sigma={} | intl=({:.1}, {:.3}) | warmup={}",
+        "Config: margin={:?} | beta={:.4} | tau={:.4} | limit_sigma={} | intl=({:.1}, {:.3}) | sigma_decay={:.2}/yr after {}d | warmup={}",
         r.config.margin,
         r.config.beta,
         r.config.tau,
         r.config.limit_sigma,
         r.config.international_mu,
         r.config.international_sigma,
+        r.config.sigma_decay_annual_tau,
+        r.config.sigma_decay_grace_days,
         r.warmup_matches
     );
     println!("\n--- Chronological Held-Out Validation Metrics ---");

@@ -1,6 +1,6 @@
 use crate::score::{normalize_club_score_for_winner, parse_score};
 use crate::types::{Discipline, MatchSource, MatchStatus, OverrideAction, WinnerSide};
-use chrono::{Datelike, NaiveDate, Utc};
+use chrono::{Datelike, NaiveDate};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
@@ -219,7 +219,7 @@ pub fn load_and_validate_csv_dir(dir: &Path) -> Result<CsvBundle, Vec<CsvValidat
     let mut seen_club_keys = HashSet::new();
     let mut seen_usab_ids = HashSet::new();
     let mut club_key_to_usab: HashMap<String, String> = HashMap::new();
-    let max_birth_year = Utc::now().year();
+    let max_birth_year = crate::clock::us_central_today().year();
     let mut rdr = csv::ReaderBuilder::new()
         .trim(csv::Trim::All)
         .from_reader(players_bytes.as_slice());

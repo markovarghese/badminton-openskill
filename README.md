@@ -33,7 +33,7 @@ Traditional badminton ranking systems (USAB, BWF) accumulate points across tourn
 
 ## Architecture Highlights
 
-- **Tuned Pure-Rust OpenSkill v5.2.0 Engine (`crates/ratings`)**: Plackett-Luce with normalized score-margin amplification (`margin = 2.5`), empirically tuned dynamics/spread (`beta = 9.0`, `tau = 0.50`, `limitSigma = true`), `predictWin` / `predictDraw`, calibrated Best-of-3 set breakdown & score-band projections (`15-pt` and `21-pt`), `<1s` deterministic full replay with automatic config-hash recomputation, and prequential walk-forward tuning/calibration tools (`cli evaluate`, `cli tune`, `cli calibrate`).
+- **Tuned Pure-Rust OpenSkill v5.2.0 Engine (`crates/ratings`)**: Plackett-Luce with normalized score-margin amplification (`margin = 3.5`), tuned spread (`beta = 8.0`), uncertainty that grows after 30 days without a match (`limitSigma = true` still means a win never lowers a rating), `predictWin` / `predictDraw`, calibrated Best-of-3 set breakdown & score-band projections (`15-pt` and `21-pt`), `<1s` deterministic full replay with automatic config-hash recomputation, and prequential walk-forward tuning/calibration tools (`cli evaluate`, `cli tune`, `cli calibrate`).
 - **Zero-DB Web Traffic (`crates/server`)**: Axum JSON API + Svelte 5 SPA reads 100% from an in-memory `Arc<RankingsCache>`. Short-lived `mssql-tds` connections (`crates/db`) open only on startup and when upstream data changes, allowing Azure SQL Free Serverless to auto-pause.
 - **Head-to-Head & Matchup Predictor (`/predict`)**: Interactive 1v1 and 2v2 win probability, calibrated Expected Match Projection (`15-pt` default / `21-pt` toggle with 4-way set breakdown and IQR game score band), match competitiveness, projected rating stakes, mirrored stat comparison, dual-line rating history chart with H2H markers, direct match history, and Competitors in Common with expandable match scores.
 - **Git-Managed Club Data (`data/*.csv`)**: `club_players.csv`, `club_matches.csv`, and `match_overrides.csv` are validated in CI (`cli validate-csv`) and reconciled automatically by SHA-256 hash.
@@ -93,7 +93,7 @@ See **[docs/CLUB_DATA.md](docs/CLUB_DATA.md)** for full column schemas, player l
 | `sync` | Politely sync `16feathers.org` tournaments & player matches |
 | `recompute` | Deterministically replay all matches across all 4 ladders |
 | `evaluate` | Run zero-leakage walk-forward accuracy & calibration metrics (`--sweep` for full grid) |
-| `tune` | Run Milestone 2 hyperparameter tuning sweep (Elo + OpenSkill grid + decision check) |
+| `tune` | Run the hyperparameter tuning sweep (Elo, stock and v1.0.0 baselines, joint grid, adoption check) |
 | `calibrate` | Fit & validate `{Singles, Doubles} × {15-pt, 21-pt}` Best-of-3 score calibration curves |
 
 ## CI/CD & Releases

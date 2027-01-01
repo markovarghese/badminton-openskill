@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 chrono.workspace = true
+chrono-tz.workspace = true
 csv.workspace = true
 hex.workspace = true
 serde.workspace = true

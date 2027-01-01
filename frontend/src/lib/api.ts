@@ -16,6 +16,8 @@ export interface OpenSkillParams {
   international_mu: number;
   international_sigma: number;
   provisional_min_matches: number;
+  sigma_decay_annual_tau: number;
+  sigma_decay_grace_days: number;
 }
 
 export interface ModelValidationSummary {
@@ -26,6 +28,9 @@ export interface ModelValidationSummary {
   openskill_brier: number;
   openskill_pick_accuracy: number;
   openskill_ece: number;
+  v1_openskill_log_loss: number;
+  v1_openskill_pick_accuracy: number;
+  v1_openskill_ece: number;
   stock_openskill_log_loss: number;
   stock_openskill_ece: number;
   elo_best_k: number;
@@ -39,6 +44,10 @@ export interface ModelValidationSummary {
 }
 
 export interface MetaResponse {
+  /** Latest rated match date (YYYY-MM-DD) that live ratings are projected to. */
+  as_of_date: string;
+  /** Same, for the combined club rating set. */
+  club_as_of_date: string;
   app_version: string;
   git_sha: string;
   openskill: OpenSkillParams;
@@ -86,6 +95,8 @@ export interface RankingRow {
 }
 
 export interface RankingsResponse {
+  /** Latest rated match date (YYYY-MM-DD) that live ratings are projected to. */
+  as_of_date: string;
   set: RatingSet;
   discipline: Discipline;
   total: number;
@@ -146,6 +157,10 @@ export interface PlayerMatch {
 }
 
 export interface PlayerDetailResponse {
+  /** Latest rated match date (YYYY-MM-DD) that live ratings are projected to. */
+  as_of_date: string;
+  /** Same, for the combined club rating set. */
+  club_as_of_date: string;
   player_id: number;
   player_key: string;
   player_url: string;
@@ -306,6 +321,8 @@ export interface ExpectedScoreProjection {
 }
 
 export interface PredictResponse {
+  /** Latest rated match date (YYYY-MM-DD) that live ratings are projected to. */
+  as_of_date: string;
   set: RatingSet;
   discipline: Discipline;
   team_a_win_prob: number;
