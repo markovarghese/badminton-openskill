@@ -483,6 +483,9 @@ All rules start from `production_v2_0_0()`, work per ladder and discipline like 
 
 **Display-only limit on the uncertainty bonus** (can be added to any rule): keep a second value $\sigma_d$ per player with $\sigma_d^2 \leftarrow \max(\sigma_{new}^2,\; \sigma_d^2 + w(\sigma_{new}^2 - \sigma_{old}^2))$ after each match, plus the same inactivity growth, capped at the prior. The shown rating uses $\sigma_d$ and predictions use $\sigma$, so Log-Loss cannot judge this part.
 
+> [!NOTE]
+> **Dropped after round 1.** In the club simulation this limit made every rule worse, so round 2 does not use it.
+
 ### 11.4 Evaluation Plan
 
 1. **Harness:** the Milestone 3 walk-forward evaluator on the USAB ladder with `warmup = 5`, predicting strictly before each update. Validation is `2021–2024`, test is `2025` onward.
@@ -511,3 +514,30 @@ Current policy is that winning a match never lowers a player's shown rating (`li
 | A rule passes and is adopted for all ladders | `3.0.0` |
 | A rule passes and is adopted for the Club ladder only | Minor release |
 | No rule passes | No rating change; the results stay in the docs |
+
+### 11.8 Round 2 Plan: Rule C With Slower `σ` Shrinkage
+
+Committed before any round 2 result was computed.
+
+**Why a second round.** Round 1's rule C passed the real-match marks ([`MILESTONE_4_EXPERIMENT.md`](MILESTONE_4_EXPERIMENT.md)) but not the club simulation. The always-losing daughter was shown 32 points too low with daily games, 77 with weekly and 135 with monthly games, against a limit of 50. Two newcomers who first played only each other stayed about 110 points below their true level after 20 games against others. The suspected cause is that `σ` shrinks too fast. That is a hypothesis, not a finding.
+
+> [!WARNING]
+> **Neither check is independent any more.** Round 1 already scored rule C on the test split, and the simulation results above shaped this round. Only matches played after this study can give a clean check.
+
+**What is tuned**, on validation only, for rule C with the margin `σ` variant:
+
+1. **Per-match `tau`:** before each match, after the inactivity growth, $\sigma_i^2 \leftarrow \min(\sigma_0^2,\; \sigma_i^2 + \tau^2)$. The cap at the starting `σ` matches the inactivity rule. Grid: 0, 0.1, 0.2, 0.3, 0.5, 0.8, extended or refined if the best value is at the edge or in between. With `tau = 0` and round 1's settings, the result must equal round 1's exactly.
+2. **`beta` and `λ`**, widened until the best value is inside the range.
+3. **Inactivity growth:** the yearly rate and the grace period.
+4. **Per discipline:** `γ` is always fitted separately for singles and doubles. `λ` is split only if that improves validation Log-Loss by at least 0.0005.
+5. **Curves:** `E` and `V` are refitted from each candidate's own ratings, three times in a row, so that they no longer depend on rule A's ratings.
+
+**The starting `σ` stays at 25/3.** Multiplying it, `beta`, `tau`, the yearly growth and every distance from the starting `μ` by the same factor leaves every prediction unchanged, so only their ratios matter. A unit test confirms this.
+
+**Extra variant: repeat-weighted `σ`.** Matches between the same two players show the difference between them, not how either compares with everyone else. A model that treats players as independent still shrinks both `σ` after each one. This variant applies only the share $w = 1/k$ of the `σ²` reduction at the pair's $k$-th match in 365 days: $\sigma'^2 = \sigma^2 + w(\sigma_{new}^2 - \sigma^2)$. `μ` updates are unchanged. Few pairs repeat in the USAB data, so validation can show whether it does harm but hardly whether it helps.
+
+**Selection.** For each `tau`, the config with the lowest validation Log-Loss among those with validation ECE no worse than production's. The pick is the `tau` with the lowest validation Log-Loss. The repeat-weighted variant is run for `tau = 0` and for the pick, with all other settings unchanged and only the curves and `γ` refitted.
+
+**Use of test.** The list of selected configs, with all constants, is committed first. Each is then scored on test once. All are reported, and none of the test results is used to choose.
+
+**Pass marks** are those of Section 11.5, unchanged.
