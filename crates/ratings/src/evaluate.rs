@@ -1,3 +1,4 @@
+use crate::margin_rules::signed_margin_and_target;
 use crate::openskill::{Rating, apply_inactivity_sigma_growth, predict_win, rate_plackett_luce};
 use crate::replay::{
     apply_overrides, has_duplicate_participants, match_openskill_scores,
@@ -156,7 +157,7 @@ pub struct TuningSweepReport {
 }
 
 #[derive(Default)]
-struct MetricsAccumulator {
+pub(crate) struct MetricsAccumulator {
     count: usize,
     log_loss_sum: f64,
     brier_sum: f64,
@@ -167,7 +168,7 @@ struct MetricsAccumulator {
 }
 
 impl MetricsAccumulator {
-    fn record(&mut self, p_team_a: f64, team_a_won: bool) {
+    pub(crate) fn record(&mut self, p_team_a: f64, team_a_won: bool) {
         let y = if team_a_won { 1.0 } else { 0.0 };
         let p = p_team_a.clamp(1e-12, 1.0 - 1e-12);
         let ll = -(y * p.ln() + (1.0 - y) * (1.0 - p).ln());
@@ -192,7 +193,7 @@ impl MetricsAccumulator {
         self.bucket_win_sum[bucket_idx] += fav_won;
     }
 
-    fn finalize(&self) -> EvalMetrics {
+    pub(crate) fn finalize(&self) -> EvalMetrics {
         let labels = ["50-60%", "60-70%", "70-80%", "80-90%", "90-100%"];
         let mut buckets = Vec::with_capacity(5);
         let mut ece = 0.0;
@@ -248,7 +249,7 @@ impl MetricsAccumulator {
 }
 
 #[derive(Default)]
-struct SplitAccumulators {
+pub(crate) struct SplitAccumulators {
     overall: MetricsAccumulator,
     singles: MetricsAccumulator,
     doubles: MetricsAccumulator,
@@ -262,7 +263,7 @@ struct SplitAccumulators {
 }
 
 impl SplitAccumulators {
-    fn record(&mut self, m: &PreparedMatch, p_a: f64) {
+    pub(crate) fn record(&mut self, m: &PreparedMatch, p_a: f64) {
         let a_won = m.winner_side == WinnerSide::A;
         self.overall.record(p_a, a_won);
         match m.discipline {
@@ -293,7 +294,7 @@ impl SplitAccumulators {
         }
     }
 
-    fn finalize(&self) -> SplitMetrics {
+    pub(crate) fn finalize(&self) -> SplitMetrics {
         SplitMetrics {
             overall: self.overall.finalize(),
             singles: self.singles.finalize(),
@@ -311,13 +312,16 @@ impl SplitAccumulators {
     }
 }
 
-struct PreparedMatch {
-    played_date: NaiveDate,
-    discipline: Discipline,
-    team_a_ids: Vec<i64>,
-    team_b_ids: Vec<i64>,
-    winner_side: WinnerSide,
-    scores: Option<[f64; 2]>,
+pub(crate) struct PreparedMatch {
+    pub(crate) played_date: NaiveDate,
+    pub(crate) discipline: Discipline,
+    pub(crate) team_a_ids: Vec<i64>,
+    pub(crate) team_b_ids: Vec<i64>,
+    pub(crate) winner_side: WinnerSide,
+    pub(crate) scores: Option<[f64; 2]>,
+    /// Mean of `(pts_a - pts_b) / max(pts)` over completed games, and the match's point target.
+    /// Present exactly when `scores` is. Only used by the Milestone 4 experiment.
+    pub(crate) signed_margin: Option<(f64, ScoringFormat)>,
     has_intl: bool,
     format_2026: Option<ScoringFormat>,
     /// Longest time since any participant's previous rated match in this discipline
@@ -325,7 +329,7 @@ struct PreparedMatch {
     max_gap_days: Option<i64>,
 }
 
-fn prepare_rated_matches(
+pub(crate) fn prepare_rated_matches(
     players: &[Player],
     matches: &[MatchRecord],
     overrides: &[MatchOverride],
@@ -385,6 +389,7 @@ fn prepare_rated_matches(
             team_b_ids,
             winner_side: m.winner_side,
             scores: match_openskill_scores(m),
+            signed_margin: signed_margin_and_target(m),
             has_intl,
             format_2026,
             max_gap_days,
@@ -641,7 +646,7 @@ pub fn evaluate_elo_walk_forward(
 }
 
 /// Map `f` over `items` on up to half of the available cores, preserving input order.
-fn parallel_map<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
+pub(crate) fn parallel_map<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
     let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
     let workers = (cores / 2).clamp(1, items.len().max(1));
     let next = AtomicUsize::new(0);

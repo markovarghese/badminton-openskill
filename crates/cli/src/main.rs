@@ -4,10 +4,10 @@ use clap::{Parser, Subcommand};
 use db::{DbConfig, DbConn, load_replay_inputs, run_migrations};
 use domain::{Discipline, OpenSkillConfig, RatingSet, load_and_validate_csv_dir, us_central_today};
 use ratings::{
-    CalibrationFitReport, EvalMetrics, EvaluateOptions, EvaluationReport, OpenSkillSweepEntry,
-    RatingDistribution, SplitMetrics, TuningSweepReport, evaluate_walk_forward,
-    fit_calibration_curves, live_as_of_date, rating_distributions, replay_ratings_in_place,
-    run_tuning_sweep,
+    CalibrationFitReport, EvalMetrics, EvaluateOptions, EvaluationReport, MarginRuleOptions,
+    MarginRuleReport, MarginRuleSplit, OpenSkillSweepEntry, RatingDistribution, SplitMetrics,
+    TuningSweepReport, evaluate_walk_forward, fit_calibration_curves, live_as_of_date,
+    rating_distributions, replay_ratings_in_place, run_margin_rule_experiment, run_tuning_sweep,
 };
 use server::{ServerConfig, run_server};
 use std::path::PathBuf;
@@ -125,6 +125,25 @@ enum Commands {
         test_from: NaiveDate,
         #[arg(long)]
         test_to: Option<NaiveDate>,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Milestone 4 experiment: compare margin-based and repeat-weighted rating rules (read-only)
+    TuneMarginRules {
+        #[arg(long, default_value = "usab")]
+        set: String,
+        #[arg(long, default_value_t = 5)]
+        warmup: u32,
+        #[arg(long, default_value = "2021-01-01")]
+        val_from: NaiveDate,
+        #[arg(long, default_value = "2024-12-31")]
+        val_to: NaiveDate,
+        #[arg(long, default_value = "2025-01-01")]
+        test_from: NaiveDate,
+        /// Also score each rule's selected config on the test split
+        #[arg(long)]
+        score_test: bool,
         /// Output machine-readable JSON
         #[arg(long)]
         json: bool,
@@ -296,6 +315,43 @@ async fn main() -> Result<()> {
                 println!("{}", serde_json::to_string_pretty(&report)?);
             } else {
                 print_tuning_report(&report);
+            }
+        }
+        Commands::TuneMarginRules {
+            set,
+            warmup,
+            val_from,
+            val_to,
+            test_from,
+            score_test,
+            json,
+        } => {
+            if val_from > val_to || test_from <= val_to {
+                return Err(anyhow!(
+                    "expected --val-from <= --val-to < --test-from, got {val_from}, {val_to}, {test_from}"
+                ));
+            }
+            let options = MarginRuleOptions {
+                rating_set: RatingSet::from_str(&set).map_err(|e| anyhow!(e))?,
+                warmup_matches: warmup as i32,
+                val_from,
+                val_to,
+                test_from,
+                score_test,
+            };
+            let db_cfg = DbConfig::from_env()?;
+            let mut conn = DbConn::connect(&db_cfg).await?;
+            let inputs = load_replay_inputs(&mut conn).await?;
+            let report = run_margin_rule_experiment(
+                &inputs.players,
+                &inputs.matches,
+                &inputs.overrides,
+                &options,
+            );
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                print_margin_rule_report(&report);
             }
         }
         Commands::Calibrate { set, warmup, json } => {
@@ -701,6 +757,104 @@ fn print_tuning_report(r: &TuningSweepReport) {
     );
     println!("Automatic selection: {}", r.decision.selected_label);
     println!("{}", r.decision.reason);
+}
+
+fn print_margin_rule_report(r: &MarginRuleReport) {
+    println!("=== Milestone 4 Margin Rule Experiment ===");
+    println!(
+        "Players: {} | Matches: {} | Rated: {}",
+        r.players, r.matches, r.rated_matches
+    );
+    for rule in &r.rules {
+        println!("\n--- {} ({} candidates) ---", rule.name, rule.candidates);
+        for row in &rule.top {
+            println!(
+                "  LL {:.5}  ECE {:.5}  gamma {:.3}  {}",
+                row.val_log_loss, row.val_ece, row.gamma, row.label
+            );
+        }
+        for (name, row) in [
+            ("spec constants", &rule.spec_default),
+            ("selected", &rule.selected),
+        ] {
+            println!(
+                "  {name}: LL {:.5}  ECE {:.5}  gamma {:.4}  {}",
+                row.val_log_loss, row.val_ece, row.gamma, row.label
+            );
+        }
+        println!(
+            "  meets the validation ECE gate: {}",
+            rule.meets_validation_ece_gate
+        );
+        if let Some(c) = &rule.curves {
+            for (name, c) in [
+                ("singles 15", c.singles_15),
+                ("singles 21", c.singles_21),
+                ("doubles 15", c.doubles_15),
+                ("doubles 21", c.doubles_21),
+            ] {
+                println!(
+                    "  curve {name}: a={:.5} b={:.5} v0={:.5} v1={:.5} (n={})",
+                    c.a, c.b, c.v0, c.v1, c.matches
+                );
+            }
+        }
+        print_margin_rule_split("validation", &rule.validation);
+        if let Some(test) = &rule.test {
+            print_margin_rule_split("test", test);
+        }
+    }
+    println!("\n--- Beyond the spec's ranges (validation only, not selectable) ---");
+    for row in &r.beyond_grid {
+        println!(
+            "  LL {:.5}  ECE {:.5}  gamma {:.3}  {}",
+            row.val_log_loss, row.val_ece, row.gamma, row.label
+        );
+    }
+}
+
+fn print_margin_rule_split(name: &str, s: &MarginRuleSplit) {
+    let m = &s.metrics;
+    println!(
+        "  [{name}] gain {:+.5} (95% by match {:+.5}..{:+.5}, by day {:+.5}..{:+.5}) | margin error {:.5} | k>1 {:.2}% gain {:+.5} | winner fell {:.2}% (limited {:.2}%) | display limit {:+.1}",
+        s.log_loss_gain,
+        s.gain_by_match.low,
+        s.gain_by_match.high,
+        s.gain_by_day.low,
+        s.gain_by_day.high,
+        s.margin_error,
+        s.repeat_share * 100.0,
+        s.repeat_log_loss_gain,
+        s.winner_fell_share * 100.0,
+        s.winner_fell_share_limited * 100.0,
+        s.display_limit_mean_change,
+    );
+    println!(
+        "    ratings from the start of the day: LL {:.5}, gain {:+.5}",
+        s.day_start_log_loss, s.day_start_log_loss_gain
+    );
+    for (slice, e) in [
+        ("overall", &m.overall),
+        ("singles", &m.singles),
+        ("doubles", &m.doubles),
+        ("international", &m.international),
+        ("2026 15-pt", &m.pt15_2026),
+        ("2026 21-pt", &m.pt21_2026),
+        ("gap <90d", &m.comeback_gaps.lt_90d),
+        ("gap >=90d", &m.comeback_gaps.ge_90d),
+        ("gap >=180d", &m.comeback_gaps.ge_180d),
+        ("gap >=365d", &m.comeback_gaps.ge_365d),
+        ("k>1", &s.repeat),
+    ] {
+        println!(
+            "    {slice:<14} n={:<6} LL {:.5}  Brier {:.5}  acc {:.2}%  ECE {:.5}",
+            e.evaluated_matches,
+            e.log_loss,
+            e.brier_score,
+            e.pick_accuracy * 100.0,
+            e.ece
+        );
+    }
 }
 
 fn print_calibration_report(r: &CalibrationFitReport) {
