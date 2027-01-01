@@ -1,5 +1,19 @@
 # Changelog
 
+## [2.2.0](https://github.com/markovarghese/badminton-openskill/compare/v2.1.2...v2.2.0) (2027-01-01)
+
+
+### Features
+
+* **api:** rate limit API requests per visitor ([7e5e297](https://github.com/markovarghese/badminton-openskill/commit/7e5e297fc51fa94c0712c9baf39c7b65b7b69402))
+* **api:** rate limit API requests per visitor ([0484cf0](https://github.com/markovarghese/badminton-openskill/commit/0484cf052f7f47c61585c7c9b437eedcdf437d77))
+
+
+### Bug Fixes
+
+* **api:** tighten rate limit, count IPv6 by /64, show 429s on the predictor ([3e4e632](https://github.com/markovarghese/badminton-openskill/commit/3e4e632ff42b1b78873a1300a9761998584e9f95))
+* **predict:** keep a shared matchup link intact when its players are rate limited ([9339775](https://github.com/markovarghese/badminton-openskill/commit/9339775d1daa019d75dc0293e77be9ad368d74ca))
+
 ## [2.1.2](https://github.com/markovarghese/badminton-openskill/compare/v2.1.1...v2.1.2) (2027-01-01)
 
 

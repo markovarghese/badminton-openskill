@@ -226,7 +226,7 @@ dependencies = [
 
 [[package]]
 name = "badminton-openskill"
-version = "2.1.2"
+version = "2.2.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -504,7 +504,7 @@ checksum = "759826d540d3707afbe81a6bf65c19d99a57c83859d0b79679db04f0513c2a92"
 
 [[package]]
 name = "db"
-version = "2.1.2"
+version = "2.2.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -593,7 +593,7 @@ dependencies = [
 
 [[package]]
 name = "domain"
-version = "2.1.2"
+version = "2.2.0"
 dependencies = [
  "chrono",
  "chrono-tz",
@@ -1544,7 +1544,7 @@ checksum = "63b8176103e19a2643978565ca18b50549f6101881c443590420e4dc998a3c69"
 
 [[package]]
 name = "ratings"
-version = "2.1.2"
+version = "2.2.0"
 dependencies = [
  "chrono",
  "domain",
@@ -1762,7 +1762,7 @@ dependencies = [
 
 [[package]]
 name = "server"
-version = "2.1.2"
+version = "2.2.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -1912,7 +1912,7 @@ dependencies = [
 
 [[package]]
 name = "sync"
-version = "2.1.2"
+version = "2.2.0"
 dependencies = [
  "anyhow",
  "chrono",
