@@ -336,3 +336,101 @@ Milestone 2 hardens the statistical model and adds calibrated match-outcome proj
    - Rebuilt local Docker image boots cleanly, passes `/api/health`, `/api/meta`, and `POST /api/predict` **even after stopping `mssql`** (zero-DB reads verified), and stays comfortably below the `0.5 GiB` container memory budget (RSS verified via `docker stats`).
    - Headless browser verification confirms `/predict` (Singles + Doubles, `15-pt` default + `21-pt` toggle + URL sync + provisional badge) and `/about` (Model Validation card) render with zero console/runtime errors.
    - All changes cleanly committed on `main` (not yet pushed), ready for user review before cutting `v1.0.0`.
+
+---
+
+## 10. Milestone 3 (`v2.0.0`) Specification & Verifiable Acceptance Criteria
+
+> [!NOTE]
+> Finalized after an empirical walk-forward experiment on the live local SQL Server 2025 `16feathers.org` dataset (`4,829` players, `74,061` rated USAB matches) showed that replacing per-match `tau` with calendar-time `σ` growth during inactivity improves held-out `2025–2026` Log-Loss by `~0.0050–0.0056` (`2.5×–2.8×` the `0.002` adoption bar) while simultaneously improving ECE, Brier Score, Pick Accuracy, Singles, Doubles, and long-layoff (`≥180d` / `≥365d`) slices. Ready to hand directly to `/goal` for Milestone 3 (`v2.0.0` major release) implementation.
+
+Milestone 3 upgrades the statistical rating engine to **`v2.0.0`** ("Replay + live everywhere" calendar-time uncertainty growth), aligns all user-facing calendar boundaries to **US Central Time (`America/Chicago`)**, and recalibrates all Best-of-3 score curves and UI confidence thresholds — while preserving all core architectural invariants (**100% zero-DB web reads**, **deterministic replay**, **in-process daily sync with `maxReplicas = 1`**, and the **`0.25 vCPU / 0.5 GiB`** Azure Container App memory budget).
+
+### 10.1 Workstream A — US Central Time Clock (`America/Chicago`)
+
+1. **Canonical US Central Date Helper (`crates/domain`)**:
+   - Add `chrono-tz` and expose canonical helpers (`us_central_today() -> NaiveDate`, `us_central_date(dt: DateTime<Utc>) -> NaiveDate`) backed by `chrono_tz::America::Chicago` (automatically handling CST `UTC-6` and CDT `UTC-5` transitions).
+2. **Where US Central Time Applies**:
+   - **Junior Age Groups & Facets**: Replace `Utc::now().year()` with `us_central_today().year()` across `/api/meta`, `/api/rankings`, `/api/players/...`, and `/api/predict` (`crates/server/src/api.rs`) so Jan 1 USAB age-group rollovers align with US midnight rather than `00:00 UTC`.
+   - **Daily Live Inactivity `σ` Growth & Leaderboard Ranks**: Compute daily live `σ` / `ordinal` / `rank_overall` projections as of `us_central_today()`.
+   - **CSV Birth Year Validation**: Use `us_central_today().year()` as the upper bound for `est_birth_year` in `crates/domain/src/csv_data.rs`.
+3. **Where UTC Remains Unchanged**:
+   - Keep all system/audit timestamps (`last_synced_at`, `last_sync_started_at`, `last_sync_completed_at`, `updated_at`, `cache_loaded_at`) in UTC ISO-8601.
+4. **API `as_of_date` Exposure**:
+   - Include `as_of_date: NaiveDate` (US Central `YYYY-MM-DD`) in `GET /api/meta`, `GET /api/rankings`, `GET /api/players/...`, and `POST /api/predict` responses so the frontend renders live drift endpoints and dates using the exact server date boundary without client timezone drift.
+
+### 10.2 Workstream B — Calendar-Time `σ` Growth & Joint Tuning Re-Sweep
+
+1. **Model Formulation (`crates/domain`, `crates/ratings`)**:
+   - Extend `OpenSkillConfig` with calendar-time inactivity `σ` growth parameters:
+     - `sigma_decay_annual_tau: f64` (annual variance-growth parameter; `0.0` disables calendar decay, preserved as `0.0` in `stock_v5_2_0()` and `production_v1_0_0()`).
+     - `sigma_decay_grace_days: u32` (elapsed-day grace period before `σ` starts growing; `0` means continuous from day 1).
+   - Include both fields in `OpenSkillConfig::config_hash_sha256()` so existing production deployments automatically detect the `v1.0.0` → `v2.0.0` config change on startup and run `recompute_ratings_in_db` via the existing `0002_openskill_config_hash.sql` mechanism (no new DB migration required).
+   - Implement a single pure helper `apply_inactivity_sigma_growth(rating: Rating, last_match_date: Option<NaiveDate>, target_date: NaiveDate, config: &OpenSkillConfig) -> Rating`:
+     $$\text{eff\_days} = \max\!\left(0,\; (\text{target\_date} - \text{last\_match\_date}) - \text{grace\_days}\right)$$
+     $$\sigma' = \min\!\left(\sigma_0,\; \sqrt{\sigma^2 + \frac{\tau_{\text{annual}}^2}{365.25} \cdot \text{eff\_days}}\right)$$
+     where $\sigma_0$ is the player's starting prior `sigma` (`config.sigma` for domestic players, `config.international_sigma` for international players). Mean skill $\mu$ is never decayed directly — only uncertainty $\sigma$ grows during inactivity, naturally lowering conservative `ordinal = 1500 + 20 × (μ − 3σ)` and speeding re-calibration upon return.
+   - Apply `apply_inactivity_sigma_growth` right before each match in deterministic replay (`crates/ratings/src/replay.rs`), walk-forward evaluation/tuning (`evaluate.rs`), and calibration (`calibration.rs`). Keep `limit_sigma = true` inside `rate_plackett_luce` relative to the pre-match decayed `σ` so playing and winning a match still never lowers a player's ordinal.
+2. **Joint Hyperparameter Tuning Re-Sweep (`crates/ratings/src/evaluate.rs`, `cli tune`)**:
+   - Extend `run_tuning_sweep` (`cli tune` / `cli evaluate --sweep`) to benchmark `v1.0.0` (`production_v1_0_0()`) alongside stock OpenSkill v5.2.0 and Elo baselines against a joint grid over `(margin, beta, tau, sigma_decay_annual_tau, sigma_decay_grace_days, intl_prior)` (plus a linear daily-delta diagnostic) on:
+     - **Validation split**: `2021-01-01` – `2024-12-31` (`warmup = 5`)
+     - **Held-out test split**: `2025-01-01` – latest `2026` data (`warmup = 5`)
+   - Report **Log-Loss**, **Brier Score**, **Pick Accuracy**, and **ECE** across `Overall`, `Singles`, `Doubles`, `International`, `2026 15-pt` vs. `2026 21-pt`, and comeback-gap slices (`<90d`, `≥90d`, `≥180d`, `≥365d`).
+3. **Production `v2.0.0` Adoption Rule**:
+   - Adopt `OpenSkillConfig::production_v2_0_0()` (and set `OpenSkillConfig::default()` to it) **only if** the single top validation candidate improves Log-Loss by **$\ge 0.002$** over **`v1.0.0`** on **BOTH** `2021–2024` validation **AND** `2025–2026` held-out test, does **not** degrade overall ECE on either split, and preserves `limit_sigma = true` during matches.
+   - Preserve `OpenSkillConfig::stock_v5_2_0()` and `OpenSkillConfig::production_v1_0_0()` as named constructors for reference/regression tests.
+
+### 10.3 Workstream C — Best-of-3 Score Re-Calibration (`cli calibrate`) & Reporting
+
+1. **Refit Static Calibration Curves (`crates/ratings/src/calibration.rs`)**:
+   - Ensure `fit_calibration_curves` applies `apply_inactivity_sigma_growth` identically to replay/evaluation during its prequential walk-forward pass.
+   - Run `cli calibrate` with the finalized `v2.0.0` config to refit all 4 static curves (`{Singles, Doubles} × {15-pt, 21-pt}`) and verify held-out 4-class Log-Loss, straight-set ECE, and continuous IQR coverage (~50% target).
+2. **Update Validation Metadata & Docs**:
+   - Update `PRODUCTION_MODEL_VALIDATION` in `crates/ratings/src/calibration.rs` (surfaced via `GET /api/meta` and `/about`).
+   - Update `docs/TUNING_REPORT.md` with the full `v2.0.0` tuning sweep, `v1.0.0` vs. `v2.0.0` slice comparisons (including comeback gaps and `2026 15-pt` / `21-pt`), updated `σ` / `ordinal` percentiles, and refreshed Best-of-3 calibration tables.
+   - Update `docs/SPEC.md` (Sections 3 & 6) and `README.md` to reflect `v2.0.0`.
+
+### 10.4 Workstream D — "Replay + Live Everywhere" Cache & Frontend UX
+
+1. **Daily-Memoized Live Projection in `RankingsCache` (`crates/server/src/cache.rs`, `api.rs`)**:
+   - Database tables (`player_ratings`, `rating_history`) continue storing exact deterministic post-last-match snapshots (`mu`, `sigma`, `ordinal`, `last_match_date`).
+   - `RankingsCache` maintains a lightweight daily live snapshot memoized by `as_of_date = us_central_today()` (protected by an internal lock or atomic swap, recomputed at most once per US Central calendar day in `< 1 ms` for ~5k players):
+     - Applies `apply_inactivity_sigma_growth(stored_rating, last_match_date, as_of_date, config)` to every rated player on each `(rating_set, discipline)` ladder.
+     - Computes live `sigma`, live `ordinal`, and re-sorted live `rank_overall` (breaking ties identically to `replay.rs`: `ordinal DESC, mu DESC, stable_key ASC`).
+   - All read endpoints (`/api/rankings`, `/api/players/...`, `/api/players/search`, `/api/predict`) read from the exact same daily live snapshot so displayed rating, `σ`, and `rank_overall` are 100% consistent across the entire site and match the exact prequential prediction model.
+   - `POST /api/predict` uses live decayed ratings for both win probability / expected score projection and simulated rating stakes (where pre-match `σ` reflects inactivity up to `as_of_date`).
+2. **Dashed Inactivity Drift Segment on Rating History Charts (`RatingChart.svelte`, `DualRatingChart.svelte`)**:
+   - When a player has rating history points, `as_of_date > last_match_date`, and live `ordinal` differs from the final match's `ordinal_after` by `> 0.05` (inactivity uncertainty drift):
+     - Render a **dashed line segment** from the last match point `(last_match_date, last_ordinal_after)` to a distinct muted/hollow `"Today"` marker at `(as_of_date, live_ordinal)` on `RatingChart.svelte` (and per player on `DualRatingChart.svelte`).
+     - Include a clear hover tooltip on the `"Today"` marker showing the live rating, inactivity drift since `last_match_date`, and `as_of_date` (US Central) so the top Rating Card and the chart endpoint always reconcile visually.
+     - Ensure timeframe filters (`6M`, `1Y`, `2Y`, `All`) and X-axis domain calculations include `as_of_date` cleanly when the drift tail is shown, without counting the drift point as a played match.
+3. **Recalibrated `/predict` Confidence Thresholds (`frontend/src/pages/PredictPage.svelte`)**:
+   - Update the `High / Medium / Low` `σ` confidence cutoffs and `?` tooltip explanations in `PredictPage.svelte` to match the new `v2.0.0` empirical non-provisional singles `σ` quartiles reported in `docs/TUNING_REPORT.md` (replacing the `v1.0.0` `σ ≤ 6.3` / `σ ≤ 7.4` cutoffs).
+4. **Methodology Page (`/about`)**:
+   - Update `frontend/src/pages/AboutPage.svelte` to explain calendar-time uncertainty growth during inactivity (why `σ` rises while `μ` stays fixed), US Central Time daily/annual rollovers, and the `v2.0.0` held-out validation metrics vs. `v1.0.0` and Elo.
+
+### 10.5 Milestone 3 (`v2.0.0`) Verifiable Acceptance Criteria
+
+`/goal` must complete and verify all criteria below locally, stopping with clean commits on `main` ready for user review before pushing and cutting **`v2.0.0`** (`Release-As: 2.0.0`):
+
+1. **US Central Time & Rollover Correctness**:
+   - Unit tests verify `us_central_date` across UTC midnight boundaries in both CST (`UTC-6`, e.g., `2027-01-01T02:00Z` → `2026-12-31`, keeping 2016-born players in `U11` until US Central midnight) and CDT (`UTC-5`, summer DST).
+   - Server API tests verify `/api/meta`, `/api/rankings`, `/api/players/...`, and `/api/predict` return `as_of_date` and compute age groups and live `σ` using US Central Time.
+2. **Calendar-Time `σ` Growth & Joint Tuning Study**:
+   - Full joint sweep executed on the real local SQL Server 2025 dataset across `2021–2024` validation and `2025–2026` held-out test (including `2026 15-pt` vs. `2026 21-pt` and comeback-gap slices).
+   - `OpenSkillConfig::production_v2_0_0()` satisfies the Section 10.2.3 adoption rule (`≥ 0.002` Log-Loss improvement over `v1.0.0` on both validation and test, non-degraded ECE, `limit_sigma = true` during matches).
+   - Unit tests verify `apply_inactivity_sigma_growth` (grace period, cap at prior `σ`, zero-day no-op, monotonicity), replay determinism, `config_hash_sha256` change detection, and automatic startup recompute on SQL Server 2025 without manual intervention.
+3. **Best-of-3 Re-Calibration**:
+   - `cli calibrate` refits all 4 curves (`{Singles, Doubles} × {15-pt, 21-pt}`) under `production_v2_0_0()`, all mathematical invariant tests pass, and `docs/TUNING_REPORT.md` records the full `v2.0.0` tuning and calibration metrics.
+4. **"Replay + Live Everywhere" Consistency & UI**:
+   - Server tests verify that for an inactive player on a future `as_of_date`, live `ordinal`, live `σ`, and re-sorted `rank_overall` are identical across `/api/rankings`, `/api/players/...`, `/api/players/search`, and `/api/predict`, and update automatically when `as_of_date` rolls over without rehydrating from SQL.
+   - Headless browser verification confirms:
+     - Inactive player profiles render the **dashed drift segment** to `as_of_date` on `RatingChart.svelte` matching the top rating card's live ordinal, with working hover tooltips and timeframe filters.
+     - Active players with zero drift render cleanly without a redundant drift tail.
+     - `/predict` renders updated confidence tiers, dual-line chart drift tails, and recalibrated `15-pt` / `21-pt` score projections with zero console/runtime errors.
+     - `/about` displays updated `v2.0.0` methodology and validation metrics.
+5. **Quality Gate, Memory Budget & Zero-DB Verification**:
+   - `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` (including `mssql_integration` against local SQL Server 2025), and `cli validate-csv --data-dir ./data` all pass with zero warnings/errors.
+   - `frontend`: `npm run check && npm run build` passes cleanly.
+   - Rebuilt local Docker image boots cleanly, auto-recomputes via `openskill_config_hash`, serves `/api/health`, `/api/meta`, `/api/rankings`, `/api/players/...`, and `POST /api/predict` **even after stopping `mssql`** (zero-DB reads verified), and stays comfortably below the `0.5 GiB` container memory budget (`docker stats`).
+   - All changes cleanly committed on `main` (not yet pushed), ready for user review before cutting **`v2.0.0`** (`Release-As: 2.0.0`).
