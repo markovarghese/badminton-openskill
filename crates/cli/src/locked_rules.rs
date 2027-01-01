@@ -147,8 +147,10 @@ mod tests {
     }
 
     #[test]
-    fn todays_rule_is_locked_as_released() {
+    fn plan_and_todays_rule_are_locked() {
         let locked = load();
+        assert_eq!(locked.matches_needed, 5000);
+        assert_eq!(locked.cutoff, NaiveDate::from_ymd_opt(2027, 1, 1).unwrap());
         assert_eq!(locked.versions.len(), 4);
         assert_eq!(
             locked.versions[0].config.base.config_hash_sha256(),

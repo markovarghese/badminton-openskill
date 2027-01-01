@@ -270,7 +270,7 @@ Round 1's command still gives its published validation results with the round 2 
 
 Plan and choice rule, committed before any result: [SPEC Section 11.9](SPEC.md). Everything here uses 2021–2024 only. The blend was **not** scored on 2025–2026, and that split is retired.
 
-**Result:** the choice rule picks **`tau = 0.75`**, `λ = 1.7`. It gains 0.047 over today's rule on validation, a little more than round 1. It is now locked with round 1's rule C and round 2's `tau = 0.8`, to be judged on matches played after 2027-01-01 ([SPEC Section 11.10](SPEC.md)).
+**Result:** the choice rule picks **`tau = 0.75`**, `λ = 1.7`. It gains 0.047 over today's rule on validation, a little more than round 1. It is now locked with round 1's rule C and round 2's `tau = 0.8`, to be judged on the first 5,000 scored matches played after 2027-01-01 ([SPEC Section 11.10](SPEC.md)). The target was first 10,000. It was halved, before any new match was scored, to cut the wait to roughly 5 to 9 months.
 
 | Rule | λ | Log-Loss | Gain over today (95% by match day) | Gain 2021–22 | Gain 2023–24 | Accuracy | ECE | ECE singles | ECE doubles | ECE repeat pairs |
 |---|---:|---:|---|---:|---:|---:|---:|---:|---:|---:|
@@ -350,7 +350,7 @@ They are test data: the sample rows that the first version of the app shipped in
 
 ### Not tested
 
-- The blend in the club simulation, with these exact constants.
+- The blend in the club simulation was run in a separate session, which reports that it passes the 50-point mark in every case. See SPEC Section 11.10.
 - The inactivity settings, the starting `σ`, and values of `tau` between the grid's steps.
 - 15-point curves of their own.
 

@@ -1,6 +1,6 @@
 {
   "cutoff": "2027-01-01",
-  "matches_needed": 10000,
+  "matches_needed": 5000,
   "versions": [
     {
       "name": "today (v2.0.0)",

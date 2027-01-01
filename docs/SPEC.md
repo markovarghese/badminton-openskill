@@ -594,26 +594,34 @@ Step 2 allows for chance because a strict comparison would reject about half of 
 
 Locked on 2027-01-01 in `crates/cli/src/milestone4_locked.json`: today's rule (v2.0.0), and three candidates, with every constant.
 
-- **Checksum (SHA-256):** `cd254eb7fd2a3431df59544c5da256ba41b53767759d7499c534b6993b312688`, also in `milestone4_locked.sha256` beside the file. Check it with `sha256sum -c milestone4_locked.sha256`.
+- **Checksum (SHA-256):** `de656d10c7763ab093d01d5c4f3f497705828dc88521a91a92d9e3f6c4993ab7`, also in `milestone4_locked.sha256` beside the file. Check it with `sha256sum -c milestone4_locked.sha256`.
 - A unit test fails if the file or the rating code changes what the four rules predict.
 
 **Which matches count.** Rated USAB matches played **after 2027-01-01**, where everyone has at least 5 earlier ones. The cutoff is the lock date, because the newest match in the database (2026-12-20) is older. All history is replayed in date order first. An older match that arrives late is therefore used for the ratings of all four rules, but is never scored.
 
-**One look, at 10,000 scored matches.** The command prints only the count until then. It judges the first 10,000, to the end of that match day, so waiting longer does not change which matches count. The first run that shows scores is the result: save its output. A later sync could still add or correct matches inside the window.
+**One look, at 5,000 scored matches.** The command prints only the count until then. It judges the first 5,000, to the end of that match day, so waiting longer does not change which matches count. The first run that shows scores is the result: save its output. A later sync could still add or correct matches inside the window.
 
-**Why 10,000.** The spread of paired differences on validation, with whole match days resampled, gives:
+> [!NOTE]
+> **Changed from 10,000 to 5,000 on 2027-01-01,** by the maintainer, to shorten the wait. No match after the cutoff existed in the database yet, so none had been scored. The locked rules did not change, only the target and therefore the checksum.
 
-- about 90% power to show a gain of 0.02 over today's rule, for every candidate. That is half or less of each one's validation gain.
-- about 80% power to show a difference of 0.01 between round 2's version and either of the others.
+**How long that takes.** Validation had about 585 scored matches a month, which makes 9 months. 2025 and 2026 had about 1,000 a month, which makes 5. So roughly 5 to 9 months, instead of 10 to 17.
 
-The blend and round 1 differ by only 0.003 on validation, so they will probably be a tie.
+**What the smaller test can show.** From the spread of paired differences on validation, with whole match days resampled, the chance that the first mark below shows a true gain over today's rule:
 
-**How long that takes.** Validation had about 585 scored matches a month, which makes 17 months. 2025 and 2026 had about 1,000 a month, which makes 10. Expect roughly November 2027 to mid-2028.
+| True gain | The blend | Round 1's rule C | Round 2's `tau = 0.8` |
+|---:|---:|---:|---:|
+| 0.02 | 90% | 96% | 55% |
+| 0.03 | over 99% | over 99% | 92% |
+| 0.04 | over 99% | over 99% | over 99% |
+
+The chance of passing is lower than that, because the other marks also have to hold. A separate estimate, from the session that runs the club simulation, puts it at about 77% for round 2's version and 99% for round 1's rule C at a true gain of 0.04. That estimate was not checked here.
+
+A difference of 0.01 between round 2's version and the blend would show only about half the time (80% at 10,000), so ties are more likely. The blend and round 1 differ by only 0.003 on validation, so they will probably tie.
 
 **Marks.** A candidate passes if all of these hold on the new matches:
 
 1. **Primary:** mean paired Log-Loss gain over today's rule of at least 0.002, with the lower end of its interval above 0. The interval resamples whole match days and is widened (98.4% instead of 95%) because three candidates share one test.
-2. Overall ECE no worse than today's rule on the same matches.
+2. Overall ECE no worse than today's rule **on the same new matches**, not the published values. With few matches even a perfectly calibrated rule measures an ECE well above 0, so a fixed cutoff would be unfair.
 3. Among favorites given more than 99%, no more upsets than chance explains, or a ratio of upsets to expected upsets no higher than today's rule.
 
 **Picking the winner.** The passing candidate with the lowest Log-Loss, unless another passing one is not clearly worse (the 95% interval of their paired difference includes 0). Among such ties the order is: the blend, round 1's rule C, round 2's `tau = 0.8`. The first two keep a points scale close to today's, and the blend corrects wrong ratings faster than round 1. If none passes, today's rule stays.
@@ -625,3 +633,10 @@ Passing here is necessary but not enough. The winner also has to meet the club s
 badminton-openskill judge-locked-rules
 badminton-openskill judge-locked-rules --check   # code and data still give the locked 2021-2024 results
 ```
+
+**Club simulation of the blend.** Run with the locked constants in the session that does the simulations, and recorded here as reported:
+
+- It passes the 50-point mark in every case. The always-losing daughter is 4 to 32 points low, and an even split stays within 7.
+- It corrects an error of 400 or 800 points in a median of 12 to 19 games.
+- It lowers the father's rating after 44% to 48% of his wins, typically by 10 to 28 points.
+- If the blend is adopted, `μ − 3σ` would show everyone about 180 to 240 points lower than their level. The shown rating would need a change first, for example subtracting only the part of `σ` above its steady level of about 3.
