@@ -1,5 +1,13 @@
 # Changelog
 
+## [2.1.1](https://github.com/markovarghese/badminton-openskill/compare/v2.1.0...v2.1.1) (2027-01-01)
+
+
+### Bug Fixes
+
+* keep players in U11 until their history shows they have aged out ([78f8c68](https://github.com/markovarghese/badminton-openskill/commit/78f8c68e2665cff929aad2aab4001c1f95613242))
+* keep players in U11 until their history shows they have aged out ([cad4535](https://github.com/markovarghese/badminton-openskill/commit/cad45351805fb14c7589bbdf8fd7a9040f4ff40b))
+
 ## [2.1.0](https://github.com/markovarghese/badminton-openskill/compare/v2.0.0...v2.1.0) (2027-01-01)
 
 
