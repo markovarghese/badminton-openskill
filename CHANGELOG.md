@@ -1,5 +1,14 @@
 # Changelog
 
+## [2.2.1](https://github.com/markovarghese/badminton-openskill/compare/v2.2.0...v2.2.1) (2027-01-01)
+
+
+### Bug Fixes
+
+* **predict:** keep picked players and matching ratings when loads are slow or blocked ([ea94c2c](https://github.com/markovarghese/badminton-openskill/commit/ea94c2c7d5bfc4d94d70fa0be15b9b4cad5b23ae))
+* **predict:** keep picked players and matching ratings when loads are slow or blocked ([89a10fc](https://github.com/markovarghese/badminton-openskill/commit/89a10fc0869b35f94552bf0f836d4645c7c5e8b1))
+* **predict:** keep ratings with their players on a swap and card height steady on phones ([08a5205](https://github.com/markovarghese/badminton-openskill/commit/08a52055d66002101a51cfe6b913570f5db517cb))
+
 ## [2.2.0](https://github.com/markovarghese/badminton-openskill/compare/v2.1.2...v2.2.0) (2027-01-01)
 
 
