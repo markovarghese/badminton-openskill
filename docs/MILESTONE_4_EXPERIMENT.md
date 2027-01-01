@@ -4,6 +4,8 @@
 
 **Result:** rule C, which predicts the margin from the two current ratings, beats today's rule by **0.043** Log-Loss on validation and **0.040** on test. The bar is `0.002`. Rule D is the same rule in practice. Rule E misses the bar. Rule B clears it, but predicts repeat opponents worse than today's rule, which is the case it was meant to fix.
 
+**Round 2 ([Section 9](#9-round-2-slower-σ-shrinkage)) did not produce a config to adopt.** Its best config on validation fails badly on test.
+
 **Not settled yet:** the club simulation has to be rerun with these constants. The USAB data has no near-daily opponents, so it cannot test that case.
 
 ## 1. Against the pass marks
@@ -166,3 +168,98 @@ The best rule C that keeps Plackett-Luce's `σ` has the same `beta` and `λ`, wi
 cargo run --release --bin badminton-openskill -- tune-margin-rules               # validation only
 cargo run --release --bin badminton-openskill -- tune-margin-rules --score-test  # also scores test
 ```
+
+## 9. Round 2: slower `σ` shrinkage
+
+Plan and changes to it: [SPEC Section 11.8](SPEC.md). Every config with full digits: [`milestone4_round2_configs.json`](milestone4_round2_configs.json), committed before test was scored.
+
+> [!WARNING]
+> **Neither check is independent any more.** Round 1 already scored rule C on test, and the club simulation shaped this round. Test has now been used twice.
+
+**Result:** on validation the best `tau` is **0**, so the real matches give no support for a per-match `tau`. That pick **fails on test**: its Log-Loss is 0.115 worse than today's rule. Only `tau = 0.8` and `tau = 1.2` meet the marks on both splits.
+
+| Config | Split | Log-Loss | Gain over today (95% by match day) | Accuracy | ECE | ECE singles | ECE doubles | ECE repeat pairs | Marks |
+|---|---|---:|---|---:|---:|---:|---:|---:|---|
+| round 1 | validation | `0.43777` | `+0.0432` (`+0.0394` to `+0.0473`) | `79.24%` | `0.01425` | `0.0291` | `0.0168` | `0.0327` | pass |
+| round 1 | test | `0.40685` | `+0.0404` (`+0.0350` to `+0.0463`) | `81.12%` | `0.01723` | `0.0330` | `0.0083` | `0.0360` | pass |
+| tau=0 | validation | `0.39588` | `+0.0851` (`+0.0782` to `+0.0926`) | `81.25%` | `0.01352` | `0.0123` | `0.0150` | `0.0276` | pass |
+| tau=0 | test | `0.56193` | `-0.1147` (`-0.1627` to `-0.0704`) | `82.18%` | `0.02149` | `0.0339` | `0.0159` | `0.0278` | **fail** |
+| tau=0.1 | validation | `0.39592` | `+0.0850` (`+0.0781` to `+0.0926`) | `81.27%` | `0.01250` | `0.0118` | `0.0133` | `0.0250` | pass |
+| tau=0.1 | test | `0.56260` | `-0.1153` (`-0.1626` to `-0.0710`) | `82.13%` | `0.02129` | `0.0340` | `0.0149` | `0.0273` | **fail** |
+| tau=0.15 | validation | `0.39601` | `+0.0849` (`+0.0781` to `+0.0925`) | `81.27%` | `0.01250` | `0.0117` | `0.0134` | `0.0233` | pass |
+| tau=0.15 | test | `0.56667` | `-0.1194` (`-0.1677` to `-0.0750`) | `82.19%` | `0.02269` | `0.0377` | `0.0155` | `0.0297` | **fail** |
+| tau=0.2 | validation | `0.39616` | `+0.0848` (`+0.0779` to `+0.0923`) | `81.28%` | `0.01112` | `0.0107` | `0.0116` | `0.0191` | pass |
+| tau=0.2 | test | `0.55901` | `-0.1117` (`-0.1580` to `-0.0687`) | `82.22%` | `0.02238` | `0.0360` | `0.0155` | `0.0291` | **fail** |
+| tau=0.25 | validation | `0.39650` | `+0.0845` (`+0.0775` to `+0.0919`) | `81.27%` | `0.01094` | `0.0109` | `0.0110` | `0.0182` | pass |
+| tau=0.25 | test | `0.55572` | `-0.1084` (`-0.1528` to `-0.0669`) | `82.12%` | `0.02059` | `0.0331` | `0.0155` | `0.0255` | **fail** |
+| tau=0.3 | validation | `0.39696` | `+0.0840` (`+0.0771` to `+0.0913`) | `81.35%` | `0.01081` | `0.0113` | `0.0102` | `0.0183` | pass |
+| tau=0.3 | test | `0.54530` | `-0.0980` (`-0.1396` to `-0.0584`) | `82.01%` | `0.01849` | `0.0312` | `0.0128` | `0.0260` | **fail** |
+| tau=0.5 | validation | `0.40028` | `+0.0807` (`+0.0739` to `+0.0879`) | `81.16%` | `0.01061` | `0.0125` | `0.0110` | `0.0198` | pass |
+| tau=0.5 | test | `0.47602` | `-0.0287` (`-0.0608` to `-0.0009`) | `82.01%` | `0.01387` | `0.0226` | `0.0100` | `0.0204` | **fail** |
+| tau=0.8 | validation | `0.40700` | `+0.0739` (`+0.0677` to `+0.0807`) | `80.70%` | `0.00902` | `0.0108` | `0.0096` | `0.0093` | pass |
+| tau=0.8 | test | `0.39949` | `+0.0478` (`+0.0349` to `+0.0600`) | `82.02%` | `0.00815` | `0.0109` | `0.0099` | `0.0112` | pass |
+| tau=1.2 | validation | `0.41577` | `+0.0652` (`+0.0593` to `+0.0715`) | `80.16%` | `0.00839` | `0.0104` | `0.0080` | `0.0076` | pass |
+| tau=1.2 | test | `0.39610` | `+0.0512` (`+0.0429` to `+0.0602`) | `81.55%` | `0.00584` | `0.0050` | `0.0091` | `0.0067` | pass |
+| tau=0 repeat-sigma | validation | `0.39602` | `+0.0849` (`+0.0780` to `+0.0924`) | `81.24%` | `0.01411` | `0.0125` | `0.0160` | `0.0239` | pass |
+| tau=0 repeat-sigma | test | `0.52591` | `-0.0786` (`-0.1212` to `-0.0406`) | `82.23%` | `0.01910` | `0.0291` | `0.0156` | `0.0261` | **fail** |
+
+| Config | Split | Median `σ`, singles / doubles | Points per `μ`, singles / doubles | Winners whose shown rating fell | Median drop | Largest drop |
+|---|---|---:|---:|---:|---:|---:|
+| round 1 | validation | `4.50` / `5.76` | `27` / `25` | `16.8%` | `8` | `168` |
+| round 1 | test | `4.60` / `5.92` | `27` / `25` | `18.3%` | `7` | `165` |
+| tau=0 | validation | `0.87` / `0.86` | `242` / `406` | `4.7%` | `6` | `109` |
+| tau=0 | test | `0.92` / `0.92` | `242` / `406` | `8.4%` | `6` | `416` |
+| tau=0.1 | validation | `0.86` / `0.87` | `242` / `405` | `9.3%` | `8` | `112` |
+| tau=0.1 | test | `0.92` / `0.93` | `242` / `405` | `15.5%` | `8` | `420` |
+| tau=0.15 | validation | `0.86` / `0.87` | `242` / `405` | `15.2%` | `12` | `114` |
+| tau=0.15 | test | `0.91` / `0.92` | `242` / `405` | `22.2%` | `14` | `415` |
+| tau=0.2 | validation | `0.86` / `0.89` | `240` / `405` | `19.2%` | `18` | `120` |
+| tau=0.2 | test | `0.92` / `0.95` | `240` / `405` | `26.7%` | `20` | `425` |
+| tau=0.25 | validation | `0.85` / `0.90` | `239` / `404` | `23.4%` | `24` | `130` |
+| tau=0.25 | test | `0.89` / `0.94` | `239` / `404` | `30.3%` | `28` | `416` |
+| tau=0.3 | validation | `0.89` / `1.01` | `237` / `336` | `27.6%` | `28` | `137` |
+| tau=0.3 | test | `0.94` / `1.07` | `237` / `336` | `34.4%` | `32` | `288` |
+| tau=0.5 | validation | `1.05` / `1.34` | `211` / `251` | `32.4%` | `39` | `188` |
+| tau=0.5 | test | `1.09` / `1.39` | `211` / `251` | `37.4%` | `44` | `336` |
+| tau=0.8 | validation | `1.32` / `1.84` | `201` / `211` | `31.3%` | `47` | `258` |
+| tau=0.8 | test | `1.34` / `1.87` | `201` / `211` | `35.4%` | `54` | `309` |
+| tau=1.2 | validation | `1.75` / `2.64` | `179` / `157` | `30.2%` | `49` | `317` |
+| tau=1.2 | test | `1.76` / `2.66` | `179` / `157` | `33.6%` | `55` | `309` |
+| tau=0 repeat-sigma | validation | `0.89` / `0.87` | `241` / `406` | `5.0%` | `7` | `110` |
+| tau=0 repeat-sigma | test | `0.95` / `0.93` | `241` / `406` | `8.8%` | `7` | `430` |
+
+Drops are in points that mean what they do today (see "Points" in SPEC Section 11.8), so round 1's are larger here than in Section 5. The marks are a gain of at least 0.002 and an ECE no worse than today's (`0.01492` on validation, `0.02013` on test).
+
+### Why the validation pick fails on test
+
+- **A few predictions are badly overconfident.** With `tau = 0`, 230 of 24,215 test matches (1%) were won by a player given less than a 0.1% chance. They add 0.187 to the Log-Loss, more than the whole loss against today's rule. Validation has 8 such matches. 212 of the 230 are singles and 195 are from 2026.
+- **The rule cannot correct a wrong rating far from its opponent's.** `E(z)` flattens for large gaps, so its slope, and with it the update, goes to almost zero. This is the likely reason the errors build up over the years instead of correcting themselves. With these constants, a player rated 1.4 `z` too low with `σ` around 1.4 gains only about 15 points from a clear upset win.
+- **A larger `tau` limits this** by keeping `σ` up: 135 such matches at `tau = 0.5`, 30 at 0.8 and 13 at 1.2.
+- **It is not a coding error.** The separate Python version gives the same Log-Loss on both splits to within 0.00007, for four of the configs.
+
+Validation alone therefore chose the wrong `tau`. Choosing 0.8 or 1.2 now would be choosing on test.
+
+### What else round 2 showed
+
+- **Why round 1 understated favorites.** One cause is clear: singles and doubles shared one `γ`. The other is likely: its flat curve made ratings spread out too slowly. With a steeper `b`, `λ` below 1 and a `γ` per discipline, singles ECE on validation falls from 0.029 to 0.012. Repeat pairs improve less at `tau = 0` (0.033 to 0.028) but reach 0.009 at `tau = 0.8`. These changes were made together, so their shares are not known.
+- **A wider starting uncertainty predicts better.** The best `b` is 5 to 10 times round 1's, which has the same effect as a much larger starting `σ`. This is where most of the validation gain comes from.
+- **Separate `λ` is worthwhile.** Singles prefer about 0.75 and doubles about 0.5.
+- **Repeat-weighted `σ` does no harm on validation** (0.00014 worse). It fails on test like `tau = 0`, on which it is based.
+
+### Not done
+
+- No fix for the flat part of the curve was tried, because it would have been designed on test results. Candidates are a minimum slope in the update, or a cap on how certain a prediction may be.
+- The plan's sweep of `beta` and the starting `σ` was replaced by `b`, which covers the same choice.
+- `a` was not tuned, and the other five curve shapes were tried only at the pick's settings.
+- 15-point matches still use the 21-point curves.
+- The shown rating would need a new design. At these points per `μ`, a newcomer's `3σ` is worth thousands of points, so `μ − 3σ` with 20 points per `μ` cannot simply be rescaled.
+
+### Reproduce
+
+```bash
+# About 20 seconds each. Reads the local database, writes nothing.
+cargo run --release --bin badminton-openskill -- tune-margin-round2
+cargo run --release --bin badminton-openskill -- tune-margin-round2 --score docs/milestone4_round2_configs.json
+```
+
+Round 1's command still gives its published validation results with the round 2 code, to within 2e-14.
