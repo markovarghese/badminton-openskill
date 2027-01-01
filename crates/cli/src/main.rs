@@ -5,9 +5,10 @@ use db::{DbConfig, DbConn, load_replay_inputs, run_migrations};
 use domain::{Discipline, OpenSkillConfig, RatingSet, load_and_validate_csv_dir, us_central_today};
 use ratings::{
     CalibrationFitReport, EvalMetrics, EvaluateOptions, EvaluationReport, MarginRuleOptions,
-    MarginRuleReport, MarginRuleSplit, OpenSkillSweepEntry, RatingDistribution, SplitMetrics,
-    TuningSweepReport, evaluate_walk_forward, fit_calibration_curves, live_as_of_date,
-    rating_distributions, replay_ratings_in_place, run_margin_rule_experiment, run_tuning_sweep,
+    MarginRuleReport, MarginRuleSplit, OpenSkillSweepEntry, RatingDistribution, Round2Config,
+    SplitMetrics, TuningSweepReport, evaluate_walk_forward, fit_calibration_curves,
+    live_as_of_date, rating_distributions, replay_ratings_in_place, run_margin_rule_experiment,
+    run_tuning_sweep, score_round2, tune_round2,
 };
 use server::{ServerConfig, run_server};
 use std::path::PathBuf;
@@ -147,6 +148,13 @@ enum Commands {
         /// Output machine-readable JSON
         #[arg(long)]
         json: bool,
+    },
+    /// Milestone 4 experiment, round 2: tune rule C with a per-match tau (read-only)
+    TuneMarginRound2 {
+        /// Score the configs in this file, written by an earlier run, on validation and test.
+        /// Without it, sweep on validation and print the selected configs as JSON.
+        #[arg(long)]
+        score: Option<PathBuf>,
     },
     /// Fit calibrated Best-of-3 set breakdown and game score-band curves via walk-forward pass
     Calibrate {
@@ -353,6 +361,40 @@ async fn main() -> Result<()> {
             } else {
                 print_margin_rule_report(&report);
             }
+        }
+        Commands::TuneMarginRound2 { score } => {
+            let selected: Option<Vec<Round2Config>> = match &score {
+                Some(path) => Some(serde_json::from_str(&std::fs::read_to_string(path)?)?),
+                None => None,
+            };
+            let day = |y, m, d| NaiveDate::from_ymd_opt(y, m, d).expect("valid date");
+            let options = MarginRuleOptions {
+                rating_set: RatingSet::Usab,
+                warmup_matches: 5,
+                val_from: day(2021, 1, 1),
+                val_to: day(2024, 12, 31),
+                test_from: day(2025, 1, 1),
+                score_test: selected.is_some(),
+            };
+            let db_cfg = DbConfig::from_env()?;
+            let mut conn = DbConn::connect(&db_cfg).await?;
+            let i = load_replay_inputs(&mut conn).await?;
+            let out = match selected {
+                Some(s) => serde_json::to_string_pretty(&score_round2(
+                    &i.players,
+                    &i.matches,
+                    &i.overrides,
+                    &options,
+                    &s,
+                ))?,
+                None => serde_json::to_string_pretty(&tune_round2(
+                    &i.players,
+                    &i.matches,
+                    &i.overrides,
+                    &options,
+                ))?,
+            };
+            println!("{out}");
         }
         Commands::Calibrate { set, warmup, json } => {
             let rating_set = RatingSet::from_str(&set).map_err(|e| anyhow!(e))?;

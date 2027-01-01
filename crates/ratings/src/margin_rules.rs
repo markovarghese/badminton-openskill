@@ -19,6 +19,9 @@ use domain::{
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
+mod round2;
+pub use round2::*;
+
 const MIN_VARIANCE: f64 = 0.005;
 const MIN_SLOPE: f64 = 1e-4;
 /// A format with fewer validation matches uses its discipline's 21-point curve.
@@ -121,6 +124,8 @@ pub enum VarianceForm {
     Quadratic,
     /// `v0`
     Constant,
+    /// Round 2: `v0 + v1·(E/a)²`, which stays between `v0` and `v0 + v1`.
+    Saturating,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -163,11 +168,15 @@ impl MarginCurve {
     }
 
     pub fn variance(&self, z: f64) -> f64 {
-        (self.v0 + self.v1 * z * z).max(MIN_VARIANCE)
+        let x = match self.form.variance {
+            VarianceForm::Saturating => Self::shape(self.form.mean, self.b * z).powi(2),
+            _ => z * z,
+        };
+        (self.v0 + self.v1 * x).max(MIN_VARIANCE)
     }
 
     /// Least-squares fit of the mean, then of the squared residuals.
-    fn fit(samples: &[(f64, f64)], form: CurveForm) -> Self {
+    fn fit(samples: &[(f64, f64)], form: CurveForm, fixed: Option<(f64, f64)>) -> Self {
         // For a given `b` the best `a` has a closed form, so only `b` needs a search.
         let best_a = |b: f64| {
             let (mut tm, mut tt) = (0.0, 0.0);
@@ -178,25 +187,34 @@ impl MarginCurve {
             }
             if tt > 0.0 { tm / tt } else { 0.0 }
         };
-        let b = minimize(0.02, 5.0, |b| {
-            let a = best_a(b);
-            samples
-                .iter()
-                .map(|&(z, m)| (m - a * Self::shape(form.mean, b * z)).powi(2))
-                .sum()
+        let b = fixed.map(|f| f.1).unwrap_or_else(|| {
+            minimize(0.02, 5.0, |b| {
+                let a = best_a(b);
+                samples
+                    .iter()
+                    .map(|&(z, m)| (m - a * Self::shape(form.mean, b * z)).powi(2))
+                    .sum()
+            })
         });
-        let a = best_a(b);
+        let a = fixed.map_or_else(|| best_a(b), |f| f.0);
 
         let n = samples.len().max(1) as f64;
         let points: Vec<(f64, f64)> = samples
             .iter()
-            .map(|&(z, m)| (z * z, (m - a * Self::shape(form.mean, b * z)).powi(2)))
+            .map(|&(z, m)| {
+                let t = Self::shape(form.mean, b * z);
+                let x = match form.variance {
+                    VarianceForm::Saturating => t * t,
+                    _ => z * z,
+                };
+                (x, (m - a * t).powi(2))
+            })
             .collect();
         let mean_x = points.iter().map(|p| p.0).sum::<f64>() / n;
         let mean_y = points.iter().map(|p| p.1).sum::<f64>() / n;
         let v1 = match form.variance {
             VarianceForm::Constant => 0.0,
-            VarianceForm::Quadratic => {
+            VarianceForm::Quadratic | VarianceForm::Saturating => {
                 let sxx: f64 = points.iter().map(|p| (p.0 - mean_x).powi(2)).sum();
                 let sxy: f64 = points.iter().map(|p| (p.0 - mean_x) * (p.1 - mean_y)).sum();
                 if sxx > 0.0 { sxy / sxx } else { 0.0 }
@@ -234,6 +252,17 @@ impl MarginCurves {
 
     /// Fit from scored predictions, with `z` computed for `beta`.
     fn fit(data: &Dataset, scored: &[Scored], beta: f64, form: CurveForm) -> Self {
+        Self::fit_with(data, scored, beta, form, [None; 2])
+    }
+
+    /// As `fit`, optionally holding `(a, b)` for singles and doubles.
+    fn fit_with(
+        data: &Dataset,
+        scored: &[Scored],
+        beta: f64,
+        form: CurveForm,
+        held: [Option<(f64, f64)>; 2],
+    ) -> Self {
         let fit_one = |discipline, target| {
             let samples: Vec<(f64, f64)> = scored
                 .iter()
@@ -243,7 +272,8 @@ impl MarginCurves {
                     (m.discipline == discipline && t == target).then(|| (s.z(beta), margin))
                 })
                 .collect();
-            MarginCurve::fit(&samples, form)
+            let fixed = held[usize::from(discipline == Discipline::Doubles)];
+            MarginCurve::fit(&samples, form, fixed)
         };
         let with_fallback = |c15: MarginCurve, c21: MarginCurve| {
             if c15.matches < MIN_CURVE_MATCHES {
@@ -312,6 +342,18 @@ pub struct MarginRuleConfig {
     pub pair_window_days: Option<i64>,
     /// Fit `γ` in `p = Φ(γ·z)` on validation. Otherwise `γ = 1`, as in production.
     pub fit_gamma: bool,
+    /// Round 2: `σ² += tau²` before each match, capped at the starting `σ`. Unlike `base.tau`,
+    /// the prediction sees it too.
+    pub tau: f64,
+    /// Round 2: a different `λ` for doubles.
+    pub lambda_doubles: Option<f64>,
+    /// Round 2: fit `γ` for singles and doubles separately.
+    pub split_gamma: bool,
+    /// Round 2: hold the curves' `a` and use this `b` for singles and doubles. Only `V` is fitted,
+    /// again and again until it matches the ratings it produces.
+    pub slope: Option<[f64; 2]>,
+    /// Round 2: apply only this share of the `σ²` reduction at the pair's k-th match.
+    pub sigma_weight: Option<RepeatWeight>,
 }
 
 impl MarginRuleConfig {
@@ -331,6 +373,18 @@ impl MarginRuleConfig {
             weight: RepeatWeight { num: 5.0, den: 4.0 },
             pair_window_days: None,
             fit_gamma: rule.uses_expected_margin(),
+            tau: 0.0,
+            lambda_doubles: None,
+            split_gamma: false,
+            slope: None,
+            sigma_weight: None,
+        }
+    }
+
+    fn lambda_for(&self, discipline: Discipline) -> f64 {
+        match (discipline, self.lambda_doubles) {
+            (Discipline::Doubles, Some(l)) => l,
+            _ => self.lambda,
         }
     }
 
@@ -432,6 +486,8 @@ impl Dataset {
 #[derive(Debug, Clone, Copy)]
 struct Scored {
     idx: usize,
+    /// 0 for singles, 1 for doubles.
+    discipline: usize,
     /// `M_A − M_B`
     mu_gap: f64,
     /// `S_A + S_B`
@@ -444,6 +500,8 @@ struct Scored {
     /// Winners whose shown rating fell, without and with the display-only limit.
     fell: usize,
     fell_limited: usize,
+    /// How far each winner's shown rating fell; 0 if it did not.
+    drops: [f64; 2],
     /// Mean of (shown rating with the limit − without) over the match's players, before the match.
     limit_gap: f64,
 }
@@ -476,7 +534,7 @@ fn margin_update(
     error: f64,
     z: f64,
     c: f64,
-    curve: &MarginCurve,
+    (curve, lambda): (&MarginCurve, f64),
     cfg: &MarginRuleConfig,
 ) -> Vec<Vec<Rating>> {
     let variance: f64 = teams
@@ -500,7 +558,7 @@ fn margin_update(
                     } else {
                         sigma_after[side][i].sigma
                     };
-                    Rating::new(r.mu + sign * cfg.lambda * var * s / d * error, sigma)
+                    Rating::new(r.mu + sign * lambda * var * s / d * error, sigma)
                 })
                 .collect()
         })
@@ -516,6 +574,17 @@ fn replay(
     warmup: i32,
     until: usize,
 ) -> Vec<Scored> {
+    replay_with_states(data, cfg, curves, warmup, until).0
+}
+
+/// [`replay`], also returning every player's state after the last match.
+fn replay_with_states(
+    data: &Dataset,
+    cfg: &MarginRuleConfig,
+    curves: Option<&MarginCurves>,
+    warmup: i32,
+    until: usize,
+) -> (Vec<Scored>, Vec<PlayerState>) {
     let base = &cfg.base;
     let mut states: Vec<PlayerState> = data
         .is_intl
@@ -537,7 +606,9 @@ fn replay(
 
     for (idx, m) in data.matches[..until].iter().enumerate() {
         let date = m.prepared.played_date;
-        let before = |slots: &[usize]| -> Vec<(Rating, f64)> {
+        // Per player: the rating to use, and `σ` for the shown rating with the display-only limit
+        // and without `tau`.
+        let before = |slots: &[usize]| -> Vec<(Rating, f64, f64)> {
             slots
                 .iter()
                 .map(|&slot| {
@@ -545,7 +616,16 @@ fn replay(
                     let prior = Rating::prior(data.is_intl[slot], base).sigma;
                     let grow = |r| apply_inactivity_sigma_growth(r, prior, st.last, date, base);
                     let shown = grow(Rating::new(st.rating.mu, st.shown_sigma));
-                    (grow(st.rating), shown.sigma)
+                    let grown = grow(st.rating);
+                    let sigma = if cfg.tau > 0.0 {
+                        (grown.sigma.powi(2) + cfg.tau.powi(2))
+                            .sqrt()
+                            .min(prior)
+                            .max(grown.sigma)
+                    } else {
+                        grown.sigma
+                    };
+                    (Rating::new(grown.mu, sigma), shown.sigma, grown.sigma)
                 })
                 .collect()
         };
@@ -579,6 +659,8 @@ fn replay(
         let ((day_mu_a, day_var_a), (day_mu_b, day_var_b)) = (sum(&day_a), sum(&day_b));
         let mut scored = Scored {
             idx,
+            discipline: usize::from(m.prepared.discipline == Discipline::Doubles),
+            drops: [0.0; 2],
             mu_gap: mu_a - mu_b,
             variance: var_a + var_b,
             day_mu_gap: day_mu_a - day_mu_b,
@@ -607,16 +689,24 @@ fn replay(
             WinnerSide::A => [1usize, 2],
             WinnerSide::B => [2usize, 1],
         };
-        let standard = rate_plackett_luce(
-            &[team_a.clone(), team_b.clone()],
-            &ranks,
-            m.prepared.scores.as_ref().map(|s| s.as_slice()),
-            base,
-        );
+        let margin_only = cfg.rule == MarginRule::C
+            && cfg.margin_sigma
+            && curves.is_some()
+            && m.prepared.signed_margin.is_some();
+        let standard = if margin_only {
+            Vec::new()
+        } else {
+            rate_plackett_luce(
+                &[team_a.clone(), team_b.clone()],
+                &ranks,
+                m.prepared.scores.as_ref().map(|s| s.as_slice()),
+                base,
+            )
+        };
 
         let c = (2.0 * base.beta * base.beta + scored.variance).sqrt();
         let z = scored.mu_gap / c;
-        let updated = match (cfg.rule, m.prepared.signed_margin, curves) {
+        let mut updated = match (cfg.rule, m.prepared.signed_margin, curves) {
             (MarginRule::B | MarginRule::C | MarginRule::D, Some((margin, target)), Some(cs)) => {
                 let curve = cs.get(m.prepared.discipline, target);
                 let from_ratings = curve.expected(z);
@@ -631,7 +721,8 @@ fn replay(
                 };
                 match expected {
                     Some(e) => {
-                        margin_update([&team_a, &team_b], &standard, margin - e, z, c, curve, cfg)
+                        let step = (curve, cfg.lambda_for(m.prepared.discipline));
+                        margin_update([&team_a, &team_b], &standard, margin - e, z, c, step, cfg)
                     }
                     None => standard,
                 }
@@ -659,6 +750,15 @@ fn replay(
             }
             _ => standard,
         };
+        if let Some(weight) = cfg.sigma_weight {
+            let w = weight.at(k);
+            for (old, new) in [&team_a, &team_b].into_iter().zip(&mut updated) {
+                for (o, n) in old.iter().zip(new) {
+                    let (vo, vn) = (o.sigma.powi(2), n.sigma.powi(2));
+                    n.sigma = (vo + w * (vn - vo)).sqrt();
+                }
+            }
+        }
 
         let shown = |mu: f64, sigma: f64| {
             base.ordinal_target + base.ordinal_alpha * (mu - base.ordinal_z * sigma)
@@ -669,7 +769,7 @@ fn replay(
         for (side, (slots, full, day)) in sides.into_iter().enumerate() {
             let won = ranks[side] == 1;
             for (i, &slot) in slots.iter().enumerate() {
-                let (old, old_shown) = full[i];
+                let (old, old_shown, old_sigma) = full[i];
                 let new = updated[side][i];
                 let limited = (old_shown.powi(2)
                     + w_display * (new.sigma.powi(2) - old.sigma.powi(2)))
@@ -677,7 +777,11 @@ fn replay(
                 .sqrt();
                 if won {
                     let drop = |before: f64, after: f64| usize::from(after < before - 1e-9);
-                    scored.fell += drop(shown(old.mu, old.sigma), shown(new.mu, new.sigma));
+                    let (was, is) = (shown(old.mu, old_sigma), shown(new.mu, new.sigma));
+                    scored.fell += drop(was, is);
+                    if drop(was, is) > 0 {
+                        scored.drops[i] = was - is;
+                    }
                     scored.fell_limited += drop(shown(old.mu, old_shown), shown(new.mu, limited));
                 }
                 scored.limit_gap += (shown(old.mu, old_shown) - shown(old.mu, old.sigma)) / players;
@@ -695,7 +799,7 @@ fn replay(
             out.push(scored);
         }
     }
-    out
+    (out, states)
 }
 
 fn log_loss(p: f64, a_won: bool) -> f64 {
@@ -798,7 +902,8 @@ struct Experiment {
 struct Fitted {
     config: MarginRuleConfig,
     curves: Option<MarginCurves>,
-    gamma: f64,
+    /// For singles and doubles; equal unless `split_gamma` is set.
+    gamma: [f64; 2],
     val: Vec<Scored>,
 }
 
@@ -814,24 +919,49 @@ impl Experiment {
     }
 
     fn fit(&self, config: &MarginRuleConfig) -> Fitted {
+        self.fit_from(config, None, CURVE_TOLERANCE)
+    }
+
+    /// `start` and `tolerance` only matter with `slope`.
+    fn fit_from(
+        &self,
+        config: &MarginRuleConfig,
+        start: Option<&MarginCurves>,
+        tolerance: f64,
+    ) -> Fitted {
         let beta = config.base.beta;
         let mut curves = config
             .rule
             .uses_expected_margin()
             .then(|| MarginCurves::fit(&self.data, &self.production_val, beta, config.form));
-        let mut val = self.replay_val(config, curves.as_ref());
-        if config.refit && curves.is_some() {
+        let mut val = if config.slope.is_some() {
+            Vec::new()
+        } else {
+            self.replay_val(config, curves.as_ref())
+        };
+        if config.slope.is_some() {
+            (curves, val) = self.settle(config, start.cloned().or(curves), tolerance);
+        } else if config.refit && curves.is_some() {
             curves = Some(MarginCurves::fit(&self.data, &val, beta, config.form));
             val = self.replay_val(config, curves.as_ref());
         }
-        let gamma = if config.fit_gamma {
-            minimize(0.1, 4.0, |g| {
-                val.iter()
-                    .map(|s| log_loss(phi_major(g * s.z(beta)), self.a_won(s)))
+        let fit_gamma = |include: &dyn Fn(&Scored) -> bool| {
+            let samples: Vec<(f64, bool)> = val
+                .iter()
+                .filter(|s| include(s))
+                .map(|s| (s.z(beta), self.a_won(s)))
+                .collect();
+            minimize(0.1, if config.slope.is_some() { 40.0 } else { 4.0 }, |g| {
+                samples
+                    .iter()
+                    .map(|&(z, won)| log_loss(phi_major(g * z), won))
                     .sum()
             })
-        } else {
-            1.0
+        };
+        let gamma = match (config.fit_gamma, config.split_gamma) {
+            (true, true) => [0, 1].map(|d| fit_gamma(&|s| s.discipline == d)),
+            (true, false) => [fit_gamma(&|_| true); 2],
+            (false, _) => [1.0; 2],
         };
         Fitted {
             config: config.clone(),
@@ -844,13 +974,16 @@ impl Experiment {
     fn row(&self, f: &Fitted) -> SweepRow {
         let mut acc = MetricsAccumulator::default();
         for s in &f.val {
-            acc.record(phi_major(f.gamma * s.z(f.config.base.beta)), self.a_won(s));
+            acc.record(
+                phi_major(f.gamma[s.discipline] * s.z(f.config.base.beta)),
+                self.a_won(s),
+            );
         }
         let m = acc.finalize();
         SweepRow {
             label: f.config.label(),
             config: f.config.clone(),
-            gamma: f.gamma,
+            gamma: f.gamma[0],
             val_log_loss: m.log_loss,
             val_ece: m.ece,
         }
@@ -885,11 +1018,11 @@ impl Experiment {
         for (s, b) in scored.iter().zip(baseline) {
             let m = &self.data.matches[s.idx].prepared;
             let won = self.a_won(s);
-            let p = phi_major(f.gamma * s.z(beta));
+            let p = phi_major(f.gamma[s.discipline] * s.z(beta));
             all.record(m, p);
             let gain = log_loss(phi_major(b.z(base_beta)), won) - log_loss(p, won);
             gains.push((m.played_date, gain));
-            let day = log_loss(phi_major(f.gamma * s.day_z(beta)), won);
+            let day = log_loss(phi_major(f.gamma[s.discipline] * s.day_z(beta)), won);
             day_sum += day;
             day_gain += log_loss(phi_major(b.day_z(base_beta)), won) - day;
             if s.k > 1 {
@@ -1226,7 +1359,7 @@ pub fn run_margin_rule_experiment(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::evaluate::{EvaluateOptions, evaluate_walk_forward};
     use chrono::{Days, Utc};
@@ -1282,7 +1415,7 @@ mod tests {
     }
 
     /// Seasons of singles and doubles among eight players, with a few retirements.
-    fn season(n: i64) -> Vec<MatchRecord> {
+    pub(super) fn season(n: i64) -> Vec<MatchRecord> {
         (0..n)
             .map(|i| {
                 let (x, y) = (i % 8 + 1, (i * 3 + 4) % 8 + 1);
@@ -1309,7 +1442,7 @@ mod tests {
             .collect()
     }
 
-    fn experiment(matches: &[MatchRecord]) -> Experiment {
+    pub(super) fn experiment(matches: &[MatchRecord]) -> Experiment {
         let players: Vec<Player> = (1..=8).map(player).collect();
         let (intl, prepared) = prepare_rated_matches(&players, matches, &[], RatingSet::Usab);
         let start = NaiveDate::from_ymd_opt(2021, 1, 1).unwrap();
@@ -1434,7 +1567,17 @@ mod tests {
         let (a, b) = (vec![Rating::new(40.0, 7.0)], vec![Rating::new(25.0, 5.0)]);
         let after = vec![vec![Rating::new(0.0, 6.0)], vec![Rating::new(0.0, 4.5)]];
         let c: f64 = (128.0_f64 + 49.0 + 25.0).sqrt();
-        let step = |error| margin_update([&a, &b], &after, error, 15.0 / c, c, &curve, &cfg);
+        let step = |error| {
+            margin_update(
+                [&a, &b],
+                &after,
+                error,
+                15.0 / c,
+                c,
+                (&curve, cfg.lambda),
+                &cfg,
+            )
+        };
         let (up, flat, down) = (step(0.2), step(0.0), step(-0.2));
         assert!(up[0][0].mu > 40.0 && up[1][0].mu < 25.0);
         assert_eq!((flat[0][0].mu, flat[1][0].mu), (40.0, 25.0));
@@ -1459,7 +1602,7 @@ mod tests {
                     (z, 0.5 * MarginCurve::shape(mean, 0.9 * z) + noise)
                 })
                 .collect();
-            let c = MarginCurve::fit(&samples, form);
+            let c = MarginCurve::fit(&samples, form, None);
             assert!(
                 (c.a - 0.5).abs() < 1e-3 && (c.b - 0.9).abs() < 1e-3,
                 "{c:?}"

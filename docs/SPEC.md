@@ -527,12 +527,17 @@ Committed before any round 2 result was computed.
 **What is tuned**, on validation only, for rule C with the margin `σ` variant:
 
 1. **Per-match `tau`:** before each match, after the inactivity growth, $\sigma_i^2 \leftarrow \min(\sigma_0^2,\; \sigma_i^2 + \tau^2)$. The cap at the starting `σ` matches the inactivity rule. Grid: 0, 0.1, 0.2, 0.3, 0.5, 0.8, extended or refined if the best value is at the edge or in between. With `tau = 0` and round 1's settings, the result must equal round 1's exactly.
-2. **`beta` and `λ`**, widened until the best value is inside the range.
-3. **Inactivity growth:** the yearly rate and the grace period.
-4. **Per discipline:** `γ` is always fitted separately for singles and doubles. `λ` is split only if that improves validation Log-Loss by at least 0.0005.
-5. **Curves:** `E` and `V` are refitted from each candidate's own ratings, three times in a row, so that they no longer depend on rule A's ratings.
+2. **Curve slope `b` and step `λ`**, separately for singles and doubles, widened until the best value is inside the range. `beta` stays at 5.
+3. **Inactivity growth:** the yearly rate and the grace period, shared by both disciplines.
+4. **`γ`**, fitted separately for singles and doubles.
+5. **`V`**, refitted from each candidate's own ratings until it stops changing. `a` stays at round 1's fitted values.
 
-**The starting `σ` stays at 25/3.** Multiplying it, `beta`, `tau`, the yearly growth and every distance from the starting `μ` by the same factor leaves every prediction unchanged, so only their ratios matter. A unit test confirms this.
+**What is fixed, and why.** `beta`, the starting `σ`, `a` and `b` all set the same thing: how large a gap in `μ` is compared with the starting uncertainty. Multiplying the starting `σ`, `beta`, `tau`, the yearly growth and every distance from the starting `μ` by the same factor leaves every prediction unchanged (a unit test confirms this). So only `b` is tuned. A larger `b` has the same effect as a larger starting `σ`.
+
+> [!NOTE]
+> **Changed during the validation sweeps, before any round 2 test scoring.** The first plan tuned `beta` and refitted `a` and `b` from each candidate's own ratings three times. That does not work. The refits had not settled after three, and when they ran on, the scale of `μ` kept shrinking, with `γ` at its limit or `a` above 1, which no real margin can reach. Tuning `b` directly gives a smooth Log-Loss with a best value inside the range. `E` is now `a·tanh(b·z)` and `V` a constant `v0`, the best and simplest of the six shapes tried.
+
+**Points.** A larger `b` gives smaller `μ` gaps, so 20 points per `μ` no longer means what it does today. Each config therefore comes with its own points per `μ`, for singles and doubles, chosen so that a gap in points means the same win probability as under `production_v2_0_0()` at the median uncertainty of validation matches. Simulation errors must be converted with it before they are compared with the 50-point mark.
 
 **Extra variant: repeat-weighted `σ`.** Matches between the same two players show the difference between them, not how either compares with everyone else. A model that treats players as independent still shrinks both `σ` after each one. This variant applies only the share $w = 1/k$ of the `σ²` reduction at the pair's $k$-th match in 365 days: $\sigma'^2 = \sigma^2 + w(\sigma_{new}^2 - \sigma^2)$. `μ` updates are unchanged. Few pairs repeat in the USAB data, so validation can show whether it does harm but hardly whether it helps.
 
