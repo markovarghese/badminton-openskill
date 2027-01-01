@@ -170,7 +170,6 @@ export interface PlayerDetailResponse {
   gender: string | null;
   clubs: string[];
   states: string[];
-  est_birth_year: number | null;
   age_group: string;
   country: string | null;
   is_international: boolean;
