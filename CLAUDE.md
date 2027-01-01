@@ -26,7 +26,7 @@ Rust (Axum + `mssql-tds`) + Svelte 5 (Vite + TypeScript) web app computing OpenS
 1. **Zero DB reads on web traffic**: HTTP handlers must read 100% from in-memory `Arc<RankingsCache>`. DB connections open only on startup or sync/recompute so Azure SQL Serverless auto-pauses.
 2. **Container memory budget**: Azure Container App runs at `0.25 vCPU / 0.5 GiB` (`minReplicas = 1`, `maxReplicas = 1`). Avoid duplicating large per-match/history maps in RAM.
 3. **Deterministic replay**: Chronological sort order and match/player keys must never depend on SQL `IDENTITY` IDs.
-4. **Backward-compatible model tests**: Preserve `OpenSkillConfig::stock_v5_2_0()` and `production_v1_0_0()` constructors and golden tests alongside any new `production_v2_0_0()` config.
+4. **Backward-compatible model tests**: Preserve `OpenSkillConfig::stock_v5_2_0()` and `production_v1_0_0()` constructors and golden tests alongside `production_v2_0_0()` (the default).
 5. **Config-hash auto-recompute**: Any new `OpenSkillConfig` field must be included in `config_hash_sha256()` so startup automatically recomputes ratings via `0002_openskill_config_hash.sql`.
 
 ## Exact CI & Verification Commands

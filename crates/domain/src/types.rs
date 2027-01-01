@@ -521,7 +521,7 @@ impl OpenSkillConfig {
     }
 
     /// Production v1.0.0 hyperparameters selected by the Milestone 2 walk-forward
-    /// tuning study (`docs/TUNING_REPORT.md`):
+    /// tuning study (`docs/TUNING_REPORT_v1.0.0.md`):
     /// - `margin = Some(2.5)` (best ranking/margin balance)
     /// - `beta = 9.0` (eliminates overconfidence from margin-amplified μ dispersion)
     /// - `tau = 0.5` (keeps σ responsive for fast-improving juniors while `limit_sigma = true`)
