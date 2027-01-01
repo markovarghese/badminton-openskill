@@ -174,6 +174,28 @@ async fn get_json(app: &axum::Router, uri: &str) -> (StatusCode, Value) {
     (status, val)
 }
 
+/// Fails if any object key anywhere in `v` could expose an exact age or birth date.
+/// Age groups (`age_group`, `age_groups`) are fine; birth years, birth dates and ages are not.
+fn assert_no_birth_data(v: &Value, endpoint: &str) {
+    match v {
+        Value::Object(map) => {
+            for (k, child) in map {
+                let key = k.to_ascii_lowercase();
+                assert!(
+                    !(key.contains("birth")
+                        || key == "dob"
+                        || key == "age"
+                        || key.ends_with("_age")),
+                    "{endpoint} exposes `{k}`; only age groups may be public"
+                );
+                assert_no_birth_data(child, endpoint);
+            }
+        }
+        Value::Array(items) => items.iter().for_each(|i| assert_no_birth_data(i, endpoint)),
+        _ => {}
+    }
+}
+
 #[tokio::test]
 async fn serves_all_read_only_api_endpoints_from_in_memory_cache() {
     let app = build_router(sample_app_state(), Path::new("./nonexistent-dist"));
@@ -215,6 +237,8 @@ async fn serves_all_read_only_api_endpoints_from_in_memory_cache() {
     let (st, r_all) = get_json(&app, "/api/rankings?set=usab&discipline=singles").await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(r_all["total"], 2);
+    assert!(r_all["items"][0].get("age_group").is_some());
+    assert_no_birth_data(&r_all, "/api/rankings");
 
     let (st, r_no_intl) = get_json(
         &app,
@@ -243,6 +267,8 @@ async fn serves_all_read_only_api_endpoints_from_in_memory_cache() {
     // Estimated birth years stay internal: the public API exposes only the age group.
     assert!(by_usab.get("est_birth_year").is_none());
     assert!(by_usab.get("age_group").is_some());
+    assert_no_birth_data(&detail, "/api/players/{id}");
+    assert_no_birth_data(&by_usab, "/api/players/usab/{usab_id}");
 
     let (st, by_club) = get_json(&app, "/api/players/club/alex").await;
     assert_eq!(st, StatusCode::OK);
@@ -253,6 +279,8 @@ async fn serves_all_read_only_api_endpoints_from_in_memory_cache() {
     assert_eq!(st, StatusCode::OK);
     assert_eq!(by_intl["player_id"], 3);
     assert_eq!(by_intl["player_url"], "/players/intl/can/sam-rivera");
+    assert_no_birth_data(&by_club, "/api/players/club/{club_key}");
+    assert_no_birth_data(&by_intl, "/api/players/intl/{country}/{slug}");
 
     // 5. /api/players/search
     let (st, search) = get_json(
@@ -262,6 +290,7 @@ async fn serves_all_read_only_api_endpoints_from_in_memory_cache() {
     .await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(search.as_array().unwrap().len(), 1);
+    assert_no_birth_data(&search, "/api/players/search");
 
     // 6. POST /api/predict (1v1 and 2v2)
     let pred_resp = app
@@ -291,6 +320,8 @@ async fn serves_all_read_only_api_endpoints_from_in_memory_cache() {
     let p_b = pred["team_b_win_prob"].as_f64().unwrap();
     assert!((p_a + p_b - 1.0).abs() < 1e-9);
     assert!(pred["draw_quality"].as_f64().unwrap() > 0.0);
+    assert!(pred["team_a_players"][0].get("age_group").is_some());
+    assert_no_birth_data(&pred, "/api/predict");
 
     // Calibrated expected_score payload (both 15-pt and 21-pt)
     assert_eq!(pred["expected_score"]["has_provisional_player"], true);
