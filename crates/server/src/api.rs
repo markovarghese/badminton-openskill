@@ -346,7 +346,7 @@ pub async fn rankings_handler(
         {
             continue;
         }
-        let age_group = player.derived_age_group(reference_year);
+        let age_group = cache.age_group(player, reference_year);
         if let Some(af) = age_filter
             && !age_group.eq_ignore_ascii_case(af)
         {
@@ -767,7 +767,7 @@ async fn build_player_detail(
         clubs: player.clubs.clone(),
         states: player.states.clone(),
         est_birth_year: player.est_birth_year,
-        age_group: player.derived_age_group(reference_year).to_string(),
+        age_group: cache.age_group(player, reference_year).to_string(),
         country: player.country.clone(),
         is_international: player.is_international,
         ratings: PlayerRatingsBundle {
@@ -1095,7 +1095,7 @@ pub async fn predict_handler(
                     usab_id: player.usab_id.clone(),
                     feathers_url: player.feathers_url(),
                     gender: player.gender.clone(),
-                    age_group: player.derived_age_group(reference_year).to_string(),
+                    age_group: cache.age_group(player, reference_year).to_string(),
                     clubs: player.clubs.clone(),
                     states: player.states.clone(),
                     country: player.country.clone(),

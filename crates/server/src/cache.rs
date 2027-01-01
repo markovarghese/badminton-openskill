@@ -1,13 +1,14 @@
-use chrono::{DateTime, NaiveDate, Utc};
+use chrono::{DateTime, Datelike, NaiveDate, Utc};
 use db::DatabaseSnapshot;
 use domain::{
-    Discipline, MatchRecord, MatchSource, MatchStatus, OpenSkillConfig, Player, PlayerRating,
-    RatingHistoryPoint, RatingSet, SyncState, Tournament, us_central_today,
+    Discipline, JuniorEntry, MatchRecord, MatchSource, MatchStatus, OpenSkillConfig, Player,
+    PlayerRating, RatingHistoryPoint, RatingSet, SyncState, Tournament, may_still_be_u11,
+    us_central_today,
 };
 use ratings::{
     Rating, apply_inactivity_sigma_growth, apply_overrides_in_place, live_as_of_date, ordinal,
 };
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use tracing::warn;
 
 #[derive(Debug)]
@@ -33,6 +34,8 @@ pub struct RankingsCache {
     pub loaded_at: DateTime<Utc>,
     usab_as_of_date: NaiveDate,
     club_as_of_date: NaiveDate,
+    /// Players whose listed birth year may be a year too early (see [`may_still_be_u11`]).
+    maybe_still_u11: HashSet<i64>,
 }
 
 impl RankingsCache {
@@ -149,6 +152,31 @@ impl RankingsCache {
             list.shrink_to_fit();
         }
 
+        let mut maybe_still_u11 = HashSet::new();
+        for (pid, match_ids) in &player_matches {
+            let Some(birth_year) = players.get(pid).and_then(|p| p.est_birth_year) else {
+                continue;
+            };
+            let entries: Vec<JuniorEntry<'_>> = match_ids
+                .iter()
+                .map(|id| &matches_by_id[id])
+                .filter(|m| m.source == MatchSource::Usab && m.status != MatchStatus::Nullified)
+                .filter_map(|m| {
+                    Some(JuniorEntry {
+                        year: m.played_date.year(),
+                        age_group: m.age_group.as_deref()?,
+                        tournament_type: m
+                            .tournament_id
+                            .and_then(|id| tournaments.get(&id))
+                            .and_then(|t| t.tournament_type.as_deref()),
+                    })
+                })
+                .collect();
+            if may_still_be_u11(birth_year, &entries) {
+                maybe_still_u11.insert(*pid);
+            }
+        }
+
         let usab_as_of_date = live_as_of_date(&snap.ratings, RatingSet::Usab, today);
         let club_as_of_date = live_as_of_date(&snap.ratings, RatingSet::Club, today);
         let mut by_ladder: HashMap<(RatingSet, Discipline), Vec<PlayerRating>> = HashMap::new();
@@ -240,6 +268,7 @@ impl RankingsCache {
             loaded_at: now,
             usab_as_of_date,
             club_as_of_date,
+            maybe_still_u11,
         }
     }
 
@@ -251,12 +280,22 @@ impl RankingsCache {
         }
     }
 
+    /// A player's age group in `reference_year`. Like [`Player::derived_age_group`], but players
+    /// who would turn 11 stay in U11 unless their tournament history shows they have aged out.
+    pub fn age_group(&self, player: &Player, reference_year: i32) -> &'static str {
+        let turns_11 = player.est_birth_year == Some(reference_year - 11);
+        if turns_11 && self.maybe_still_u11.contains(&player.player_id) {
+            return "U11";
+        }
+        player.derived_age_group(reference_year)
+    }
+
     /// Compute canonical age-group facets present in the cache for `reference_year`,
     /// evaluated dynamically so age-group brackets roll over automatically on Jan 1.
     pub fn facet_age_groups(&self, reference_year: i32) -> Vec<String> {
         let mut present = [false; 6];
         for p in self.players.values() {
-            match p.derived_age_group(reference_year) {
+            match self.age_group(p, reference_year) {
                 "U11" => present[0] = true,
                 "U13" => present[1] = true,
                 "U15" => present[2] = true,

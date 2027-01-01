@@ -13,7 +13,7 @@ use std::path::Path;
 use std::sync::Arc;
 use tower::ServiceExt;
 
-fn sample_app_state() -> AppState {
+fn sample_snapshot() -> DatabaseSnapshot {
     let cfg = OpenSkillConfig::default();
     let players = vec![
         Player {
@@ -146,19 +146,19 @@ fn sample_app_state() -> AppState {
     }];
 
     let replay = replay_all(&players, &matches, &[], &cfg);
-    let cache = RankingsCache::from_snapshot(
-        DatabaseSnapshot {
-            players,
-            tournaments,
-            matches,
-            overrides: vec![],
-            ratings: replay.ratings,
-            history: replay.history,
-            sync_state: SyncState::default(),
-        },
-        cfg,
-    );
+    DatabaseSnapshot {
+        players,
+        tournaments,
+        matches,
+        overrides: vec![],
+        ratings: replay.ratings,
+        history: replay.history,
+        sync_state: SyncState::default(),
+    }
+}
 
+fn sample_app_state() -> AppState {
+    let cache = RankingsCache::from_snapshot(sample_snapshot(), OpenSkillConfig::default());
     AppState::new(Arc::new(cache), "0.1.0".into(), "testsha".into())
 }
 
@@ -924,6 +924,53 @@ async fn age_groups_roll_at_us_central_midnight_while_as_of_date_stays_at_latest
         .await;
         assert_eq!(pred["as_of_date"], date);
         assert_eq!(pred["team_a_players"][0]["age_group"], group);
+    }
+}
+
+/// `/api/rankings`, player detail, `/api/predict` and the filter agree on player 1's group.
+#[tokio::test]
+async fn unproven_u11_players_stay_u11_everywhere_until_they_age_out() {
+    // Player 1 is listed as born in 2016. (tournament type, year of a U11 match, group in 2027)
+    for (kind, year, group) in [
+        ("OLC", 2026, "U11"),
+        ("ORC", 2026, "U11"),
+        ("ORC", 2025, "U13"), // must have turned 9 in 2025
+    ] {
+        let mut snap = sample_snapshot();
+        let m = snap.matches.iter_mut().find(|m| m.match_id == 1).unwrap();
+        m.age_group = Some("U11".into());
+        m.played_date = ymd(year, 7, 23);
+        snap.tournaments[0].tournament_type = Some(kind.into());
+        let cache = Arc::new(RankingsCache::from_snapshot(
+            snap,
+            OpenSkillConfig::default(),
+        ));
+
+        for (today, expected) in [
+            (ymd(2026, 12, 31), "U11"),
+            (ymd(2027, 1, 1), group),
+            (ymd(2028, 1, 1), "U13"),
+        ] {
+            let state = AppState::new(cache.clone(), "2.0.0".into(), "test".into())
+                .with_clock(Arc::new(move || today));
+            let app = build_router(state, Path::new("./nonexistent-dist"));
+            let case = format!("{kind} {year} on {today}");
+
+            let (_, detail) = get_json(&app, "/api/players/1").await;
+            assert_eq!(detail["age_group"], expected, "{case}");
+            let uri = format!("/api/rankings?set=usab&age_group={expected}&q=jordan");
+            let (_, rankings) = get_json(&app, &uri).await;
+            assert_eq!(rankings["items"][0]["age_group"], expected, "{case}");
+            let pred = post_predict(
+                &app,
+                json!({"set": "usab", "discipline": "singles", "team_a": [1], "team_b": [3]}),
+            )
+            .await;
+            assert_eq!(pred["team_a_players"][0]["age_group"], expected, "{case}");
+            let (_, meta) = get_json(&app, "/api/meta").await;
+            let groups = meta["facets"]["age_groups"].as_array().unwrap();
+            assert_eq!(groups.contains(&json!("U11")), expected == "U11", "{case}");
+        }
     }
 }
 
