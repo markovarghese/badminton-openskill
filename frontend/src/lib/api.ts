@@ -39,6 +39,8 @@ export interface ModelValidationSummary {
 }
 
 export interface MetaResponse {
+  /** Current US Central calendar date (YYYY-MM-DD) on the server. */
+  as_of_date: string;
   app_version: string;
   git_sha: string;
   openskill: OpenSkillParams;
@@ -86,6 +88,8 @@ export interface RankingRow {
 }
 
 export interface RankingsResponse {
+  /** Current US Central calendar date (YYYY-MM-DD) on the server. */
+  as_of_date: string;
   set: RatingSet;
   discipline: Discipline;
   total: number;
@@ -146,6 +150,8 @@ export interface PlayerMatch {
 }
 
 export interface PlayerDetailResponse {
+  /** Current US Central calendar date (YYYY-MM-DD) on the server. */
+  as_of_date: string;
   player_id: number;
   player_key: string;
   player_url: string;
@@ -306,6 +312,8 @@ export interface ExpectedScoreProjection {
 }
 
 export interface PredictResponse {
+  /** Current US Central calendar date (YYYY-MM-DD) on the server. */
+  as_of_date: string;
   set: RatingSet;
   discipline: Discipline;
   team_a_win_prob: number;

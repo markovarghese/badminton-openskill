@@ -4,14 +4,13 @@ use chrono::{NaiveDate, Utc};
 use db::DatabaseSnapshot;
 use domain::{
     Discipline, MatchRecord, MatchSource, MatchStatus, OpenSkillConfig, Player, SyncState,
-    Tournament, WinnerSide,
+    Tournament, WinnerSide, us_central_date,
 };
 use ratings::replay_all;
 use serde_json::{Value, json};
-use server::{AppState, RankingsCache, build_router, build_router_with_analytics};
+use server::{AppState, DateClock, RankingsCache, build_router, build_router_with_analytics};
 use std::path::Path;
 use std::sync::Arc;
-use tokio::sync::RwLock;
 use tower::ServiceExt;
 
 fn sample_app_state() -> AppState {
@@ -160,11 +159,7 @@ fn sample_app_state() -> AppState {
         cfg,
     );
 
-    AppState {
-        cache: Arc::new(RwLock::new(Arc::new(cache))),
-        app_version: "0.1.0".into(),
-        git_sha: "testsha".into(),
-    }
+    AppState::new(Arc::new(cache), "0.1.0".into(), "testsha".into())
 }
 
 async fn get_json(app: &axum::Router, uri: &str) -> (StatusCode, Value) {
@@ -416,11 +411,7 @@ async fn history_order_matches_replay_round_order_even_when_later_round_has_lowe
         },
         cfg,
     );
-    let state = AppState {
-        cache: Arc::new(RwLock::new(Arc::new(cache))),
-        app_version: "0.1.0".into(),
-        git_sha: "test".into(),
-    };
+    let state = AppState::new(Arc::new(cache), "0.1.0".into(), "test".into());
     let app = build_router(state, Path::new("./nonexistent-dist"));
     let (st, detail) = get_json(&app, "/api/players/1").await;
     assert_eq!(st, StatusCode::OK);
@@ -508,11 +499,7 @@ async fn predict_returns_h2h_common_opponents_stakes_and_history() {
         },
         cfg,
     );
-    let state = AppState {
-        cache: Arc::new(RwLock::new(Arc::new(cache))),
-        app_version: "0.1.0".into(),
-        git_sha: "test".into(),
-    };
+    let state = AppState::new(Arc::new(cache), "0.1.0".into(), "test".into());
     let app = build_router(state, Path::new("./nonexistent-dist"));
 
     let resp = app
@@ -877,4 +864,63 @@ async fn cloudflare_web_analytics_injects_beacon_and_updates_csp_only_when_valid
     let bad_html = String::from_utf8(bad_body.to_vec()).unwrap();
     assert!(!bad_html.contains("cloudflareinsights"));
     assert!(!bad_html.contains("alert(1)"));
+}
+
+async fn post_predict(app: &axum::Router, body: Value) -> Value {
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/predict")
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let bytes = to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
+    serde_json::from_slice(&bytes).unwrap()
+}
+
+fn clock_at(rfc3339: &str) -> DateClock {
+    let date = us_central_date(rfc3339.parse().unwrap());
+    Arc::new(move || date)
+}
+
+#[tokio::test]
+async fn endpoints_expose_as_of_date_and_roll_age_groups_at_us_central_midnight() {
+    // Player 1 was born in 2016: U11 through 2026, U13 from US Central midnight on Jan 1.
+    for (instant, date, group) in [
+        ("2027-01-01T02:00:00Z", "2026-12-31", "U11"),
+        ("2027-01-01T06:00:00Z", "2027-01-01", "U13"),
+    ] {
+        let state = sample_app_state().with_clock(clock_at(instant));
+        let app = build_router(state, Path::new("./nonexistent-dist"));
+
+        let (_, meta) = get_json(&app, "/api/meta").await;
+        assert_eq!(meta["as_of_date"], date);
+        let has_u11 = meta["facets"]["age_groups"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("U11"));
+        assert_eq!(has_u11, group == "U11");
+
+        let (_, rankings) = get_json(&app, "/api/rankings?set=usab&q=jordan").await;
+        assert_eq!(rankings["as_of_date"], date);
+        assert_eq!(rankings["items"][0]["age_group"], group);
+
+        let (_, detail) = get_json(&app, "/api/players/1").await;
+        assert_eq!(detail["as_of_date"], date);
+        assert_eq!(detail["age_group"], group);
+
+        let pred = post_predict(
+            &app,
+            json!({"set": "usab", "discipline": "singles", "team_a": [1], "team_b": [3]}),
+        )
+        .await;
+        assert_eq!(pred["as_of_date"], date);
+        assert_eq!(pred["team_a_players"][0]["age_group"], group);
+    }
 }

@@ -5,7 +5,9 @@ use axum::http::StatusCode;
 use axum::http::request::Parts;
 use axum::response::{IntoResponse, Response};
 use chrono::{DateTime, Datelike, NaiveDate, Utc};
-use domain::{Discipline, MatchSource, MatchStatus, OpenSkillConfig, RatingSet, WinnerSide};
+use domain::{
+    Discipline, MatchSource, MatchStatus, OpenSkillConfig, RatingSet, WinnerSide, us_central_today,
+};
 use ratings::{
     ExpectedScoreProjection, ModelValidationSummary, PRODUCTION_MODEL_VALIDATION, Rating, ordinal,
     predict_draw, predict_win, project_expected_scores, rate_plackett_luce,
@@ -58,14 +60,37 @@ where
     }
 }
 
+/// Source of the current calendar date (injectable so tests can pin or advance it).
+pub type DateClock = Arc<dyn Fn() -> NaiveDate + Send + Sync>;
+
 #[derive(Clone)]
 pub struct AppState {
     pub cache: Arc<RwLock<Arc<RankingsCache>>>,
     pub app_version: String,
     pub git_sha: String,
+    pub clock: DateClock,
 }
 
 impl AppState {
+    /// State whose calendar day follows US Central Time.
+    pub fn new(cache: Arc<RankingsCache>, app_version: String, git_sha: String) -> Self {
+        Self {
+            cache: Arc::new(RwLock::new(cache)),
+            app_version,
+            git_sha,
+            clock: Arc::new(us_central_today),
+        }
+    }
+
+    pub fn with_clock(mut self, clock: DateClock) -> Self {
+        self.clock = clock;
+        self
+    }
+
+    pub fn as_of_date(&self) -> NaiveDate {
+        (self.clock)()
+    }
+
     pub async fn snapshot(&self) -> Arc<RankingsCache> {
         self.cache.read().await.clone()
     }
@@ -141,6 +166,8 @@ pub struct MetaFacets {
 
 #[derive(Serialize)]
 pub struct MetaResponse {
+    /// Current US Central calendar date used for age groups and live ratings.
+    pub as_of_date: NaiveDate,
     pub app_version: String,
     pub git_sha: String,
     pub openskill: OpenSkillConfig,
@@ -159,7 +186,9 @@ pub struct MetaResponse {
 
 pub async fn meta_handler(State(state): State<AppState>) -> Json<MetaResponse> {
     let cache = state.snapshot().await;
+    let as_of_date = state.as_of_date();
     Json(MetaResponse {
+        as_of_date,
         app_version: state.app_version.clone(),
         git_sha: state.git_sha.clone(),
         openskill: cache.openskill_config.clone(),
@@ -167,7 +196,7 @@ pub async fn meta_handler(State(state): State<AppState>) -> Json<MetaResponse> {
         facets: MetaFacets {
             clubs: cache.facet_clubs.clone(),
             states: cache.facet_states.clone(),
-            age_groups: cache.facet_age_groups(Utc::now().year()),
+            age_groups: cache.facet_age_groups(as_of_date.year()),
         },
         feathers_db_mtime: cache.sync_state.feathers_db_mtime.clone(),
         csv_bundle_hash: cache.sync_state.csv_bundle_hash.clone(),
@@ -225,6 +254,7 @@ pub struct RankingRowDto {
 
 #[derive(Serialize)]
 pub struct RankingsResponse {
+    pub as_of_date: NaiveDate,
     pub set: RatingSet,
     pub discipline: Discipline,
     pub total: usize,
@@ -283,7 +313,8 @@ pub async fn rankings_handler(
     let offset = (page - 1).saturating_mul(page_size);
 
     let cache = state.snapshot().await;
-    let reference_year = Utc::now().year();
+    let as_of_date = state.as_of_date();
+    let reference_year = as_of_date.year();
     let empty_vec: Vec<i64> = Vec::new();
     let ladder = cache
         .ladders
@@ -376,6 +407,7 @@ pub async fn rankings_handler(
     }
 
     Ok(Json(RankingsResponse {
+        as_of_date,
         set: rating_set,
         discipline,
         total,
@@ -442,6 +474,7 @@ pub struct PlayerMatchDto {
 
 #[derive(Serialize)]
 pub struct PlayerDetailResponse {
+    pub as_of_date: NaiveDate,
     pub player_id: i64,
     pub player_key: String,
     pub player_url: String,
@@ -611,7 +644,8 @@ async fn build_player_detail(
     key_or_id: &str,
 ) -> Result<Json<PlayerDetailResponse>, ApiError> {
     let cache = state.snapshot().await;
-    let reference_year = Utc::now().year();
+    let as_of_date = state.as_of_date();
+    let reference_year = as_of_date.year();
     let player_id = cache
         .resolve_player_id(key_or_id)
         .ok_or_else(|| ApiError::not_found(format!("player '{key_or_id}' not found")))?;
@@ -721,6 +755,7 @@ async fn build_player_detail(
     }
 
     Ok(Json(PlayerDetailResponse {
+        as_of_date,
         player_id: player.player_id,
         player_key: player.stable_key(),
         player_url: player.url_path(),
@@ -990,6 +1025,7 @@ pub struct CommonOpponentDto {
 
 #[derive(Serialize)]
 pub struct PredictResponse {
+    pub as_of_date: NaiveDate,
     pub set: RatingSet,
     pub discipline: Discipline,
     pub team_a_win_prob: f64,
@@ -1032,7 +1068,8 @@ pub async fn predict_handler(
     }
 
     let cache = state.snapshot().await;
-    let reference_year = Utc::now().year();
+    let as_of_date = state.as_of_date();
+    let reference_year = as_of_date.year();
     let ladder_total = cache
         .ladders
         .get(&(req.set, req.discipline))
@@ -1338,6 +1375,7 @@ pub async fn predict_handler(
     }
 
     Ok(Json(PredictResponse {
+        as_of_date,
         set: req.set,
         discipline: req.discipline,
         team_a_win_prob: probs[0],
