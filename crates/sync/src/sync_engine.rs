@@ -6,8 +6,8 @@ use db::{
     DbConfig, DbConn, UpsertMatchInput, UpsertUsabPlayerInput, ensure_international_player,
     ensure_usab_player_stub, load_active_usab_matches_for_nullification, load_all_players,
     load_all_tournaments, load_existing_usab_match_states, load_same_match_pairs, load_sync_state,
-    nullify_match, refresh_international_genders, update_sync_state, upsert_match,
-    upsert_tournament, upsert_usab_player,
+    load_tournament_international_countries, nullify_match, refresh_international_genders,
+    restore_match, update_sync_state, upsert_match, upsert_tournament, upsert_usab_player,
 };
 use domain::{
     Discipline, MatchSource, MatchStatus, OpenSkillConfig, Tournament, WinnerSide,
@@ -17,6 +17,15 @@ use domain::{
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use tracing::{info, warn};
+
+/// A nullified match whose other copy was active when the sync started.
+struct KnownDuplicate {
+    match_id: i64,
+    /// Players in this copy but not in an active one.
+    players: Vec<i64>,
+    /// Set when a profile listed this copy but Step 4 left it nullified.
+    skipped_status: Option<MatchStatus>,
+}
 
 /// Stored as the country of a player who isn't a known USAB player and whose country isn't given.
 const UNKNOWN_COUNTRY: &str = "INTL";
@@ -293,17 +302,32 @@ pub async fn run_feathers_sync(
         Vec::new()
     };
 
-    // Copies already nullified by Step 5a. Step 4 skips them while the other copy is active, unless
-    // one of the players in question has the match on their own profile.
-    let mut known_duplicates: HashMap<String, Vec<i64>> = HashMap::new();
-    if is_full_sync {
-        for pair in load_same_match_pairs(&mut conn).await? {
-            if pair.is_nullified {
-                known_duplicates
-                    .entry(pair.match_fingerprint)
-                    .or_default()
-                    .extend(pair.own_players);
-            }
+    // Copies nullified because another copy of the same match is active
+    let mut known_duplicates: HashMap<String, KnownDuplicate> = HashMap::new();
+    for pair in load_same_match_pairs(&mut conn).await? {
+        if pair.is_nullified {
+            known_duplicates
+                .entry(pair.match_fingerprint)
+                .or_insert_with(|| KnownDuplicate {
+                    match_id: pair.match_id,
+                    players: Vec::new(),
+                    skipped_status: None,
+                })
+                .players
+                .extend(pair.own_players);
+        }
+    }
+
+    // Profiles don't give partners' countries. For tournaments this sync didn't fetch, use the ones
+    // stored from when it did, or their matches would be stored again under an unknown country.
+    for (tournament_id, name, country) in load_tournament_international_countries(&mut conn).await?
+    {
+        if !cleanly_fetched_tournaments.contains(&tournament_id) {
+            intl_country_by_tournament
+                .entry(tournament_id)
+                .or_default()
+                .entry(normalize_name(&name))
+                .or_insert(country);
         }
     }
 
@@ -490,7 +514,7 @@ pub async fn run_feathers_sync(
                         &mut usab_pid_cache,
                         &mut intl_pid_cache,
                         &mut new_usab_ids,
-                        &known_duplicates,
+                        &mut known_duplicates,
                         &mut existing_usab_match_states,
                     )
                     .await?
@@ -569,37 +593,91 @@ pub async fn run_feathers_sync(
         }
     }
 
+    // Step 5 may have nullified the active copy of a match that Step 4 skipped the other copy of.
+    // A profile still lists that one, so make it count again.
+    if known_duplicates
+        .values()
+        .any(|duplicate| duplicate.skipped_status.is_some())
+    {
+        let still_duplicates: HashSet<i64> = load_same_match_pairs(&mut conn)
+            .await?
+            .into_iter()
+            .filter(|pair| pair.is_nullified)
+            .map(|pair| pair.match_id)
+            .collect();
+        for duplicate in known_duplicates.values() {
+            if let Some(status) = duplicate.skipped_status
+                && !still_duplicates.contains(&duplicate.match_id)
+            {
+                restore_match(
+                    &mut conn,
+                    duplicate.match_id,
+                    status,
+                    "the other copy of this match was removed from 16feathers profiles",
+                )
+                .await?;
+                matches_changed += 1;
+            }
+        }
+    }
+
     // Step 5a: 16feathers.org sometimes links an opponent or partner to someone else with the same
     // name, so one match is stored under two different players. Keep the copy with the right player.
     if is_full_sync {
-        let usab_or_known_country: HashMap<i64, bool> = load_all_players(&mut conn)
+        // Whether each player is a USAB one; players of unknown country are left out
+        let identified_is_usab: HashMap<i64, bool> = load_all_players(&mut conn)
             .await?
             .into_iter()
             .filter(|p| p.country.as_deref() != Some(UNKNOWN_COUNTRY))
             .map(|p| (p.player_id, !p.is_international))
             .collect();
-        let mut duplicates: BTreeSet<i64> = BTreeSet::new();
-        for pair in load_same_match_pairs(&mut conn).await? {
-            let on_own_profile =
-                |fp: &str, pid: i64| own_profile_matches.contains(&(fingerprint_prefix(fp), pid));
-            let is_unknown = |pid: &i64| !usab_or_known_country.contains_key(pid);
-            let is_usab = |pid: &i64| usab_or_known_country.get(pid) == Some(&true);
+        let is_unknown = |pid: &i64| !identified_is_usab.contains_key(pid);
+        let is_usab = |pid: &i64| identified_is_usab.get(pid) == Some(&true);
 
-            // Wrong if nothing identifies the player, or their own profile doesn't have the match
-            let own_players_wrong = pair.own_players.iter().all(|pid| {
-                is_unknown(pid)
-                    || (is_usab(pid)
-                        && refreshed_player_ids.contains(pid)
-                        && !on_own_profile(&pair.match_fingerprint, *pid))
-            });
+        let pairs = load_same_match_pairs(&mut conn).await?;
+        // A player's own profile can have the wrong partner or opponent too, so their match may be
+        // stored as any of its copies
+        let mut copies: HashMap<&str, BTreeSet<&str>> = HashMap::new();
+        for pair in &pairs {
+            let (own, other) = (&*pair.match_fingerprint, &*pair.other_fingerprint);
+            copies.entry(own).or_default().extend([own, other]);
+            copies.entry(other).or_default().extend([own, other]);
+        }
+
+        let mut duplicates: BTreeSet<i64> = BTreeSet::new();
+        for pair in pairs.iter().filter(|pair| !pair.is_nullified) {
+            let on_own_profile = |pid: &i64| {
+                copies[&*pair.match_fingerprint]
+                    .iter()
+                    .any(|fp| own_profile_matches.contains(&(fingerprint_prefix(fp), *pid)))
+            };
+            let not_on_own_profile =
+                |pid: &i64| refreshed_player_ids.contains(pid) && !on_own_profile(pid);
+
             let own_players_unknown = pair.own_players.iter().all(is_unknown);
-            let other_players_right = pair.other_players.iter().all(|pid| {
-                !is_unknown(pid)
-                    && (!is_usab(pid)
-                        || own_players_unknown
-                        || on_own_profile(&pair.other_fingerprint, *pid))
+            let own_players_disproved = pair
+                .own_players
+                .iter()
+                .all(|pid| is_usab(pid) && not_on_own_profile(pid));
+            let others_on_own_profile = pair
+                .other_players
+                .iter()
+                .all(|pid| is_usab(pid) && on_own_profile(pid));
+            let own_players_wrong = pair.own_players.iter().all(|pid| {
+                if is_usab(pid) {
+                    not_on_own_profile(pid)
+                } else {
+                    is_unknown(pid) || others_on_own_profile
+                }
             });
-            if !pair.is_nullified && own_players_wrong && other_players_right {
+            let other_players_right = pair.other_players.iter().all(|pid| {
+                if is_usab(pid) {
+                    on_own_profile(pid) || (own_players_unknown && !not_on_own_profile(pid))
+                } else {
+                    !is_unknown(pid) || own_players_disproved
+                }
+            });
+            if own_players_wrong && other_players_right {
                 duplicates.insert(pair.match_id);
             }
         }
@@ -700,7 +778,7 @@ async fn ingest_player_match(
     usab_pid_cache: &mut HashMap<String, i64>,
     intl_pid_cache: &mut HashMap<String, i64>,
     new_usab_ids: &mut Vec<String>,
-    known_duplicates: &HashMap<String, Vec<i64>>,
+    known_duplicates: &mut HashMap<String, KnownDuplicate>,
     existing_usab_match_states: &mut HashMap<String, (WinnerSide, Option<String>, MatchStatus)>,
 ) -> Result<Option<(String, bool)>> {
     let result_upper = m.result.trim().to_ascii_uppercase();
@@ -890,10 +968,15 @@ async fn ingest_player_match(
         Some(oriented_score)
     };
 
-    if known_duplicates
-        .get(&fp)
-        .is_some_and(|players| !players.contains(&self_pid))
+    // Leave a known duplicate nullified, unless its score changed or one of the players in question
+    // has it on their own profile. Step 5 restores it if the other copy turns out to be gone.
+    if let Some(duplicate) = known_duplicates.get_mut(&fp)
+        && !duplicate.players.contains(&self_pid)
+        && let Some((prev_w, prev_sc, MatchStatus::Nullified)) = existing_usab_match_states.get(&fp)
+        && *prev_w == winner_side
+        && *prev_sc == raw_score_opt
     {
+        duplicate.skipped_status = Some(status);
         return Ok(Some((fp, false)));
     }
 

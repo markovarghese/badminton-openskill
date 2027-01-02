@@ -696,6 +696,25 @@ pub async fn load_active_usab_matches_for_nullification(
     .await
 }
 
+/// The `(tournament_id, name, country)` of every international player with a known country in an
+/// active USAB match.
+pub async fn load_tournament_international_countries(
+    conn: &mut DbConn,
+) -> Result<Vec<(i64, String, String)>> {
+    conn.query_map(
+        "SELECT DISTINCT m.tournament_id, p.name, p.country \
+         FROM dbo.matches m \
+         CROSS APPLY (VALUES (m.team_a_p1), (m.team_a_p2), (m.team_b_p1), (m.team_b_p2)) s (player_id) \
+         JOIN dbo.players p ON p.player_id = s.player_id \
+         WHERE m.source = N'usab' AND m.status <> N'nullified' AND m.tournament_id IS NOT NULL \
+           AND p.is_international = 1 AND p.country <> N'INTL' \
+         ORDER BY m.tournament_id, p.name, p.country;",
+        vec![],
+        |r| Ok((col_i64(r, 0)?, col_str(r, 1)?, col_str(r, 2)?)),
+    )
+    .await
+}
+
 /// A USAB match and an active one that look like the same match: same tournament, event, round,
 /// date, score and player names, but not the same player records.
 #[derive(Debug, Clone)]
@@ -1007,6 +1026,29 @@ pub async fn nullify_match(conn: &mut DbConn, match_id: i64, reason: &str) -> Re
          INSERT INTO dbo.match_audit_log (match_id, change_type, old_payload_json, new_payload_json) \
          VALUES (@mid, N'nullified_upstream', NULL, @new_json);",
         vec![p_i64("@mid", match_id), p_str("@new_json", payload)],
+    )
+    .await
+}
+
+/// Make a soft-nullified match count again and log to `dbo.match_audit_log`.
+pub async fn restore_match(
+    conn: &mut DbConn,
+    match_id: i64,
+    status: MatchStatus,
+    reason: &str,
+) -> Result<()> {
+    let payload = json!({ "status": status.as_str(), "reason": reason }).to_string();
+    conn.exec(
+        "UPDATE dbo.matches SET status = @status, updated_at = SYSUTCDATETIME() \
+         WHERE match_id = @mid AND status = N'nullified'; \
+         IF @@ROWCOUNT > 0 \
+         INSERT INTO dbo.match_audit_log (match_id, change_type, old_payload_json, new_payload_json) \
+         VALUES (@mid, N'restored_upstream', NULL, @new_json);",
+        vec![
+            p_i64("@mid", match_id),
+            p_str("@status", status.as_str()),
+            p_str("@new_json", payload),
+        ],
     )
     .await
 }
