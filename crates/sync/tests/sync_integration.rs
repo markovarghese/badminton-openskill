@@ -884,3 +884,462 @@ async fn full_sync_fetches_profiles_of_players_first_seen_as_opponents() {
             .all(|p| p.gender.as_deref() == Some("F"))
     );
 }
+
+/// 16feathers.org sometimes links an opponent to someone else with the same name, which used to store
+/// one match under two players. In the sample, 1001 lists four opponents:
+///
+/// - "Sam Lee" as 2001, but 2002 is the Sam Lee with the match on their own profile.
+/// - "Kim Park" as a foreign ID with no country, but 2003 has the match on their own profile.
+/// - "Lone Foreigner", whose country only a later tournament gives.
+/// - "Ann Wu" twice in one round with the same score: 2004 and 2005 both have it, so both are real.
+#[tokio::test]
+async fn match_linked_to_a_same_named_player_is_counted_once() {
+    let Some(mut cfg) = test_db_config() else {
+        eprintln!("Skipping same-name integration test (MSSQL env not configured)");
+        return;
+    };
+    cfg.database = "badminton_openskill_same_name_test".to_string();
+    reset_db(&cfg).await;
+    run_migrations(&cfg).await.expect("migrate");
+
+    let server = MockServer::start().await;
+    let client = FeathersClient::fast_for_test(server.uri()).unwrap();
+    let os_cfg = OpenSkillConfig::default();
+    let get = |p: &str, body: serde_json::Value| {
+        Mock::given(method("GET"))
+            .and(path(p))
+            .respond_with(ResponseTemplate::new(200).set_body_json(body))
+            .mount(&server)
+    };
+    let mtime = |value: &str| {
+        Mock::given(method("GET"))
+            .and(path("/api/db-mtime"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(value))
+            .up_to_n_times(1)
+            .mount(&server)
+    };
+    // `matches`: (round, result, opponent name, opponent ID)
+    let profile = |id: &str, name: &str, matches: &[(&str, &str, &str, &str)]| {
+        let matches: Vec<_> = matches
+            .iter()
+            .map(|(round, result, opp_name, opp_id)| {
+                json!({
+                    "event_type": "GS U17", "round": round, "result": result,
+                    "score": if *result == "W" { "21-10, 21-10" } else { "10-21, 10-21" },
+                    "opponent_names": [opp_name], "opponent_ids": [opp_id],
+                    "opponent_countries": [""], "partner": "", "partner_id": "",
+                    "date": "2026-07-24"
+                })
+            })
+            .collect();
+        json!({
+            "usab_id": id, "name": name, "clubs": [], "states": [], "gender": "F",
+            "tournaments": [{
+                "tournament_id": 9301, "name": "Same Name Open", "start_date": "2026-07-22",
+                "events": [{"category": "GS", "age_group": "U17", "matches": matches}]
+            }]
+        })
+    };
+
+    get(
+        "/api/tournaments",
+        json!({
+            "years": ["2026"],
+            "by_year": {"2026": [
+                {"id": 9301, "name": "Same Name Open", "start_date": "2026-07-22", "end_date": "2026-07-26"},
+                {"id": 9302, "name": "Later Open", "start_date": "2026-09-22", "end_date": "2026-09-26"}
+            ]}
+        }),
+    )
+    .await;
+    get(
+        "/api/tournament/9301",
+        json!({
+            "id": 9301, "name": "Same Name Open", "start_date": "2026-07-22", "end_date": "2026-07-26",
+            "events": [{"category": "GS", "age_group": "U17", "players": [
+                {"player_id": "1001", "country": "USA", "name": "Olive USA", "wins": 5, "losses": 0},
+                {"player_id": "2002", "country": "USA", "name": "Sam Lee", "wins": 0, "losses": 1},
+                {"player_id": "2003", "country": "USA", "name": "Kim Park", "wins": 0, "losses": 1}
+            ]}]
+        }),
+    )
+    .await;
+    get(
+        "/api/tournament/9302",
+        json!({
+            "id": 9302, "name": "Later Open", "start_date": "2026-09-22", "end_date": "2026-09-26",
+            "events": [{"category": "GS", "age_group": "U17", "players": [
+                {"player_id": "bwf_7", "country": "CAN", "name": "Lone Foreigner", "wins": 0, "losses": 0},
+                {"player_id": "bwf_5", "country": "CAN", "name": "Kim Park", "wins": 0, "losses": 0}
+            ]}]
+        }),
+    )
+    .await;
+    get(
+        "/api/player/1001",
+        profile(
+            "1001",
+            "Olive USA",
+            &[
+                ("Round of 16", "W", "Sam Lee", "2001"),
+                ("Quarter final", "W", "Kim Park", "bwf_5"),
+                ("Semi final", "W", "Lone Foreigner", "bwf_7"),
+                ("Round robin", "W", "Ann Wu", "2004"),
+                ("Round robin", "W", "Ann Wu", "2005"),
+            ],
+        ),
+    )
+    .await;
+    get("/api/player/2001", profile("2001", "Sam Lee", &[])).await;
+    for (id, name, round) in [
+        ("2002", "Sam Lee", "Round of 16"),
+        ("2003", "Kim Park", "Quarter final"),
+        ("2004", "Ann Wu", "Round robin"),
+        ("2005", "Ann Wu", "Round robin"),
+    ] {
+        get(
+            &format!("/api/player/{id}"),
+            profile(id, name, &[(round, "L", "Olive USA", "1001")]),
+        )
+        .await;
+    }
+
+    // Who beat whom: the opponents of 1001 in active matches, by USAB ID or international key
+    async fn active_opponents(conn: &mut DbConn) -> Vec<String> {
+        let players = load_all_players(conn).await.unwrap();
+        let key = |pid: i64| {
+            let p = players.iter().find(|p| p.player_id == pid).unwrap();
+            p.usab_id.clone().or(p.international_key.clone()).unwrap()
+        };
+        let mut opponents: Vec<String> = load_all_matches(conn)
+            .await
+            .unwrap()
+            .iter()
+            .filter(|m| m.status != MatchStatus::Nullified)
+            .flat_map(|m| [key(m.team_a_p1), key(m.team_b_p1)])
+            .filter(|k| k != "1001")
+            .collect();
+        opponents.sort();
+        opponents
+    }
+    let expected = vec!["2002", "2003", "2004", "2005", "intl:INTL:lone foreigner"];
+
+    let forced = SyncOptions {
+        force: true,
+        rolling_sweep_limit: 0,
+        ..Default::default()
+    };
+    mtime("1700000001").await;
+    let rep = run_feathers_sync(&cfg, &client, &forced, &os_cfg)
+        .await
+        .expect("first load");
+    assert_eq!(rep.matches_nullified, 2);
+    let mut conn = DbConn::connect(&cfg).await.unwrap();
+    assert_eq!(active_opponents(&mut conn).await, expected);
+
+    // A repeat load changes nothing and logs nothing
+    let audit_count = load_audit_log_count(&mut conn).await.unwrap();
+    mtime("1700000001").await;
+    let rep = run_feathers_sync(&cfg, &client, &forced, &os_cfg)
+        .await
+        .expect("repeat load");
+    assert_eq!((rep.matches_changed, rep.matches_nullified), (0, 0));
+    assert_eq!(active_opponents(&mut conn).await, expected);
+    assert_eq!(load_audit_log_count(&mut conn).await.unwrap(), audit_count);
+
+    // Nor does a limited one, which doesn't look for duplicates
+    mtime("1700000001").await;
+    let limited = SyncOptions {
+        limit_players: Some(1),
+        ..forced.clone()
+    };
+    let rep = run_feathers_sync(&cfg, &client, &limited, &os_cfg)
+        .await
+        .expect("limited load");
+    assert_eq!((rep.players_synced, rep.matches_changed), (1, 0));
+    assert_eq!(active_opponents(&mut conn).await, expected);
+
+    // A database that already has the duplicates is repaired by an ordinary sync, even though no
+    // tournament changed
+    conn.exec(
+        "UPDATE dbo.matches SET status = N'completed' WHERE status = N'nullified';",
+        vec![],
+    )
+    .await
+    .unwrap();
+    assert_eq!(active_opponents(&mut conn).await.len(), 7);
+    mtime("1700000002").await;
+    let ordinary = SyncOptions {
+        rolling_sweep_limit: 0,
+        ..Default::default()
+    };
+    let rep = run_feathers_sync(&cfg, &client, &ordinary, &os_cfg)
+        .await
+        .expect("repair sync");
+    assert_eq!(rep.tournaments_changed, 0);
+    assert_eq!(rep.matches_nullified, 2);
+    assert_eq!(active_opponents(&mut conn).await, expected);
+}
+
+/// ID, name and country.
+type SitePlayer<'a> = (&'a str, &'a str, &'a str);
+/// ID, date and players.
+type SiteTournament<'a> = (i64, &'a str, &'a [SitePlayer<'a>]);
+/// Result, partner (ID and name) and opponents.
+type SiteDoubles<'a> = (&'a str, (&'a str, &'a str), [SitePlayer<'a>; 2]);
+
+/// Replace everything the mock site serves.
+async fn serve_site(
+    server: &MockServer,
+    mtime: &str,
+    tournaments: &[SiteTournament<'_>],
+    profiles: &[serde_json::Value],
+) {
+    server.reset().await;
+    Mock::given(method("GET"))
+        .and(path("/api/db-mtime"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(mtime))
+        .mount(server)
+        .await;
+    let get = |p: String, body: serde_json::Value| {
+        Mock::given(method("GET"))
+            .and(path(p))
+            .respond_with(ResponseTemplate::new(200).set_body_json(body))
+            .mount(server)
+    };
+    let list: Vec<_> = tournaments
+        .iter()
+        .map(|(id, date, _)| json!({"id": id, "name": format!("Open {id}"), "start_date": date, "end_date": date}))
+        .collect();
+    get(
+        "/api/tournaments".into(),
+        json!({"years": ["2026"], "by_year": {"2026": list}}),
+    )
+    .await;
+    for (id, date, players) in tournaments {
+        // The mtime stands in for the win count, so that each new mtime changes the checksum
+        let wins: i64 = mtime.parse().unwrap();
+        let players: Vec<_> = players
+            .iter()
+            .map(|(pid, name, country)| {
+                json!({"player_id": pid, "name": name, "country": country, "wins": wins, "losses": 0})
+            })
+            .collect();
+        get(
+            format!("/api/tournament/{id}"),
+            json!({
+                "id": id, "name": format!("Open {id}"), "start_date": date, "end_date": date,
+                "events": [{"category": "BD", "age_group": "U17", "players": players}]
+            }),
+        )
+        .await;
+    }
+    for profile in profiles {
+        let id = profile["usab_id"].as_str().unwrap();
+        get(format!("/api/player/{id}"), profile.clone()).await;
+    }
+}
+
+/// A profile with one boys' doubles match in tournament 9401, or none.
+fn doubles_profile(id: &str, name: &str, doubles: Option<SiteDoubles<'_>>) -> serde_json::Value {
+    let matches: Vec<_> = doubles
+        .iter()
+        .map(|(result, partner, opponents)| {
+            json!({
+                "event_type": "BD U17", "round": "Final", "result": result,
+                "score": if *result == "W" { "21-10, 21-10" } else { "10-21, 10-21" },
+                "opponent_ids": opponents.map(|o| o.0), "opponent_names": opponents.map(|o| o.1),
+                "opponent_countries": opponents.map(|o| o.2),
+                "partner_id": partner.0, "partner": partner.1, "date": "2026-07-24"
+            })
+        })
+        .collect();
+    json!({
+        "usab_id": id, "name": name, "clubs": [], "states": [], "gender": "M",
+        "tournaments": [{
+            "tournament_id": 9401, "name": "Open 9401", "start_date": "2026-07-24",
+            "events": [{"category": "BD", "age_group": "U17", "matches": matches}]
+        }]
+    })
+}
+
+/// The players of each active match, by USAB ID or international key.
+async fn active_lineups(cfg: &DbConfig) -> Vec<Vec<String>> {
+    let mut conn = DbConn::connect(cfg).await.unwrap();
+    let players = load_all_players(&mut conn).await.unwrap();
+    load_all_matches(&mut conn)
+        .await
+        .unwrap()
+        .iter()
+        .filter(|m| m.status != MatchStatus::Nullified)
+        .map(|m| {
+            let mut keys: Vec<String> = [
+                Some(m.team_a_p1),
+                m.team_a_p2,
+                Some(m.team_b_p1),
+                m.team_b_p2,
+            ]
+            .into_iter()
+            .flatten()
+            .map(|pid| {
+                let p = players.iter().find(|p| p.player_id == pid).unwrap();
+                p.usab_id.clone().or(p.international_key.clone()).unwrap()
+            })
+            .collect();
+            keys.sort();
+            keys
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn same_name_duplicates_survive_upstream_corrections_and_partial_syncs() {
+    let Some(mut cfg) = test_db_config() else {
+        eprintln!("Skipping same-name corrections integration test (MSSQL env not configured)");
+        return;
+    };
+    cfg.database = "badminton_openskill_same_name_fix_test".to_string();
+    let server = MockServer::start().await;
+    let client = FeathersClient::fast_for_test(server.uri()).unwrap();
+    let os_cfg = OpenSkillConfig::default();
+    let ordinary = SyncOptions {
+        rolling_sweep_limit: 0,
+        ..Default::default()
+    };
+    let sync = async |opts: &SyncOptions| {
+        run_feathers_sync(&cfg, &client, opts, &os_cfg)
+            .await
+            .expect("sync")
+    };
+    let fresh_db = async || {
+        reset_db(&cfg).await;
+        run_migrations(&cfg).await.expect("migrate");
+    };
+    let (pat, quin, rae) = (("1001", "Pat"), ("1002", "Quin"), ("3001", "Rae"));
+    let usa = |p: (&'static str, &'static str)| (p.0, p.1, "USA");
+
+    // --- A nullified copy is restored when the other copy vanishes: Sky's country is known, then not
+    fresh_db().await;
+    let sky = ("bwf_9", "Sky", "");
+    let profiles = [
+        doubles_profile("1001", "Pat", Some(("W", quin, [usa(rae), sky]))),
+        doubles_profile("1002", "Quin", Some(("W", pat, [usa(rae), sky]))),
+        doubles_profile(
+            "3001",
+            "Rae",
+            Some(("L", ("bwf_9", "Sky"), [usa(pat), usa(quin)])),
+        ),
+    ];
+    let listed =
+        |sky_country: &'static str| [usa(pat), usa(quin), usa(rae), ("bwf_9", "Sky", sky_country)];
+    for (mtime, country, key) in [
+        ("1", "", "intl:INTL:sky"),
+        ("2", "CAN", "intl:CAN:sky"),
+        ("3", "", "intl:INTL:sky"),
+    ] {
+        serve_site(
+            &server,
+            mtime,
+            &[(9401, "2026-07-24", &listed(country))],
+            &profiles,
+        )
+        .await;
+        sync(&ordinary).await;
+        assert_eq!(active_lineups(&cfg).await, [["1001", "1002", "3001", key]]);
+    }
+
+    // --- A limited sync reuses the country stored for a tournament it doesn't fetch
+    fresh_db().await;
+    let older = (9401, "2026-07-24", &listed("CAN")[..]);
+    serve_site(&server, "1", &[older], &profiles).await;
+    sync(&ordinary).await;
+    let newer = (9402, "2026-09-24", &[usa(rae)][..]);
+    serve_site(&server, "2", &[older, newer], &profiles).await;
+    let rep = sync(&SyncOptions {
+        limit_tournaments: Some(1),
+        ..ordinary.clone()
+    })
+    .await;
+    assert_eq!(rep.players_synced, 1);
+    assert_eq!(
+        active_lineups(&cfg).await,
+        [["1001", "1002", "3001", "intl:CAN:sky"]]
+    );
+
+    // --- A USAB player whose own profile lost the match isn't preferred over the corrected link,
+    // even though only one other player's profile was fetched
+    fresh_db().await;
+    let sam = ("2003", "Sam");
+    let only_pat = [usa(pat)];
+    serve_site(
+        &server,
+        "1",
+        &[(9401, "2026-07-24", &only_pat)],
+        &[
+            doubles_profile("1001", "Pat", Some(("W", quin, [usa(rae), usa(sam)]))),
+            doubles_profile("1002", "Quin", Some(("W", pat, [usa(rae), usa(sam)]))),
+            doubles_profile("3001", "Rae", Some(("L", sam, [usa(pat), usa(quin)]))),
+            doubles_profile("2003", "Sam", Some(("L", rae, [usa(pat), usa(quin)]))),
+        ],
+    )
+    .await;
+    sync(&ordinary).await;
+    assert_eq!(
+        active_lineups(&cfg).await,
+        [["1001", "1002", "2003", "3001"]]
+    );
+    serve_site(
+        &server,
+        "2",
+        &[(9401, "2026-07-24", &only_pat)],
+        &[
+            doubles_profile(
+                "1001",
+                "Pat",
+                Some(("W", quin, [usa(rae), ("bwf_3", "Sam", "")])),
+            ),
+            doubles_profile("2003", "Sam", None),
+        ],
+    )
+    .await;
+    assert_eq!(sync(&ordinary).await.players_synced, 2);
+    assert_eq!(
+        active_lineups(&cfg).await,
+        [["1001", "1002", "3001", "intl:INTL:sam"]]
+    );
+
+    // --- A player's own profile counts even if it has the wrong partner. Rae's lists the other Sky
+    // (3003), and Pat's lists a Canadian Rae.
+    fresh_db().await;
+    let sky = ("3002", "Sky");
+    serve_site(
+        &server,
+        "1",
+        &[(
+            9401,
+            "2026-07-24",
+            &[usa(pat), usa(quin), usa(rae), usa(sky)],
+        )],
+        &[
+            doubles_profile(
+                "1001",
+                "Pat",
+                Some(("W", quin, [("bwf_8", "Rae", "CAN"), usa(sky)])),
+            ),
+            doubles_profile("1002", "Quin", Some(("W", pat, [usa(rae), usa(sky)]))),
+            doubles_profile(
+                "3001",
+                "Rae",
+                Some(("L", ("3003", "Sky"), [usa(pat), usa(quin)])),
+            ),
+            doubles_profile("3002", "Sky", Some(("L", rae, [usa(pat), usa(quin)]))),
+            doubles_profile("3003", "Sky", None),
+        ],
+    )
+    .await;
+    assert_eq!(sync(&ordinary).await.matches_nullified, 2);
+    assert_eq!(
+        active_lineups(&cfg).await,
+        [["1001", "1002", "3001", "3002"]]
+    );
+}

@@ -696,6 +696,103 @@ pub async fn load_active_usab_matches_for_nullification(
     .await
 }
 
+/// The `(tournament_id, name, country)` of every international player with a known country in an
+/// active USAB match.
+pub async fn load_tournament_international_countries(
+    conn: &mut DbConn,
+) -> Result<Vec<(i64, String, String)>> {
+    conn.query_map(
+        "SELECT DISTINCT m.tournament_id, p.name, p.country \
+         FROM dbo.matches m \
+         CROSS APPLY (VALUES (m.team_a_p1), (m.team_a_p2), (m.team_b_p1), (m.team_b_p2)) s (player_id) \
+         JOIN dbo.players p ON p.player_id = s.player_id \
+         WHERE m.source = N'usab' AND m.status <> N'nullified' AND m.tournament_id IS NOT NULL \
+           AND p.is_international = 1 AND p.country <> N'INTL' \
+         ORDER BY m.tournament_id, p.name, p.country;",
+        vec![],
+        |r| Ok((col_i64(r, 0)?, col_str(r, 1)?, col_str(r, 2)?)),
+    )
+    .await
+}
+
+/// A USAB match and an active one that look like the same match: same tournament, event, round,
+/// date, score and player names, but not the same player records.
+#[derive(Debug, Clone)]
+pub struct SameMatchPair {
+    pub match_id: i64,
+    pub match_fingerprint: String,
+    pub is_nullified: bool,
+    /// Players in this match but not in the other one.
+    pub own_players: Vec<i64>,
+    pub other_fingerprint: String,
+    /// Players in the other match but not in this one.
+    pub other_players: Vec<i64>,
+}
+
+/// Find every [`SameMatchPair`]. Two active matches are returned as two pairs, one each way round.
+pub async fn load_same_match_pairs(conn: &mut DbConn) -> Result<Vec<SameMatchPair>> {
+    let pairs = conn
+        .query_map(
+            "WITH named AS ( \
+                 SELECT m.match_id, m.match_fingerprint, m.status, m.tournament_id, m.played_date, \
+                        ISNULL(m.category, N'') AS category, ISNULL(m.age_group, N'') AS age_group, \
+                        ISNULL(m.round_name, N'') AS round_name, ISNULL(m.raw_score, N'') AS score, \
+                        m.team_a_p1, m.team_a_p2, m.team_b_p1, m.team_b_p2, m.winner_side, \
+                        CASE WHEN a2.name < a1.name THEN CONCAT(a2.name, N'|', a1.name) \
+                             ELSE CONCAT(a1.name, N'|', a2.name) END AS team_a, \
+                        CASE WHEN b2.name < b1.name THEN CONCAT(b2.name, N'|', b1.name) \
+                             ELSE CONCAT(b1.name, N'|', b2.name) END AS team_b \
+                 FROM dbo.matches m \
+                 JOIN dbo.players a1 ON a1.player_id = m.team_a_p1 \
+                 LEFT JOIN dbo.players a2 ON a2.player_id = m.team_a_p2 \
+                 JOIN dbo.players b1 ON b1.player_id = m.team_b_p1 \
+                 LEFT JOIN dbo.players b2 ON b2.player_id = m.team_b_p2 \
+                 WHERE m.source = N'usab' AND m.tournament_id IS NOT NULL \
+             ), sided AS ( \
+                 SELECT *, CASE WHEN winner_side = N'A' THEN team_a ELSE team_b END AS winners, \
+                           CASE WHEN winner_side = N'A' THEN team_b ELSE team_a END AS losers \
+                 FROM named \
+             ) \
+             SELECT d.match_id, d.match_fingerprint, \
+                    CAST(CASE WHEN d.status = N'nullified' THEN 1 ELSE 0 END AS BIT), \
+                    d.team_a_p1, d.team_a_p2, d.team_b_p1, d.team_b_p2, \
+                    o.match_fingerprint, o.team_a_p1, o.team_a_p2, o.team_b_p1, o.team_b_p2 \
+             FROM sided d \
+             JOIN sided o ON o.tournament_id = d.tournament_id AND o.played_date = d.played_date \
+                 AND o.category = d.category AND o.age_group = d.age_group \
+                 AND o.round_name = d.round_name AND o.score = d.score \
+                 AND o.winners = d.winners AND o.losers = d.losers \
+             WHERE o.match_id <> d.match_id AND o.status <> N'nullified' \
+             ORDER BY d.match_id, o.match_id;",
+            vec![],
+            |r| {
+                let players = |first: usize| -> Result<Vec<i64>> {
+                    let all = [
+                        Some(col_i64(r, first)?),
+                        col_opt_i64(r, first + 1)?,
+                        Some(col_i64(r, first + 2)?),
+                        col_opt_i64(r, first + 3)?,
+                    ];
+                    Ok(all.into_iter().flatten().collect())
+                };
+                let (own, other) = (players(3)?, players(8)?);
+                Ok(SameMatchPair {
+                    match_id: col_i64(r, 0)?,
+                    match_fingerprint: col_str(r, 1)?,
+                    is_nullified: col_bool(r, 2)?,
+                    own_players: own.iter().copied().filter(|p| !other.contains(p)).collect(),
+                    other_fingerprint: col_str(r, 7)?,
+                    other_players: other.iter().copied().filter(|p| !own.contains(p)).collect(),
+                })
+            },
+        )
+        .await?;
+    Ok(pairs
+        .into_iter()
+        .filter(|p| !p.own_players.is_empty())
+        .collect())
+}
+
 /// Compact map of existing USAB matches `(match_fingerprint -> (winner_side, raw_score, status))`
 /// so sync Step 4 can skip redundant `SELECT` round-trips for unchanged historical matches.
 pub async fn load_existing_usab_match_states(
@@ -929,6 +1026,29 @@ pub async fn nullify_match(conn: &mut DbConn, match_id: i64, reason: &str) -> Re
          INSERT INTO dbo.match_audit_log (match_id, change_type, old_payload_json, new_payload_json) \
          VALUES (@mid, N'nullified_upstream', NULL, @new_json);",
         vec![p_i64("@mid", match_id), p_str("@new_json", payload)],
+    )
+    .await
+}
+
+/// Make a soft-nullified match count again and log to `dbo.match_audit_log`.
+pub async fn restore_match(
+    conn: &mut DbConn,
+    match_id: i64,
+    status: MatchStatus,
+    reason: &str,
+) -> Result<()> {
+    let payload = json!({ "status": status.as_str(), "reason": reason }).to_string();
+    conn.exec(
+        "UPDATE dbo.matches SET status = @status, updated_at = SYSUTCDATETIME() \
+         WHERE match_id = @mid AND status = N'nullified'; \
+         IF @@ROWCOUNT > 0 \
+         INSERT INTO dbo.match_audit_log (match_id, change_type, old_payload_json, new_payload_json) \
+         VALUES (@mid, N'restored_upstream', NULL, @new_json);",
+        vec![
+            p_i64("@mid", match_id),
+            p_str("@status", status.as_str()),
+            p_str("@new_json", payload),
+        ],
     )
     .await
 }
