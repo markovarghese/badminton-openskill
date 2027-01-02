@@ -193,13 +193,12 @@ pub async fn ensure_usab_player_stub(
     col_i64(&rows[0], 0)
 }
 
-/// Upsert a non-USAB international opponent (e.g. PanAm) keyed deterministically by
-/// `(normalized_name, country)`.
-pub async fn upsert_international_player(
+/// Ensure a non-USAB international opponent (e.g. PanAm) exists, keyed deterministically by
+/// `(normalized_name, country)`. Gender is set separately by [`refresh_international_genders`].
+pub async fn ensure_international_player(
     conn: &mut DbConn,
     raw_name: &str,
     country: &str,
-    gender: Option<&str>,
 ) -> Result<i64> {
     let clean_name = domain::strip_seeding_suffix(raw_name);
     let iso_country = country.trim().to_ascii_uppercase();
@@ -207,40 +206,60 @@ pub async fn upsert_international_player(
 
     let existing = conn
         .query(
-            "SELECT player_id, gender FROM dbo.players WHERE international_key = @intl_key;",
+            "SELECT player_id FROM dbo.players WHERE international_key = @intl_key;",
             vec![p_str("@intl_key", &intl_key)],
         )
         .await?;
     if let Some(row) = existing.first() {
-        let pid = col_i64(row, 0)?;
-        let existing_gender = col_opt_str(row, 1)?;
-        if existing_gender.is_none()
-            && let Some(g) = gender
-        {
-            conn.exec(
-                "UPDATE dbo.players SET gender = @gender WHERE player_id = @pid AND gender IS NULL;",
-                vec![p_str("@gender", g), p_i64("@pid", pid)],
-            )
-            .await?;
-        }
-        return Ok(pid);
+        return col_i64(row, 0);
     }
 
     let rows = conn
         .query(
             "INSERT INTO dbo.players \
-             (international_key, name, gender, country, is_international) \
+             (international_key, name, country, is_international) \
              OUTPUT INSERTED.player_id \
-             VALUES (@intl_key, @name, @gender, @country, 1);",
+             VALUES (@intl_key, @name, @country, 1);",
             vec![
                 p_str("@intl_key", intl_key),
                 p_str("@name", clean_name),
-                p_opt_str("@gender", gender),
                 p_str("@country", iso_country),
             ],
         )
         .await?;
     col_i64(&rows[0], 0)
+}
+
+/// Set every international player's gender from the events of all their stored matches, and
+/// return how many players changed.
+///
+/// `16feathers.org` has no profile (so no gender) for these players, but boys'/men's and
+/// girls'/women's events imply one. Counting stored matches, rather than using the first event
+/// seen during a sync, gives the same answer in any load order. Most matches wins; a tie, or only
+/// mixed doubles, leaves the gender blank. Nullified matches don't count.
+pub async fn refresh_international_genders(conn: &mut DbConn) -> Result<usize> {
+    let changed = conn
+        .query(
+            "UPDATE p SET gender = d.gender \
+             OUTPUT INSERTED.player_id \
+             FROM dbo.players p \
+             LEFT JOIN ( \
+                 SELECT s.player_id, \
+                        SUM(CASE WHEN m.category IN (N'BS', N'BD', N'MS', N'MD') THEN 1 ELSE 0 END) AS male, \
+                        SUM(CASE WHEN m.category IN (N'GS', N'GD', N'WS', N'WD') THEN 1 ELSE 0 END) AS female \
+                 FROM dbo.matches m \
+                 CROSS APPLY (VALUES (m.team_a_p1), (m.team_a_p2), (m.team_b_p1), (m.team_b_p2)) s (player_id) \
+                 WHERE m.source = N'usab' AND m.status <> N'nullified' \
+                 GROUP BY s.player_id \
+             ) v ON v.player_id = p.player_id \
+             CROSS APPLY (VALUES ( \
+                 CASE WHEN v.male > v.female THEN N'M' WHEN v.female > v.male THEN N'F' END \
+             )) d (gender) \
+             WHERE p.is_international = 1 AND ISNULL(p.gender, N'') <> ISNULL(d.gender, N'');",
+            vec![],
+        )
+        .await?;
+    Ok(changed.len())
 }
 
 /// Upsert a player from `data/club_players.csv`, automatically linking and merging

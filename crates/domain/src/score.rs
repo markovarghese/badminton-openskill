@@ -67,13 +67,19 @@ pub enum ScoreParseError {
 ///
 /// Supports:
 /// - `"Walkover"`, `"W.O."`, `"WO"`, `"w/o"`
-/// - `"21-15, 5-2 Ret."`, `"21-15, 5-2 Retired"`
+/// - `"21-15, 5-2 Ret."`, `"21-15, 5-2 Retired"`, and `"Retired(21-15, 5-2)"` (how `16feathers.org` writes it)
 /// - 15-point, 21-point, single-game consolation, and deuce games (`"24-22, 16-21, 21-18"`, `"30-29, 21-19"`)
 /// - Blank/empty score (`CompletedNoScore`)
 pub fn parse_score(raw: &str) -> Result<ParsedScore, ScoreParseError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Ok(ParsedScore::CompletedNoScore);
+    }
+
+    if let Some(inner) = games_inside_retired_marker(trimmed)
+        && let Ok(ParsedScore::Completed(games)) = parse_score(inner)
+    {
+        return Ok(ParsedScore::Retired(games));
     }
 
     let tokens: Vec<String> = trimmed
@@ -132,6 +138,17 @@ pub fn parse_score(raw: &str) -> Result<ParsedScore, ScoreParseError> {
     } else {
         Ok(ParsedScore::Completed(games))
     }
+}
+
+/// Returns `21-15, 5-2` for `Retired(21-15, 5-2)`.
+fn games_inside_retired_marker(raw: &str) -> Option<&str> {
+    let (marker, rest) = raw.split_once('(')?;
+    let inner = rest.strip_suffix(')')?;
+    matches!(
+        normalize_marker_token(marker.trim()).as_str(),
+        "ret" | "retired" | "retirement"
+    )
+    .then_some(inner)
 }
 
 fn normalize_marker_token(token: &str) -> String {
@@ -200,6 +217,9 @@ fn parse_game_pair(token: &str) -> Result<(u32, u32), ScoreParseError> {
 /// Canonicalize a score string into a deterministic format (`"21-15, 21-12"`,
 /// `"21-15, 5-2 Ret."`, `"Walkover"`), optionally flipping every game pair (`a-b` -> `b-a`)
 /// so both winner and loser perspectives produce identical canonical strings.
+///
+/// Text that `parse_score` can't read is kept as written, but its pairs are still flipped, so the
+/// stored text never depends on which player's profile was loaded last.
 pub fn canonicalize_score_string(raw: &str, flip: bool) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -235,8 +255,38 @@ pub fn canonicalize_score_string(raw: &str, flip: bool) -> String {
                 format!("{} Ret.", formatted.join(", "))
             }
         }
+        Err(_) if flip => flip_pairs_in_text(trimmed),
         _ => trimmed.to_string(),
     }
+}
+
+/// Flip every standalone `a-b` pair in free text, leaving everything else untouched.
+fn flip_pairs_in_text(raw: &str) -> String {
+    let is_dash = |c: char| matches!(c, '-' | '–' | '—');
+    let in_pair = |c: char| c.is_ascii_digit() || is_dash(c);
+
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(start) = rest.find(in_pair) {
+        let (before, from_pair) = rest.split_at(start);
+        let end = from_pair
+            .find(|c: char| !in_pair(c))
+            .unwrap_or(from_pair.len());
+        let (run, after) = from_pair.split_at(end);
+        out.push_str(before);
+        match run.split_once(is_dash) {
+            Some((a, b)) if !a.is_empty() && !b.is_empty() && !b.contains(is_dash) => {
+                let dash = &run[a.len()..run.len() - b.len()];
+                out.push_str(b);
+                out.push_str(dash);
+                out.push_str(a);
+            }
+            _ => out.push_str(run),
+        }
+        rest = after;
+    }
+    out.push_str(rest);
+    out
 }
 
 /// Flip each `a-b` pair in a score string to `b-a` (used when reading a match from
@@ -525,6 +575,49 @@ mod tests {
             canonicalize_score_string("21–15,21–12", false),
             canonicalize_score_string("15-21, 12-21", true)
         );
+    }
+
+    #[test]
+    fn retired_scores_in_parentheses_are_stored_winner_first_from_both_sides() {
+        // 16feathers.org writes the games inside the marker, each profile from its own side.
+        for (winner_view, loser_view, stored) in [
+            ("Retired(6-11)", "Retired(11-6)", "6-11 Ret."),
+            (
+                "Retired(21-15, 6-11)",
+                "Retired(15-21, 11-6)",
+                "21-15, 6-11 Ret.",
+            ),
+            (
+                "Retired(12-21, 26-24, 14-7)",
+                "Retired(21-12, 24-26, 7-14)",
+                "12-21, 26-24, 14-7 Ret.",
+            ),
+        ] {
+            assert_eq!(canonicalize_score_string(winner_view, false), stored);
+            assert_eq!(canonicalize_score_string(loser_view, true), stored);
+            // Loading the stored text again must not change it
+            assert_eq!(canonicalize_score_string(stored, false), stored);
+            let parsed = parse_score(winner_view).unwrap();
+            assert_eq!(parsed.inferred_status(), MatchStatus::Retired);
+            assert!(parsed.completed_games().is_none());
+        }
+    }
+
+    #[test]
+    fn unreadable_scores_are_stored_winner_first_from_both_sides() {
+        for (winner_view, loser_view) in [
+            ("21-15, 6-11 DNF", "15-21, 11-6 DNF"),
+            ("21-15, Retired(6-11)", "15-21, Retired(11-6)"),
+            ("Walkover(0-3)", "Walkover(3-0)"),
+            ("61–11 ?", "11–61 ?"),
+        ] {
+            assert!(parse_score(winner_view).is_err());
+            assert_eq!(canonicalize_score_string(winner_view, false), winner_view);
+            assert_eq!(canonicalize_score_string(loser_view, true), winner_view);
+        }
+        // Not a pair of scores, so left alone
+        assert_eq!(canonicalize_score_string("21-15-10", true), "21-15-10");
+        assert_eq!(canonicalize_score_string("n/a", true), "n/a");
     }
 
     #[test]

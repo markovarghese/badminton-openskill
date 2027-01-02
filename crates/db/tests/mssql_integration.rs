@@ -1,9 +1,9 @@
 use chrono::NaiveDate;
 use db::{
-    DbConfig, DbConn, UpsertMatchInput, UpsertUsabPlayerInput, load_all_matches, load_all_players,
-    load_audit_log_count, load_snapshot, nullify_match, replace_overrides,
-    replace_ratings_and_history, run_migrations, upsert_club_player, upsert_international_player,
-    upsert_match, upsert_tournament, upsert_usab_player,
+    DbConfig, DbConn, UpsertMatchInput, UpsertUsabPlayerInput, ensure_international_player,
+    load_all_matches, load_all_players, load_audit_log_count, load_snapshot, nullify_match,
+    refresh_international_genders, replace_overrides, replace_ratings_and_history, run_migrations,
+    upsert_club_player, upsert_match, upsert_tournament, upsert_usab_player,
 };
 use domain::{
     ClubPlayerCsvRow, Discipline, MatchOverrideCsvRow, MatchSource, MatchStatus, OpenSkillConfig,
@@ -39,10 +39,13 @@ fn test_db_config() -> Option<DbConfig> {
 async fn reset_test_db(cfg: &DbConfig) {
     let master = cfg.with_database("master");
     let mut conn = DbConn::connect(&master).await.expect("connect master");
-    let sql = "IF DB_ID(N'badminton_openskill_test') IS NOT NULL BEGIN \
-               ALTER DATABASE [badminton_openskill_test] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; \
-               DROP DATABASE [badminton_openskill_test]; \
-               END;";
+    let db = &cfg.database;
+    let sql = format!(
+        "IF DB_ID(N'{db}') IS NOT NULL BEGIN \
+         ALTER DATABASE [{db}] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; \
+         DROP DATABASE [{db}]; \
+         END;"
+    );
     conn.exec(sql, vec![]).await.expect("drop test db");
 }
 
@@ -84,7 +87,7 @@ async fn mssql_end_to_end_migrations_dedup_merge_and_hydration() {
     .await
     .unwrap();
 
-    let intl_p = upsert_international_player(&mut conn, "Sam Rivera [5/8]", "CAN", Some("M"))
+    let intl_p = ensure_international_player(&mut conn, "Sam Rivera [5/8]", "CAN")
         .await
         .unwrap();
 
@@ -333,4 +336,101 @@ async fn mssql_end_to_end_migrations_dedup_merge_and_hydration() {
         m_after.iter().find(|m| m.match_id == m1_id).unwrap().status,
         MatchStatus::Nullified
     );
+}
+
+#[tokio::test]
+async fn international_gender_is_derived_from_all_stored_matches() {
+    let Some(mut cfg) = test_db_config() else {
+        eprintln!("Skipping international gender test (MSSQL env not configured)");
+        return;
+    };
+    cfg.database = "badminton_openskill_gender_test".to_string();
+    reset_test_db(&cfg).await;
+    run_migrations(&cfg).await.expect("migrate");
+    let mut conn = DbConn::connect(&cfg).await.expect("connect gender test db");
+
+    let usab = upsert_usab_player(
+        &mut conn,
+        &UpsertUsabPlayerInput {
+            usab_id: "1001".into(),
+            name: "Domestic".into(),
+            gender: Some("M".into()),
+            clubs: vec![],
+            states: vec![],
+            est_birth_year: None,
+            is_inactive: false,
+            is_alumni: false,
+        },
+    )
+    .await
+    .unwrap();
+
+    // Each player's events, in the order their matches are stored, and the expected gender
+    let cases: [(&str, &[&str], Option<&str>); 7] = [
+        ("Mixed First", &["XD", "GS"], Some("F")),
+        ("Mixed Last", &["WD", "XD"], Some("F")),
+        ("Mixed Only", &["XD", "XD"], None),
+        ("Mostly Boys", &["GS", "BS", "BD"], Some("M")),
+        ("Mostly Girls", &["MS", "GS", "GD"], Some("F")),
+        ("Tie", &["BS", "GS"], None),
+        ("No Matches", &[], None),
+    ];
+    let mut mixed_last_wd_match = 0;
+    for (name, categories, _) in cases {
+        let pid = ensure_international_player(&mut conn, name, "CAN")
+            .await
+            .unwrap();
+        for (idx, category) in categories.iter().enumerate() {
+            let (match_id, _) = upsert_match(
+                &mut conn,
+                &UpsertMatchInput {
+                    source: MatchSource::Usab,
+                    match_fingerprint: format!("{name} {idx}"),
+                    external_key: None,
+                    tournament_id: None,
+                    club_event: None,
+                    played_date: NaiveDate::from_ymd_opt(2026, 7, 1).unwrap(),
+                    discipline: Discipline::from_category(category).unwrap(),
+                    category: Some((*category).into()),
+                    age_group: Some("U17".into()),
+                    round_name: None,
+                    round_order: 0,
+                    team_a_p1: usab,
+                    team_a_p2: None,
+                    team_b_p1: pid,
+                    team_b_p2: None,
+                    winner_side: WinnerSide::A,
+                    raw_score: None,
+                    status: MatchStatus::Completed,
+                    duration_minutes: None,
+                },
+            )
+            .await
+            .unwrap();
+            if name == "Mixed Last" && *category == "WD" {
+                mixed_last_wd_match = match_id;
+            }
+        }
+    }
+
+    assert_eq!(refresh_international_genders(&mut conn).await.unwrap(), 4);
+    let players = load_all_players(&mut conn).await.unwrap();
+    for (name, _, expected) in cases {
+        let p = players.iter().find(|p| p.name == name).unwrap();
+        assert_eq!(p.gender.as_deref(), expected, "{name}");
+    }
+    // Nothing changes on a second run, and a USAB player keeps the gender from their profile
+    // although all these matches would say otherwise
+    assert_eq!(refresh_international_genders(&mut conn).await.unwrap(), 0);
+    let domestic = players.iter().find(|p| p.player_id == usab).unwrap();
+    assert_eq!(domestic.gender.as_deref(), Some("M"));
+
+    // A match that 16feathers.org removed no longer counts
+    nullify_match(&mut conn, mixed_last_wd_match, "removed")
+        .await
+        .unwrap();
+    assert_eq!(refresh_international_genders(&mut conn).await.unwrap(), 1);
+    let players = load_all_players(&mut conn).await.unwrap();
+    let mixed_last = players.iter().find(|p| p.name == "Mixed Last").unwrap();
+    assert_eq!(mixed_last.gender, None);
 }
