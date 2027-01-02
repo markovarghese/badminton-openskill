@@ -1,5 +1,14 @@
 # Changelog
 
+## [2.2.4](https://github.com/markovarghese/badminton-openskill/compare/v2.2.3...v2.2.4) (2027-01-02)
+
+
+### Bug Fixes
+
+* **sync:** count a match once when it is linked to a same-named player ([3cdd02f](https://github.com/markovarghese/badminton-openskill/commit/3cdd02fb1c23e99512bdd641cf7076c170be6ecb))
+* **sync:** count a match once when it is linked to a same-named player ([7af6372](https://github.com/markovarghese/badminton-openskill/commit/7af63721ed7c9e5d8aa280cbfa0c3a42a1f7493a))
+* **sync:** keep one copy of a same-name match through corrections and partial syncs ([d7f210f](https://github.com/markovarghese/badminton-openskill/commit/d7f210fed6942548acfced6f7cd331bd8b55309e))
+
 ## [2.2.3](https://github.com/markovarghese/badminton-openskill/compare/v2.2.2...v2.2.3) (2027-01-02)
 
 
