@@ -5,9 +5,9 @@ use chrono::{NaiveDate, Utc};
 use db::{
     DbConfig, DbConn, UpsertMatchInput, UpsertUsabPlayerInput, ensure_international_player,
     ensure_usab_player_stub, load_active_usab_matches_for_nullification, load_all_players,
-    load_all_tournaments, load_existing_usab_match_states, load_sync_state, nullify_match,
-    refresh_international_genders, update_sync_state, upsert_match, upsert_tournament,
-    upsert_usab_player,
+    load_all_tournaments, load_existing_usab_match_states, load_same_match_pairs, load_sync_state,
+    nullify_match, refresh_international_genders, update_sync_state, upsert_match,
+    upsert_tournament, upsert_usab_player,
 };
 use domain::{
     Discipline, MatchSource, MatchStatus, OpenSkillConfig, Tournament, WinnerSide,
@@ -17,6 +17,9 @@ use domain::{
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use tracing::{info, warn};
+
+/// Stored as the country of a player who isn't a known USAB player and whose country isn't given.
+const UNKNOWN_COUNTRY: &str = "INTL";
 
 #[derive(Debug, Clone)]
 pub struct SyncOptions {
@@ -266,7 +269,6 @@ pub async fn run_feathers_sync(
 
     // Seed player/international caches once from DB so rolling sweep + Step 4 avoid redundant lookups
     let all_existing_players = load_all_players(&mut conn).await?;
-    let mut db_intl_country_fallback: HashMap<String, String> = HashMap::new();
     let mut usab_pid_cache: HashMap<String, i64> = HashMap::new();
     let mut intl_pid_cache: HashMap<String, i64> = HashMap::new();
     for p in &all_existing_players {
@@ -276,24 +278,12 @@ pub async fn run_feathers_sync(
         if let Some(ref ikey) = p.international_key {
             intl_pid_cache.insert(ikey.clone(), p.player_id);
         }
-        if p.is_international
-            && let Some(ref c) = p.country
-            && !c.eq_ignore_ascii_case("INTL")
-            && !c.eq_ignore_ascii_case("USA")
-        {
-            let norm = normalize_name(&p.name);
-            if !norm.is_empty() {
-                db_intl_country_fallback
-                    .entry(norm)
-                    .or_insert_with(|| c.to_ascii_uppercase());
-            }
-        }
     }
 
     // Players only ever seen as a partner or opponent have no profile data yet. A full sync fetches
     // them; a limited one doesn't, as following every opponent could reach the whole site.
-    let fetch_unprofiled = opts.limit_players.is_none() && opts.limit_tournaments.is_none();
-    let unprofiled_usab_ids: Vec<String> = if fetch_unprofiled {
+    let is_full_sync = opts.limit_players.is_none() && opts.limit_tournaments.is_none();
+    let unprofiled_usab_ids: Vec<String> = if is_full_sync {
         all_existing_players
             .iter()
             .filter(|p| !p.is_international && p.last_synced_at.is_none())
@@ -302,6 +292,20 @@ pub async fn run_feathers_sync(
     } else {
         Vec::new()
     };
+
+    // Copies already nullified by Step 5a. Step 4 skips them while the other copy is active, unless
+    // one of the players in question has the match on their own profile.
+    let mut known_duplicates: HashMap<String, Vec<i64>> = HashMap::new();
+    if is_full_sync {
+        for pair in load_same_match_pairs(&mut conn).await? {
+            if pair.is_nullified {
+                known_duplicates
+                    .entry(pair.match_fingerprint)
+                    .or_default()
+                    .extend(pair.own_players);
+            }
+        }
+    }
 
     // Step 3: Add rolling sweep of active USAB players to catch score-only edits
     let mut rolling_cursor = sync_state.rolling_cursor_player_id.unwrap_or(0);
@@ -363,6 +367,8 @@ pub async fn run_feathers_sync(
     let mut matches_upserted = 0usize;
     let mut matches_changed = 0usize;
     let mut refreshed_player_ids: HashSet<i64> = HashSet::new();
+    // (match, player) for each match on a player's own profile
+    let mut own_profile_matches: HashSet<(u64, i64)> = HashSet::new();
     let mut seen_fps_by_tournament: HashMap<i64, HashSet<String>> = HashMap::new();
     let mut existing_usab_match_states = load_existing_usab_match_states(&mut conn).await?;
     let mut known_tournaments: HashSet<i64> = load_all_tournaments(&mut conn)
@@ -371,13 +377,40 @@ pub async fn run_feathers_sync(
         .map(|t| t.tournament_id)
         .collect();
 
-    while let Some(usab_id) = target_players.pop_front() {
+    let mut same_name_players_queued = !is_full_sync;
+    loop {
+        let Some(usab_id) = target_players.pop_front() else {
+            if same_name_players_queued {
+                break;
+            }
+            // Only the players' own profiles can settle which copy of a match stored twice is right
+            // (Step 5a), so fetch any that this sync hasn't
+            same_name_players_queued = true;
+            let disputed: HashSet<i64> = load_same_match_pairs(&mut conn)
+                .await?
+                .into_iter()
+                .filter(|pair| !pair.is_nullified)
+                .flat_map(|pair| pair.own_players)
+                .collect();
+            let mut disputed_usab_ids: Vec<&String> = usab_pid_cache
+                .iter()
+                .filter(|(_, pid)| disputed.contains(pid))
+                .map(|(uid, _)| uid)
+                .collect();
+            disputed_usab_ids.sort();
+            for uid in disputed_usab_ids {
+                if queued_usab_ids.insert(uid.clone()) {
+                    target_players.push_back(uid.clone());
+                }
+            }
+            continue;
+        };
         let profile = match client.fetch_player(&usab_id).await {
             Ok(p) => p,
             // Not counted as a sync failure, so a profile that doesn't exist can't keep every sync
-            // from completing. The player still has no `last_synced_at`, so the next sync retries.
+            // from completing. The next sync retries.
             Err(e) if !affected_usab_ids.contains(&usab_id) => {
-                warn!(usab_id = %usab_id, error = %e, "failed fetching profile of a partner or opponent; will retry next sync");
+                warn!(usab_id = %usab_id, error = %e, "failed fetching extra player profile; will retry next sync");
                 continue;
             }
             Err(e) => {
@@ -454,14 +487,15 @@ pub async fn run_feathers_sync(
                         &profile.usab_id,
                         m,
                         intl_country_by_tournament.get(&pt.tournament_id),
-                        &db_intl_country_fallback,
                         &mut usab_pid_cache,
                         &mut intl_pid_cache,
                         &mut new_usab_ids,
+                        &known_duplicates,
                         &mut existing_usab_match_states,
                     )
                     .await?
                     {
+                        own_profile_matches.insert((fingerprint_prefix(&fp), self_pid));
                         seen_fps_by_tournament
                             .entry(pt.tournament_id)
                             .or_default()
@@ -475,7 +509,7 @@ pub async fn run_feathers_sync(
             }
         }
 
-        if fetch_unprofiled {
+        if is_full_sync {
             for uid in new_usab_ids {
                 if queued_usab_ids.insert(uid.clone()) {
                     target_players.push_back(uid);
@@ -532,6 +566,57 @@ pub async fn run_feathers_sync(
                 .await?;
                 matches_nullified += 1;
             }
+        }
+    }
+
+    // Step 5a: 16feathers.org sometimes links an opponent or partner to someone else with the same
+    // name, so one match is stored under two different players. Keep the copy with the right player.
+    if is_full_sync {
+        let usab_or_known_country: HashMap<i64, bool> = load_all_players(&mut conn)
+            .await?
+            .into_iter()
+            .filter(|p| p.country.as_deref() != Some(UNKNOWN_COUNTRY))
+            .map(|p| (p.player_id, !p.is_international))
+            .collect();
+        let mut duplicates: BTreeSet<i64> = BTreeSet::new();
+        for pair in load_same_match_pairs(&mut conn).await? {
+            let on_own_profile =
+                |fp: &str, pid: i64| own_profile_matches.contains(&(fingerprint_prefix(fp), pid));
+            let is_unknown = |pid: &i64| !usab_or_known_country.contains_key(pid);
+            let is_usab = |pid: &i64| usab_or_known_country.get(pid) == Some(&true);
+
+            // Wrong if nothing identifies the player, or their own profile doesn't have the match
+            let own_players_wrong = pair.own_players.iter().all(|pid| {
+                is_unknown(pid)
+                    || (is_usab(pid)
+                        && refreshed_player_ids.contains(pid)
+                        && !on_own_profile(&pair.match_fingerprint, *pid))
+            });
+            let own_players_unknown = pair.own_players.iter().all(is_unknown);
+            let other_players_right = pair.other_players.iter().all(|pid| {
+                !is_unknown(pid)
+                    && (!is_usab(pid)
+                        || own_players_unknown
+                        || on_own_profile(&pair.other_fingerprint, *pid))
+            });
+            if !pair.is_nullified && own_players_wrong && other_players_right {
+                duplicates.insert(pair.match_id);
+            }
+        }
+        if !duplicates.is_empty() {
+            info!(
+                duplicates = duplicates.len(),
+                "nullifying matches stored twice under players with the same name"
+            );
+        }
+        for match_id in duplicates {
+            nullify_match(
+                &mut conn,
+                match_id,
+                "duplicate: the same match is stored under another player with the same name",
+            )
+            .await?;
+            matches_nullified += 1;
         }
     }
 
@@ -612,10 +697,10 @@ async fn ingest_player_match(
     self_usab_id: &str,
     m: &FeathersPlayerMatch,
     tourney_intl_countries: Option<&HashMap<String, String>>,
-    db_intl_country_fallback: &HashMap<String, String>,
     usab_pid_cache: &mut HashMap<String, i64>,
     intl_pid_cache: &mut HashMap<String, i64>,
     new_usab_ids: &mut Vec<String>,
+    known_duplicates: &HashMap<String, Vec<i64>>,
     existing_usab_match_states: &mut HashMap<String, (WinnerSide, Option<String>, MatchStatus)>,
 ) -> Result<Option<(String, bool)>> {
     let result_upper = m.result.trim().to_ascii_uppercase();
@@ -656,9 +741,8 @@ async fn ingest_player_match(
             let norm = normalize_name(&clean);
             let country = tourney_intl_countries
                 .and_then(|map| map.get(&norm))
-                .or_else(|| db_intl_country_fallback.get(&norm))
                 .cloned()
-                .unwrap_or_else(|| "INTL".to_string());
+                .unwrap_or_else(|| UNKNOWN_COUNTRY.to_string());
             let key = make_international_key(&clean, &country);
             let pid = if let Some(&cached) = intl_pid_cache.get(&key) {
                 cached
@@ -744,9 +828,8 @@ async fn ingest_player_match(
             } else {
                 tourney_intl_countries
                     .and_then(|map| map.get(&norm))
-                    .or_else(|| db_intl_country_fallback.get(&norm))
                     .cloned()
-                    .unwrap_or_else(|| "INTL".to_string())
+                    .unwrap_or_else(|| UNKNOWN_COUNTRY.to_string())
             };
             let key = make_international_key(&clean_name, &country);
             let pid = if let Some(&cached) = intl_pid_cache.get(&key) {
@@ -807,6 +890,13 @@ async fn ingest_player_match(
         Some(oriented_score)
     };
 
+    if known_duplicates
+        .get(&fp)
+        .is_some_and(|players| !players.contains(&self_pid))
+    {
+        return Ok(Some((fp, false)));
+    }
+
     // Fast path: skip DB round-trip when this match already exists with identical winner/score/status
     if let Some((prev_w, prev_sc, prev_st)) = existing_usab_match_states.get(&fp)
         && *prev_w == winner_side
@@ -857,6 +947,13 @@ async fn ingest_player_match(
 
     existing_usab_match_states.insert(fp.clone(), (winner_side, raw_score_opt, status));
     Ok(Some((fp, changed)))
+}
+
+/// The first 64 bits of a match fingerprint: enough to tell matches apart in a compact set.
+fn fingerprint_prefix(fp: &str) -> u64 {
+    fp.get(..16)
+        .and_then(|hex| u64::from_str_radix(hex, 16).ok())
+        .unwrap_or_default()
 }
 
 fn parse_opt_date(s: Option<&str>) -> Option<NaiveDate> {
