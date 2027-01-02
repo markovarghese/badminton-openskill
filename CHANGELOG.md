@@ -1,5 +1,13 @@
 # Changelog
 
+## [2.2.2](https://github.com/markovarghese/badminton-openskill/compare/v2.2.1...v2.2.2) (2027-01-02)
+
+
+### Bug Fixes
+
+* **sync:** store the same genders and retired scores whatever the load order ([16a4dc8](https://github.com/markovarghese/badminton-openskill/commit/16a4dc853a9c0f9d9dad4e12614bad93032b7844))
+* **sync:** store the same genders and retired scores whatever the load order ([f149128](https://github.com/markovarghese/badminton-openskill/commit/f149128725742354e08456c9897e590ff7d0c395))
+
 ## [2.2.1](https://github.com/markovarghese/badminton-openskill/compare/v2.2.0...v2.2.1) (2027-01-01)
 
 
