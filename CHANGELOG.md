@@ -1,5 +1,13 @@
 # Changelog
 
+## [2.2.3](https://github.com/markovarghese/badminton-openskill/compare/v2.2.2...v2.2.3) (2027-01-02)
+
+
+### Bug Fixes
+
+* **sync:** fetch profiles of players first seen as a partner or opponent ([641e419](https://github.com/markovarghese/badminton-openskill/commit/641e419757006d7376481a45ced6b03f724e626a))
+* **sync:** fetch profiles of players first seen as a partner or opponent ([b73d68d](https://github.com/markovarghese/badminton-openskill/commit/b73d68dd74e89402a19d3dab873ea6a393663139))
+
 ## [2.2.2](https://github.com/markovarghese/badminton-openskill/compare/v2.2.1...v2.2.2) (2027-01-02)
 
 
