@@ -37,11 +37,14 @@ fn test_db_config() -> Option<DbConfig> {
 async fn reset_db(cfg: &DbConfig) {
     let master = cfg.with_database("master");
     let mut conn = DbConn::connect(&master).await.expect("connect master");
+    let db = &cfg.database;
     conn.exec(
-        "IF DB_ID(N'badminton_openskill_sync_test') IS NOT NULL BEGIN \
-         ALTER DATABASE [badminton_openskill_sync_test] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; \
-         DROP DATABASE [badminton_openskill_sync_test]; \
-         END;",
+        format!(
+            "IF DB_ID(N'{db}') IS NOT NULL BEGIN \
+             ALTER DATABASE [{db}] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; \
+             DROP DATABASE [{db}]; \
+             END;"
+        ),
         vec![],
     )
     .await
@@ -551,4 +554,167 @@ async fn openskill_config_hash_auto_recomputes_on_change_and_skips_when_unchange
         .await
         .expect("noop prod check");
     assert!(noop_prod.is_none());
+}
+
+/// What [`load_order_sample`] stored for the two international players and the retired match.
+#[derive(Debug, PartialEq)]
+struct LoadOrderResult {
+    singles_and_mixed_gender: Option<String>,
+    mixed_only_gender: Option<String>,
+    retired_score: Option<String>,
+    retired_status: MatchStatus,
+}
+
+/// Load one small tournament into an empty database. Profiles are fetched in USAB ID order, so
+/// swapping the two IDs loads the same matches in the opposite order.
+///
+/// - Mixed doubles: the winner (with "Intl Singles And Mixed") beat the loser (with
+///   "Intl Mixed Only") by retirement. It is on both profiles, each from its own side.
+/// - Girls singles: the loser beat "Intl Singles And Mixed". It is on the loser's profile only.
+async fn load_order_sample(cfg: &DbConfig, winner_id: &str, loser_id: &str) -> LoadOrderResult {
+    reset_db(cfg).await;
+    run_migrations(cfg).await.expect("migrate");
+
+    let server = MockServer::start().await;
+    let get = |p: String, body: serde_json::Value| {
+        Mock::given(method("GET"))
+            .and(path(p))
+            .respond_with(ResponseTemplate::new(200).set_body_json(body))
+            .mount(&server)
+    };
+
+    Mock::given(method("GET"))
+        .and(path("/api/db-mtime"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("1700000001"))
+        .mount(&server)
+        .await;
+    get(
+        "/api/tournaments".into(),
+        json!({
+            "years": ["2026"],
+            "by_year": {"2026": [{"id": 9101, "name": "Load Order Open", "start_date": "2026-07-22", "end_date": "2026-07-26"}]}
+        }),
+    )
+    .await;
+    get(
+        "/api/tournament/9101".into(),
+        json!({
+            "id": 9101, "name": "Load Order Open", "start_date": "2026-07-22", "end_date": "2026-07-26",
+            "events": [
+                {"category": "XD", "age_group": "U17", "players": [
+                    {"player_id": winner_id, "country": "USA", "name": "Winner USA", "wins": 1, "losses": 0},
+                    {"player_id": "bwf_1", "country": "CAN", "name": "Intl Singles And Mixed", "wins": 1, "losses": 0},
+                    {"player_id": loser_id, "country": "USA", "name": "Loser USA", "wins": 0, "losses": 1},
+                    {"player_id": "bwf_2", "country": "CAN", "name": "Intl Mixed Only", "wins": 0, "losses": 1}
+                ]},
+                {"category": "GS", "age_group": "U17", "players": [
+                    {"player_id": loser_id, "country": "USA", "name": "Loser USA", "wins": 1, "losses": 0},
+                    {"player_id": "bwf_1", "country": "CAN", "name": "Intl Singles And Mixed", "wins": 0, "losses": 1}
+                ]}
+            ]
+        }),
+    )
+    .await;
+
+    let profile = |id: &str, name: &str, gender: &str, events: serde_json::Value| {
+        json!({
+            "usab_id": id, "name": name, "clubs": [], "states": [], "gender": gender,
+            "tournaments": [{
+                "tournament_id": 9101, "name": "Load Order Open", "start_date": "2026-07-22",
+                "events": events
+            }]
+        })
+    };
+    get(
+        format!("/api/player/{winner_id}"),
+        profile(
+            winner_id,
+            "Winner USA",
+            "M",
+            json!([{"category": "XD", "age_group": "U17", "matches": [{
+                "event_type": "XD U17", "round": "Final", "result": "W", "score": "Retired(21-15, 6-11)",
+                "opponent_names": ["Loser USA", "Intl Mixed Only"],
+                "opponent_ids": [loser_id, "bwf_2"], "opponent_countries": ["USA", "CAN"],
+                "partner": "Intl Singles And Mixed", "partner_id": "bwf_1", "date": "2026-07-24"
+            }]}]),
+        ),
+    )
+    .await;
+    get(
+        format!("/api/player/{loser_id}"),
+        profile(
+            loser_id,
+            "Loser USA",
+            "F",
+            json!([
+                {"category": "GS", "age_group": "U17", "matches": [{
+                    "event_type": "GS U17", "round": "Final", "result": "W", "score": "21-18, 21-15",
+                    "opponent_names": ["Intl Singles And Mixed"],
+                    "opponent_ids": ["bwf_1"], "opponent_countries": ["CAN"],
+                    "partner": "", "partner_id": "", "date": "2026-07-24"
+                }]},
+                {"category": "XD", "age_group": "U17", "matches": [{
+                    "event_type": "XD U17", "round": "Final", "result": "L", "score": "Retired(15-21, 11-6)",
+                    "opponent_names": ["Winner USA", "Intl Singles And Mixed"],
+                    "opponent_ids": [winner_id, "bwf_1"], "opponent_countries": ["USA", "CAN"],
+                    "partner": "Intl Mixed Only", "partner_id": "bwf_2", "date": "2026-07-24"
+                }]}
+            ]),
+        ),
+    )
+    .await;
+
+    let client = FeathersClient::fast_for_test(server.uri()).unwrap();
+    run_feathers_sync(
+        cfg,
+        &client,
+        &SyncOptions::default(),
+        &OpenSkillConfig::default(),
+    )
+    .await
+    .expect("load-order sync");
+
+    let mut conn = DbConn::connect(cfg).await.unwrap();
+    let players = load_all_players(&mut conn).await.unwrap();
+    assert_eq!(players.len(), 4);
+    let gender_of = |name: &str| {
+        let p = players.iter().find(|p| p.name == name).unwrap();
+        assert!(p.is_international);
+        p.gender.clone()
+    };
+    let matches = load_all_matches(&mut conn).await.unwrap();
+    assert_eq!(matches.len(), 2);
+    let retired = matches
+        .iter()
+        .find(|m| m.category.as_deref() == Some("XD"))
+        .unwrap();
+    LoadOrderResult {
+        singles_and_mixed_gender: gender_of("Intl Singles And Mixed"),
+        mixed_only_gender: gender_of("Intl Mixed Only"),
+        retired_score: retired.raw_score.clone(),
+        retired_status: retired.status,
+    }
+}
+
+#[tokio::test]
+async fn stored_gender_and_retired_score_do_not_depend_on_load_order() {
+    let Some(mut cfg) = test_db_config() else {
+        eprintln!("Skipping load-order integration test (MSSQL env not configured)");
+        return;
+    };
+    cfg.database = "badminton_openskill_load_order_test".to_string();
+
+    let winner_first = load_order_sample(&cfg, "1001", "1002").await;
+    let loser_first = load_order_sample(&cfg, "1002", "1001").await;
+
+    assert_eq!(winner_first, loser_first);
+    assert_eq!(
+        winner_first,
+        LoadOrderResult {
+            singles_and_mixed_gender: Some("F".into()),
+            mixed_only_gender: None,
+            retired_score: Some("21-15, 6-11 Ret.".into()),
+            retired_status: MatchStatus::Retired,
+        }
+    );
 }

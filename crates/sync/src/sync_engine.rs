@@ -3,10 +3,11 @@ use crate::recompute::recompute_ratings_in_db;
 use anyhow::Result;
 use chrono::{NaiveDate, Utc};
 use db::{
-    DbConfig, DbConn, UpsertMatchInput, UpsertUsabPlayerInput, ensure_usab_player_stub,
-    load_active_usab_matches_for_nullification, load_all_players, load_all_tournaments,
-    load_existing_usab_match_states, load_sync_state, nullify_match, update_sync_state,
-    upsert_international_player, upsert_match, upsert_tournament, upsert_usab_player,
+    DbConfig, DbConn, UpsertMatchInput, UpsertUsabPlayerInput, ensure_international_player,
+    ensure_usab_player_stub, load_active_usab_matches_for_nullification, load_all_players,
+    load_all_tournaments, load_existing_usab_match_states, load_sync_state, nullify_match,
+    refresh_international_genders, update_sync_state, upsert_match, upsert_tournament,
+    upsert_usab_player,
 };
 use domain::{
     Discipline, MatchSource, MatchStatus, OpenSkillConfig, Tournament, WinnerSide,
@@ -509,6 +510,13 @@ pub async fn run_feathers_sync(
         }
     }
 
+    // Step 5c: Derive international players' genders from all stored matches, so the result doesn't
+    // depend on which profile or event was loaded first
+    let genders_changed = refresh_international_genders(&mut conn).await?;
+    if genders_changed > 0 {
+        info!(genders_changed, "updated international players' genders");
+    }
+
     // Step 6: Full deterministic recompute + update sync_state
     recompute_ratings_in_db(&mut conn, openskill_cfg).await?;
 
@@ -613,13 +621,7 @@ async fn ingest_player_match(
             let pid = if let Some(&cached) = intl_pid_cache.get(&key) {
                 cached
             } else {
-                let p = upsert_international_player(
-                    conn,
-                    &clean,
-                    &country,
-                    infer_gender_from_category(category),
-                )
-                .await?;
+                let p = ensure_international_player(conn, &clean, &country).await?;
                 intl_pid_cache.insert(key.clone(), p);
                 p
             };
@@ -707,13 +709,7 @@ async fn ingest_player_match(
             let pid = if let Some(&cached) = intl_pid_cache.get(&key) {
                 cached
             } else {
-                let p = upsert_international_player(
-                    conn,
-                    &clean_name,
-                    &country,
-                    infer_gender_from_category(category),
-                )
-                .await?;
+                let p = ensure_international_player(conn, &clean_name, &country).await?;
                 intl_pid_cache.insert(key.clone(), p);
                 p
             };
@@ -826,12 +822,4 @@ fn parse_opt_date(s: Option<&str>) -> Option<NaiveDate> {
         return None;
     }
     NaiveDate::parse_from_str(raw, "%Y-%m-%d").ok()
-}
-
-fn infer_gender_from_category(category: &str) -> Option<&'static str> {
-    match category.trim().to_ascii_uppercase().as_str() {
-        "BS" | "BD" | "MS" | "MD" => Some("M"),
-        "GS" | "GD" | "WS" | "WD" => Some("F"),
-        _ => None,
-    }
 }

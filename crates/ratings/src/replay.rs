@@ -550,6 +550,42 @@ mod tests {
     }
 
     #[test]
+    fn retired_score_text_never_changes_ratings() {
+        let cfg = OpenSkillConfig::default();
+        let players = vec![make_player(1, false), make_player(2, false)];
+        let ratings_with = |raw_score: Option<&str>| {
+            let m = make_match(
+                1,
+                MatchSource::Usab,
+                1,
+                Discipline::Singles,
+                1,
+                None,
+                2,
+                None,
+                WinnerSide::A,
+                raw_score,
+                MatchStatus::Retired,
+            );
+            assert!(match_openskill_scores(&m).is_none());
+            replay_all(&players, &[m], &[], &cfg)
+                .ratings
+                .iter()
+                .map(|r| (r.player_id, r.mu.to_bits(), r.sigma.to_bits()))
+                .collect::<Vec<_>>()
+        };
+
+        let without_score = ratings_with(None);
+        for text in [
+            "Retired(21-5, 6-11)",
+            "Retired(5-21, 11-6)",
+            "21-5, 6-11 Ret.",
+        ] {
+            assert_eq!(ratings_with(Some(text)), without_score, "{text}");
+        }
+    }
+
+    #[test]
     fn international_prior_and_club_to_usab_separate_ladders_work() {
         // Explicitly test the configurable international prior mechanism
         let cfg = OpenSkillConfig {
