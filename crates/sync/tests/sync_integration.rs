@@ -718,3 +718,169 @@ async fn stored_gender_and_retired_score_do_not_depend_on_load_order() {
         }
     );
 }
+
+/// The tournament lists only 1001. The others are found through profiles: 1001 played 1002, who
+/// played 1003, who played 1004, whose profile is missing at first.
+#[tokio::test]
+async fn full_sync_fetches_profiles_of_players_first_seen_as_opponents() {
+    let Some(mut cfg) = test_db_config() else {
+        eprintln!("Skipping opponent-profile integration test (MSSQL env not configured)");
+        return;
+    };
+    cfg.database = "badminton_openskill_opponent_profile_test".to_string();
+    reset_db(&cfg).await;
+    run_migrations(&cfg).await.expect("migrate");
+
+    let server = MockServer::start().await;
+    let client = FeathersClient::fast_for_test(server.uri()).unwrap();
+    let os_cfg = OpenSkillConfig::default();
+    let get = |p: &str, body: serde_json::Value| {
+        Mock::given(method("GET"))
+            .and(path(p))
+            .respond_with(ResponseTemplate::new(200).set_body_json(body))
+            .mount(&server)
+    };
+    let mtime = |value: &str| {
+        Mock::given(method("GET"))
+            .and(path("/api/db-mtime"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(value))
+            .up_to_n_times(1)
+            .mount(&server)
+    };
+    // `matches`: (round, result, opponent ID)
+    let profile = |id: &str, matches: &[(&str, &str, &str)]| {
+        let matches: Vec<_> = matches
+            .iter()
+            .map(|(round, result, opp)| {
+                json!({
+                    "event_type": "GS U17", "round": round, "result": result,
+                    "score": if *result == "W" { "21-10, 21-10" } else { "10-21, 10-21" },
+                    "opponent_names": [format!("Player {opp}")], "opponent_ids": [opp],
+                    "opponent_countries": ["USA"], "partner": "", "partner_id": "",
+                    "date": "2026-07-24"
+                })
+            })
+            .collect();
+        json!({
+            "usab_id": id, "name": format!("Player {id}"), "clubs": ["Club"], "states": ["GA"],
+            "gender": "F",
+            "tournaments": [{
+                "tournament_id": 9201, "name": "Opponent Open", "start_date": "2026-07-22",
+                "events": [{"category": "GS", "age_group": "U17", "matches": matches}]
+            }]
+        })
+    };
+
+    get(
+        "/api/tournaments",
+        json!({
+            "years": ["2026"],
+            "by_year": {"2026": [{"id": 9201, "name": "Opponent Open", "start_date": "2026-07-22", "end_date": "2026-07-26"}]}
+        }),
+    )
+    .await;
+    get(
+        "/api/tournament/9201",
+        json!({
+            "id": 9201, "name": "Opponent Open", "start_date": "2026-07-22", "end_date": "2026-07-26",
+            "events": [{"category": "GS", "age_group": "U17", "players": [
+                {"player_id": "1001", "country": "USA", "name": "Player 1001", "wins": 1, "losses": 0}
+            ]}]
+        }),
+    )
+    .await;
+    get(
+        "/api/player/1001",
+        profile("1001", &[("Final", "W", "1002")]),
+    )
+    .await;
+    get(
+        "/api/player/1002",
+        profile(
+            "1002",
+            &[("Final", "L", "1001"), ("Semi final", "W", "1003")],
+        ),
+    )
+    .await;
+    get(
+        "/api/player/1003",
+        profile(
+            "1003",
+            &[("Semi final", "L", "1002"), ("Quarter final", "W", "1004")],
+        ),
+    )
+    .await;
+
+    // A limited sync stays limited
+    mtime("1700000001").await;
+    let limited = SyncOptions {
+        limit_tournaments: Some(1),
+        rolling_sweep_limit: 0,
+        ..Default::default()
+    };
+    let rep = run_feathers_sync(&cfg, &client, &limited, &os_cfg)
+        .await
+        .expect("limited sync");
+    assert_eq!(rep.players_synced, 1);
+
+    // A full sync picks up 1002, stored without a profile by the sync above, then finds 1003
+    // and 1004 on the way. 1004's missing profile (404) doesn't leave the sync incomplete.
+    let full = SyncOptions {
+        rolling_sweep_limit: 0,
+        ..Default::default()
+    };
+    mtime("1700000001").await;
+    let rep = run_feathers_sync(&cfg, &client, &full, &os_cfg)
+        .await
+        .expect("full sync");
+    assert_eq!(rep.players_synced, 2);
+    assert_eq!(rep.matches_nullified, 0);
+
+    let mut conn = DbConn::connect(&cfg).await.unwrap();
+    let genders = |players: Vec<domain::Player>| -> Vec<(String, Option<String>)> {
+        let mut v: Vec<_> = players
+            .into_iter()
+            .map(|p| (p.usab_id.unwrap(), p.gender))
+            .collect();
+        v.sort();
+        v
+    };
+    let f = || Some("F".to_string());
+    assert_eq!(
+        genders(load_all_players(&mut conn).await.unwrap()),
+        vec![
+            ("1001".into(), f()),
+            ("1002".into(), f()),
+            ("1003".into(), f()),
+            ("1004".into(), None),
+        ]
+    );
+    assert_eq!(load_all_matches(&mut conn).await.unwrap().len(), 3);
+    assert_eq!(
+        load_sync_state(&mut conn)
+            .await
+            .unwrap()
+            .feathers_db_mtime
+            .as_deref(),
+        Some("1700000001")
+    );
+
+    // The next sync retries only 1004, whose profile now exists
+    get(
+        "/api/player/1004",
+        profile("1004", &[("Quarter final", "L", "1003")]),
+    )
+    .await;
+    mtime("1700000002").await;
+    let rep = run_feathers_sync(&cfg, &client, &full, &os_cfg)
+        .await
+        .expect("retry sync");
+    assert_eq!(rep.players_synced, 1);
+    assert!(
+        load_all_players(&mut conn)
+            .await
+            .unwrap()
+            .iter()
+            .all(|p| p.gender.as_deref() == Some("F"))
+    );
+}
