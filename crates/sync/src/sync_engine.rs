@@ -15,7 +15,7 @@ use domain::{
     make_international_key, normalize_name, parse_score, round_to_order, strip_seeding_suffix,
 };
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use tracing::{info, warn};
 
 #[derive(Debug, Clone)]
@@ -290,12 +290,30 @@ pub async fn run_feathers_sync(
         }
     }
 
+    // Players only ever seen as a partner or opponent have no profile data yet. A full sync fetches
+    // them; a limited one doesn't, as following every opponent could reach the whole site.
+    let fetch_unprofiled = opts.limit_players.is_none() && opts.limit_tournaments.is_none();
+    let unprofiled_usab_ids: Vec<String> = if fetch_unprofiled {
+        all_existing_players
+            .iter()
+            .filter(|p| !p.is_international && p.last_synced_at.is_none())
+            .filter_map(|p| p.usab_id.clone())
+            .collect()
+    } else {
+        Vec::new()
+    };
+
     // Step 3: Add rolling sweep of active USAB players to catch score-only edits
     let mut rolling_cursor = sync_state.rolling_cursor_player_id.unwrap_or(0);
     if opts.rolling_sweep_limit > 0 && opts.limit_players.is_none() {
         let active_usab: Vec<_> = all_existing_players
             .iter()
-            .filter(|p| !p.is_international && !p.is_inactive && p.usab_id.is_some())
+            .filter(|p| {
+                !p.is_international
+                    && !p.is_inactive
+                    && p.usab_id.is_some()
+                    && p.last_synced_at.is_some()
+            })
             .collect();
 
         let start_cursor = rolling_cursor;
@@ -327,9 +345,15 @@ pub async fn run_feathers_sync(
     }
     drop(all_existing_players);
 
-    let mut target_players: Vec<String> = affected_usab_ids.into_iter().collect();
+    let mut target_players: VecDeque<String> = affected_usab_ids.iter().cloned().collect();
     if let Some(limit_p) = opts.limit_players {
         target_players.truncate(limit_p);
+    }
+    let mut queued_usab_ids = affected_usab_ids.clone();
+    for uid in unprofiled_usab_ids {
+        if queued_usab_ids.insert(uid.clone()) {
+            target_players.push_back(uid);
+        }
     }
 
     // Step 4: Fetch player profiles, deduplicate & upsert matches
@@ -347,9 +371,15 @@ pub async fn run_feathers_sync(
         .map(|t| t.tournament_id)
         .collect();
 
-    for usab_id in &target_players {
-        let profile = match client.fetch_player(usab_id).await {
+    while let Some(usab_id) = target_players.pop_front() {
+        let profile = match client.fetch_player(&usab_id).await {
             Ok(p) => p,
+            // Not counted as a sync failure, so a profile that doesn't exist can't keep every sync
+            // from completing. The player still has no `last_synced_at`, so the next sync retries.
+            Err(e) if !affected_usab_ids.contains(&usab_id) => {
+                warn!(usab_id = %usab_id, error = %e, "failed fetching profile of a partner or opponent; will retry next sync");
+                continue;
+            }
             Err(e) => {
                 player_fetch_errors += 1;
                 failed_usab_ids.insert(usab_id.clone());
@@ -376,6 +406,7 @@ pub async fn run_feathers_sync(
         usab_pid_cache.insert(profile.usab_id.clone(), self_pid);
         refreshed_player_ids.insert(self_pid);
         players_synced += 1;
+        let mut new_usab_ids: Vec<String> = Vec::new();
 
         for pt in &profile.tournaments {
             // Ensure tournament row exists even for older tournaments not fetched during limited smoke tests
@@ -426,6 +457,7 @@ pub async fn run_feathers_sync(
                         &db_intl_country_fallback,
                         &mut usab_pid_cache,
                         &mut intl_pid_cache,
+                        &mut new_usab_ids,
                         &mut existing_usab_match_states,
                     )
                     .await?
@@ -439,6 +471,14 @@ pub async fn run_feathers_sync(
                             matches_changed += 1;
                         }
                     }
+                }
+            }
+        }
+
+        if fetch_unprofiled {
+            for uid in new_usab_ids {
+                if queued_usab_ids.insert(uid.clone()) {
+                    target_players.push_back(uid);
                 }
             }
         }
@@ -575,6 +615,7 @@ async fn ingest_player_match(
     db_intl_country_fallback: &HashMap<String, String>,
     usab_pid_cache: &mut HashMap<String, i64>,
     intl_pid_cache: &mut HashMap<String, i64>,
+    new_usab_ids: &mut Vec<String>,
     existing_usab_match_states: &mut HashMap<String, (WinnerSide, Option<String>, MatchStatus)>,
 ) -> Result<Option<(String, bool)>> {
     let result_upper = m.result.trim().to_ascii_uppercase();
@@ -602,6 +643,7 @@ async fn ingest_player_match(
             } else {
                 let p = ensure_usab_player_stub(conn, partner_id, partner_name).await?;
                 usab_pid_cache.insert(partner_id.to_string(), p);
+                new_usab_ids.push(partner_id.to_string());
                 p
             };
             (format!("usab:{partner_id}"), pid)
@@ -686,6 +728,7 @@ async fn ingest_player_match(
             } else {
                 let p = ensure_usab_player_stub(conn, oid, oname).await?;
                 usab_pid_cache.insert(oid.to_string(), p);
+                new_usab_ids.push(oid.to_string());
                 p
             };
             opp_side.push((format!("usab:{oid}"), pid));
